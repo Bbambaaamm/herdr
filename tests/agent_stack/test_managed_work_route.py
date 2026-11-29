@@ -66,7 +66,7 @@ def test_canonical_work_route_is_issued_and_revalidated_for_same_attempt(tmp_pat
 
 
 
-def test_two_fixture_operations_and_ambiguous_third_keep_separate_original_reservations(tmp_path):
+def test_two_fixture_operations_and_ambiguous_third_keep_separate_original_reservations(tmp_path, monkeypatch):
     import threading
     from herdr import host_model_transport as transport
     from herdr.work_budget_configuration import model_effect
@@ -93,6 +93,23 @@ def test_two_fixture_operations_and_ambiguous_third_keep_separate_original_reser
     operations = []
     def effect(action, payload):
         return model_effect(factory, caller, cycle.plan.grant_sha256, action, payload)
+    # A second host process must be excluded from the unsettled-effect check
+    # through both durable writes, even when its factory has a different lock.
+    import fcntl
+    from functools import wraps
+
+    def check_ledger_lock(method):
+        @wraps(method)
+        def checked(*args, **kwargs):
+            with budget.lock_path.open("rb") as competing_host:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(competing_host, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return method(*args, **kwargs)
+        return checked
+
+    for method in ("reserve", "claim_start"):
+        monkeypatch.setattr(budget, method, check_ledger_lock(getattr(budget, method)))
+
     for index in range(3):
         request = dict(route, request_id="request-"+str(index), request_sha256=digest(index),
                        request_bytes=72, output_tokens=8)

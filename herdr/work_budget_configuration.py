@@ -132,12 +132,12 @@ def model_effect(factory,identity,grant_sha256,action,payload):
                 require(not any(row["usage"] is None and row["started"]
                     and allocation.allocation_id in authority._ancestors(state,row["allocation_id"])
                     for row in state["operations"].values()),"uncertain model effect requires original reconciliation")
-            semantic=digest({"sdk_request":payload["request_id"],"identity":identity.to_json(),
-                             "plan":cycle.plan.hash,"request":payload["request_sha256"]})
-            operation=authority.reserve(allocation_id=allocation.allocation_id,semantic_key=semantic,
-                identity=identity,plan_sha256=cycle.plan.hash,provider=payload["provider"],
-                demand=Demand(quote["max_work_ms"],1,quote["max_tokens"],quote["max_cost_microusd"]))
-            require(authority.claim_start(operation),"model effect already started; reconcile original")
+                semantic=digest({"sdk_request":payload["request_id"],"identity":identity.to_json(),
+                                 "plan":cycle.plan.hash,"request":payload["request_sha256"]})
+                operation=authority.reserve(allocation_id=allocation.allocation_id,semantic_key=semantic,
+                    identity=identity,plan_sha256=cycle.plan.hash,provider=payload["provider"],
+                    demand=Demand(quote["max_work_ms"],1,quote["max_tokens"],quote["max_cost_microusd"]))
+                require(authority.claim_start(operation),"model effect already started; reconcile original")
             return {"operation_id":operation,"quote_sha256":digest(quote),"max_work_ms":quote["max_work_ms"]}
         closed(payload,("operation_id",),"original SDK effect completion")
         require(action=="returned","unknown delivery cannot release its reservation")
