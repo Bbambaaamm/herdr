@@ -523,3 +523,31 @@ def test_composed_runtime_never_claims_unchanged_baseline_or_unpinned_patch(m,bu
     bad=deepcopy(bundle)
     bad['core_patch'][field]={'entry.py':'0'*64} if field=='files' else 'wrong'
     with pytest.raises(m.Denied,match='core patch binding'):m.validate_bundle(bad)
+
+
+@pytest.mark.parametrize('mode', ['--sdk', '--recover', '--host', '--prepare-user', '--scope'])
+@pytest.mark.parametrize('changed', ['nonce', 'bundle_sha256'])
+def test_private_entry_rejects_admission_from_another_case(m, bundle, tmp_path, monkeypatch, mode, changed):
+    monkeypatch.setattr(m, 'ROOT', tmp_path)
+    monkeypatch.setattr(m, '__file__', str(tmp_path / 'harness/clean_envelope.py'))
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+    monkeypatch.setattr(sys, 'argv', ['clean_envelope.py', mode] + (['root'] if mode == '--scope' else []))
+    monkeypatch.setitem(sys.modules, 'hermes_cli.main', None)
+    now = time.time()
+    admission = dict(version=1, nonce=bundle['nonce'], bundle_sha256=m.digest(bundle),
+                     started_epoch=now, deadline_epoch=now + m.CAPS['envelope_seconds'])
+    admission[changed] = '2' * len(admission[changed])
+    (tmp_path / 'admission.json').write_bytes(m.canonical(admission))
+    (tmp_path / 'bundle.json').write_bytes(m.canonical(bundle))
+    with pytest.raises(m.Denied, match='bundle/admission identity changed'):
+        m.main()
+
+
+def test_private_entry_accepts_matching_fresh_sealed_inputs(m, bundle, tmp_path, monkeypatch):
+    monkeypatch.setattr(m, 'ROOT', tmp_path)
+    now = time.time()
+    admission = dict(version=1, nonce=bundle['nonce'], bundle_sha256=m.digest(bundle),
+                     started_epoch=now, deadline_epoch=now + m.CAPS['envelope_seconds'])
+    (tmp_path / 'admission.json').write_bytes(m.canonical(admission))
+    (tmp_path / 'bundle.json').write_bytes(m.canonical(bundle))
+    assert m.read_admitted_case() == (bundle, admission)

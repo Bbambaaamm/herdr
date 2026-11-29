@@ -247,6 +247,17 @@ def deadline_check(admission, *, now=None):
     return admission['deadline_epoch'] - current
 
 
+def read_admitted_case():
+    # Both files are sealed by outer() before entering the private namespace.
+    # Check them together on each fresh process entry, including cold recovery.
+    bundle = validate_bundle(json.loads((ROOT / 'bundle.json').read_bytes()))
+    admission = json.loads((ROOT / 'admission.json').read_bytes())
+    deadline_check(admission)
+    need(admission['nonce'] == bundle['nonce'] and admission['bundle_sha256'] == digest(bundle),
+         'bundle/admission identity changed')
+    return bundle, admission
+
+
 def environment():
     return {'PATH': '/home/agentops/.local/bin:/usr/bin:/bin:/usr/sbin', 'HOME': str(HOME),
             'LANG': 'C.UTF-8', 'SHELL': '/bin/bash', 'XDG_RUNTIME_DIR': '/run/user/1001',
@@ -1049,10 +1060,8 @@ def require_binding(record, policy, bundle, admission):
 
 def inner():
     global _BOUNDARY_VERIFIED
-    bundle = validate_bundle(json.loads((ROOT / 'bundle.json').read_bytes()))
-    admission = json.loads((ROOT / 'admission.json').read_bytes())
-    need(digest(bundle) == admission['bundle_sha256'], 'bundle/admission changed')
-    deadline_check(admission); namespaces = private_boundary(bundle)
+    bundle, admission = read_admitted_case()
+    namespaces = private_boundary(bundle)
     _BOUNDARY_VERIFIED = True
     run(['/usr/sbin/ip', 'link', 'set', 'dev', 'lo', 'up'])
     drop_setup_authority()
@@ -1122,9 +1131,7 @@ def main():
     if args.inner:
         need(not rest, 'unexpected inner argument'); inner(); return
     # These modes can exist only in the private namespace prepared by inner().
-    bundle = validate_bundle(json.loads((ROOT / 'bundle.json').read_bytes()))
-    admission = json.loads((ROOT / 'admission.json').read_bytes())
-    deadline_check(admission)
+    bundle, admission = read_admitted_case()
     sys.path[:0] = [str(ROOT / 'code'), str(ROOT / 'code/agent-stack/bin')]
     if args.sdk:
         sys.path[:0] = [SDK, SDK + '/venv/lib/python3.11/site-packages']
