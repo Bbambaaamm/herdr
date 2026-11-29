@@ -949,7 +949,18 @@ def current_scope_claim(role):
         'shared_contract_changes': [], 'verdict': 'IN_SCOPE'}
 
 
-def local_transport(proposal, delegation, admission):
+def fixture_catalogue(bundle, proposal, admission):
+    """Transport capabilities only. A catalogue entry carries no spending authority."""
+    if bundle['version'] == 1:
+        return {MODEL: 1048576}
+    from herdr.capability import CapabilityRegistry
+    tools = sorted(proposal['tools'] + ['herdr_delegate_child'])
+    inputs, _ = managed_case_routing(tools, proposal['permissions'], iso(admission['started_epoch']))
+    return {row.spec_id: row.context_tokens
+            for row in CapabilityRegistry(inputs['registry']).snapshot.capabilities}
+
+
+def local_transport(proposal, delegation, admission, bundle):
     import base64
     import http.server
     import socket
@@ -963,6 +974,7 @@ def local_transport(proposal, delegation, admission):
         '-subj', '/CN=inference-api.nousresearch.com', '-addext', 'subjectAltName=DNS:inference-api.nousresearch.com',
         '-keyout', key, '-out', cert])
     fixture = import_harness('offline_provider').TeamFixture.for_proposal(proposal, delegation)
+    catalogue = fixture_catalogue(bundle, proposal, admission)
     observed = {'requests': 0, 'errors': [], 'external_http_calls': 0}
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.0'
@@ -979,9 +991,9 @@ def local_transport(proposal, delegation, admission):
         def do_GET(self):
             try:
                 self.bounded(); need(self.path == '/v1/models', 'only local model catalogue allowed')
-                self.reply(200, {'data': [{'id': MODEL, 'pricing': {'prompt': '0', 'completion': '0',
-                    'input_cache_read': '0'}, 'context_length': 1048576,
-                    'top_provider': {'max_completion_tokens': 512}, 'supported_parameters': ['tools', 'max_tokens']}]})
+                self.reply(200, {'data': [{'id': model, 'pricing': {'prompt': '0', 'completion': '0',
+                    'input_cache_read': '0', 'input_cache_write': '0'}, 'context_length': context_limit,
+                    'top_provider': {'max_completion_tokens': 512}, 'supported_parameters': ['tools', 'max_tokens']} for model, context_limit in catalogue.items()]})
             except Exception as error:
                 observed['errors'].append(type(error).__name__); self.reply(400, {'error': 'local fixture stopped'})
         def do_POST(self):
@@ -996,9 +1008,10 @@ def local_transport(proposal, delegation, admission):
                 value = json.loads(base64.urlsafe_b64decode(claim + '=' * (-len(claim) % 4)))
                 need(value.get('sub') == 'herdr-offline-fixture', 'real credential rejected')
                 payload = json.loads(self.rfile.read(length), object_pairs_hook=pairs)
-                need(payload.get('model') == MODEL, 'model substitution denied')
                 names = {item['function']['name'] for item in payload.get('tools', [])}
                 role = 'root' if 'herdr_delegate_child' in names else 'child'
+                need(payload.get('model') in catalogue and (role == 'root' or
+                     payload['model'] == delegation['model']), 'unauthorized fixture model')
                 selected = getattr(fixture, role)
                 if selected.turn == 2:
                     selected.scope_claim = json.loads(run([PY, '-I', '-B',
@@ -1281,7 +1294,7 @@ def inner():
     write(POLICY, policy, mode=0o644); write(POLICY.with_name('launch-plan-issuer.json'), issuer, mode=0o644)
     write(ROOT / 'prepared.json', prepared, mode=0o444)
     proposal = import_harness('offline_pilot').prepare_clean_inputs(ROOT / 'harness/offline_case_inputs.json', CASE, bundle['nonce'])
-    server, fixture, observed = local_transport(proposal, prepared['delegation'], admission)
+    server, fixture, observed = local_transport(proposal, prepared['delegation'], admission, bundle)
     issuer_log = (ROOT / 'issuer.log').open('xb')
     process = subprocess.Popen([PY, '-I', '-B', str(ROOT / 'code/scripts/serve-herdr-launch-plan-issuer.py')],
                                env=environment(), stdout=issuer_log, stderr=issuer_log)
@@ -1296,8 +1309,10 @@ def inner():
         need(fixture.complete and not observed['errors'], 'root/child local fixture incomplete')
         # This observation is NOT a semantic coding DONE or accepted child handoff.
         print(canonical({'schema_version': 'herdr-clean-local-envelope-1', 'local': result,
-            'namespace_observation': namespaces, 'transport': observed, 'source_main': MAIN,
-            'core_patch': bundle['core_patch'], 'composed_runtime_manifest_sha256': MAIN_MANIFEST,
+            'namespace_observation': namespaces, 'transport': observed, 'source_main': bundle['source_main'],
+            **({'reviewed_tree': bundle['reviewed_tree']} if bundle['version'] == 2
+               else {'core_patch': bundle['core_patch']}),
+            'composed_runtime_manifest_sha256': digest(bundle['runtime']['code']['files']),
             'original_evidence': retained_evidence(),
             'physical_local_handoff': True, 'semantic_child_acceptance': 'NOT_ESTABLISHED',
             'parent_dependency_released': False, 'quarantined_until_private_unit_teardown': True,

@@ -628,6 +628,8 @@ def test_managed_case_scheduler_issues_scoped_handoff(m, tmp_path):
     permissions = tuple(sorted(case['permissions']))
     at = m.iso(time.time())
     raw, policy = m.managed_case_routing(tools, permissions, at)
+    assert m.fixture_catalogue({'version': 2}, case, {'started_epoch': time.time()}) == {
+        'fixture/arithmetic-compact': 131072, m.MODEL: 1048576}
     registry = CapabilityRegistry(raw['registry'])
     req = CapabilityRequirement.from_dict(raw['requirement'])
     scope = CapabilityScope.from_dict(raw['scope'])
