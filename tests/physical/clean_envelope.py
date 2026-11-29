@@ -243,15 +243,25 @@ def inspect_reviewed_source(repository, source, commit):
 
 
 def validate_bundle(value):
-    closed(value, ('version', 'source_main', 'case_sha256', 'nonce', 'runtime',
-                   'harness', 'system', 'check_runtime', 'caps', 'shared_before', 'core_patch'))
-    need(value['version'] == 1 and value['source_main'] == MAIN and value['case_sha256'] == CASE
-         and NONCE.fullmatch(value['nonce'] or '') and value['caps'] == CAPS, 'envelope binding changed')
-    patch = closed(value['core_patch'], ('baseline_main', 'baseline_manifest_sha256', 'files', 'manifest_sha256', 'source_sha'))
-    need(patch['baseline_main'] == MAIN and patch['baseline_manifest_sha256'] == BASE_MAIN_MANIFEST
-         and patch['files'] == CORE_PATCH and patch['manifest_sha256'] == PATCH_MANIFEST
-         and digest(patch['files']) == PATCH_MANIFEST and isinstance(patch['source_sha'], str)
-         and re.fullmatch(r'[0-9a-f]{40}', patch['source_sha']), 'reviewed core patch binding changed')
+    managed = type(value) is dict and value.get('version') == 2
+    common = ('version', 'source_main', 'case_sha256', 'nonce', 'runtime', 'harness',
+              'system', 'check_runtime', 'caps', 'shared_before')
+    closed(value, (*common, 'reviewed_tree' if managed else 'core_patch'))
+    need(type(value['version']) is int and value['version'] in (1, 2)
+         and value['case_sha256'] == CASE and NONCE.fullmatch(value['nonce'] or '')
+         and value['caps'] == CAPS, 'envelope binding changed')
+    if managed:
+        # v2 describes a proposed run; structure alone can never authorize execution.
+        need(isinstance(value['source_main'], str) and re.fullmatch('[0-9a-f]{40}', value['source_main'])
+             and isinstance(value['reviewed_tree'], str) and re.fullmatch('[0-9a-f]{40}', value['reviewed_tree']),
+             'reviewed managed Git identity required')
+    else:
+        need(value['source_main'] == MAIN, 'historical source required')
+        patch = closed(value['core_patch'], ('baseline_main', 'baseline_manifest_sha256', 'files', 'manifest_sha256', 'source_sha'))
+        need(patch['baseline_main'] == MAIN and patch['baseline_manifest_sha256'] == BASE_MAIN_MANIFEST
+             and patch['files'] == CORE_PATCH and patch['manifest_sha256'] == PATCH_MANIFEST
+             and digest(patch['files']) == PATCH_MANIFEST and isinstance(patch['source_sha'], str)
+             and re.fullmatch(r'[0-9a-f]{40}', patch['source_sha']), 'reviewed core patch binding changed')
     runtime = closed(value['runtime'], ('code', 'sdk', 'python', 'native'))
     for name in ('code', 'sdk', 'python'):
         row = closed(runtime[name], ('source', 'files', 'executable_files', 'max_bytes', 'max_file_bytes'))
@@ -264,7 +274,8 @@ def validate_bundle(value):
             relative(path); need(SHA.fullmatch(sha or ''), 'manifest digest required')
         need(isinstance(row['executable_files'], list) and set(row['executable_files']) <= set(row['files']),
              'executable inventory changed')
-    need(digest(runtime['code']['files']) == MAIN_MANIFEST
+    if not managed:
+        need(digest(runtime['code']['files']) == MAIN_MANIFEST
          and all(runtime['code']['files'].get(p) == sha for p, sha in CORE_PATCH.items()),
          'composed runtime manifest changed')
     need(digest(runtime['sdk']['files']) == SDK_MANIFEST
@@ -414,7 +425,9 @@ def inventory(root, expected):
 def outer(bundle_path, bundle_sha, source, harness, evidence):
     need(EXECUTABLE_SOURCE_READY, 'pinned core lacks a safe admitted child snapshot/write partition; do not run this draft')
     need(sys.platform == 'linux' and os.geteuid() == 0, 'separately approved Linux administrator run required')
-    bundle = validate_bundle(load_pin(bundle_path, bundle_sha))
+    bundle = load_pin(bundle_path, bundle_sha)
+    validate_bundle(bundle)
+    need(bundle['version'] == 1, 'managed execution requires fresh approved settlement and runtime authority')
     need(digest(bundle) == bundle_sha, 'canonical approved bundle bytes required')
     verify_unit(bundle)
     evidence = Path(evidence)
@@ -628,7 +641,22 @@ def root_grant(bundle, proposal, admission, private, task):
     from herdr.delegation_tool import ARGUMENTS
     rules.append(ToolRule('herdr_delegate_child', RiskClass.DELEGATION, allowed_arg_keys=ARGUMENTS,
                           requires_sandbox=True))
-    scope = CapabilityScope(providers=('nous',), capabilities=('reasoning',), executors=('hermes-runtime',),
+    capabilities, executors = ('reasoning',), ('hermes-runtime',)
+    if bundle['version'] == 2:
+        # Seal a single concrete executor. The scheduler later selects again under
+        # its real allocation and must agree with this original host grant.
+        from herdr.capability import CapabilityRegistry, CapabilityRequirement, CapabilityScope as RouteScope, RuntimeStateSnapshot
+        from herdr.routing import select_route
+        inputs, _ = managed_case_routing(tools, proposal['permissions'], iso(admission['started_epoch']))
+        registry = CapabilityRegistry(inputs['registry'])
+        requirement = CapabilityRequirement.from_dict(inputs['requirement'])
+        decision = select_route(registry, requirement, RouteScope.from_dict(inputs['scope']),
+            tuple(RuntimeStateSnapshot.from_dict(row) for row in inputs['runtime_state']),
+            at=iso(time.time()), policy_version='router-v5-policy-1')
+        need(decision.selected_executor is not None, 'no eligible arithmetic executor')
+        capabilities = tuple(cap.id for cap in registry.snapshot.capabilities)
+        executors = (decision.selected_executor,)
+    scope = CapabilityScope(providers=('nous',), capabilities=capabilities, executors=executors,
         tools=tuple(tools), permissions=tuple(proposal['permissions']), regions=('global',),
         data_classes=(DataClass.INTERNAL,), input_modalities=('text',), output_modalities=('text',),
         max_cost_microusd=0, max_context_tokens=1048576, max_egress=Egress.GLOBAL,
@@ -692,8 +720,84 @@ def budgets(bundle):
     quote = {'provider': 'nous', 'model': MODEL, 'api_mode': 'chat_completions', 'base_url': URL,
              'max_request_bytes': 524288, 'max_output_tokens': 512, 'max_tokens': 66048,
              'max_cost_microusd': 0, 'max_work_ms': 30000}
-    return ({'version': 1, 'allocation': asdict(parent), 'ancestors': [], 'model_quotes': [quote]},
+    quotes = [quote]
+    if bundle['version'] == 2:
+        quotes.append(dict(quote, model='fixture/arithmetic-compact'))
+    return ({'version': 1, 'allocation': asdict(parent), 'ancestors': [], 'model_quotes': quotes},
             {'version': 1, 'allocation': asdict(child), 'ancestors': [asdict(parent)], 'model_quotes': [quote]})
+
+
+def managed_case_routing(tools, permissions, observed_at):
+    """Closed arithmetic fixture inputs. Only the admitted host may install them in a plan."""
+    from herdr.capability import (CapabilityDescriptor, CapabilityRegistry, CapabilityRequirement,
+        CapabilityScope, DataClass, DataPolicy, Egress, ExecutorDescriptor, Health, Latency,
+        ProviderDescriptor, RegistrySnapshot, Retention, RuntimeStateSnapshot, Training)
+    from herdr.evidence import digest as route_digest
+
+    policy = DataPolicy(('global',), (DataClass.INTERNAL,), Egress.GLOBAL,
+                        Retention.INDEFINITE, Training.ALLOWED)
+    capability = CapabilityDescriptor('reasoning', '1', MODEL, ('coding', 'tool_use'),
+        ('text',), ('text',), 1048576, 1048576, 512, 'standard', policy)
+    compact = CapabilityDescriptor('reasoning-compact', '1', 'fixture/arithmetic-compact',
+        ('coding', 'tool_use'), ('text',), ('text',), 131072, 130560, 512,
+        'standard', policy)
+    capabilities = (capability, compact)
+    executors = tuple(ExecutorDescriptor(name, '1', 'nous', cap.id, 'hermes-runtime',
+        'adapter', 'http', 'stateless', tuple(tools)) for name, cap in
+        (('hermes-runtime-wide', capability), ('hermes-runtime', compact)))
+    ids = tuple(cap.id for cap in capabilities)
+    provider = ProviderDescriptor('nous', '1', ids, 'synthetic-arithmetic-only', policy,
+                                  ('http',), ('stateless',))
+    registry = CapabilityRegistry(RegistrySnapshot(capabilities, (provider,), executors))
+    scope = CapabilityScope(('nous',), ids, tuple(e.id for e in executors), tuple(tools),
+        tuple(permissions), ('global',), (DataClass.INTERNAL,), ('text',), ('text',),
+        0, 1048576, Egress.GLOBAL, Retention.INDEFINITE, Training.ALLOWED)
+    requirement = CapabilityRequirement(capability.id, ('coding', 'tool_use'), ('text',),
+        ('text',), tuple(tools), tuple(permissions), 'global', DataClass.INTERNAL,
+        Egress.GLOBAL, Retention.INDEFINITE, Training.ALLOWED, 66048, 65536, 512, 0,
+        alternative_capabilities=(compact.id,))
+    observations = [RuntimeStateSnapshot(e.id, observed_at, GRANT_TTL, Health.HEALTHY,
+        CAPS['local_requests'], 0, None, registry.snapshot.hash, requirement.hash).to_json()
+        for e in executors]
+    inputs = dict(registry=registry.snapshot.to_json(), scope=scope.to_json(),
+                  requirement=requirement.to_json(), runtime_state=observations)
+    routing = dict(enabled=True, capability_id=capability.id, policy_version='router-v5-policy-1',
+        policy_profile='herdr-core', registry_hash=registry.snapshot.hash, scope_hash=scope.hash,
+        requirement_hash=requirement.hash, requirement_tools_sha256=route_digest(sorted(tools)),
+        requirement_permissions_sha256=route_digest(sorted(permissions)))
+    return inputs, routing
+
+
+def prepare_managed_route(repository, source, commit, case_file, nonce):
+    """Build and exercise a proposal without mount publication, an SDK launch or an external request."""
+    proof = inspect_reviewed_source(repository, source, commit)
+    source = Path(source)
+    harness = source / 'tests/physical/clean_envelope.py'
+    need(harness.resolve(strict=True) == harness and Path(__file__).read_bytes() == harness.read_bytes(),
+         'running preparation code differs from reviewed source')
+    case = source / 'tests/physical/offline_case_inputs.json'
+    need(Path(case_file).resolve(strict=True) == case and NONCE.fullmatch(nonce or ''),
+         'exact reviewed case and fresh nonce required')
+    pilot_path = source / 'tests/physical/offline_pilot.py'
+    pilot_spec = importlib.util.spec_from_file_location('reviewed_arithmetic_pilot', pilot_path)
+    pilot = importlib.util.module_from_spec(pilot_spec)
+    pilot_spec.loader.exec_module(pilot)
+    proposal = pilot.prepare_clean_inputs(case, CASE, nonce)
+    from herdr.capability import CapabilityRegistry, CapabilityRequirement, CapabilityScope, RuntimeStateSnapshot
+    from herdr.routing import select_route
+
+    tools = sorted(proposal['tools'] + ['herdr_delegate_child'])
+    at = iso(time.time())
+    inputs, policy = managed_case_routing(tools, proposal['permissions'], at)
+    registry = CapabilityRegistry(inputs['registry'])
+    requirement = CapabilityRequirement.from_dict(inputs['requirement'])
+    decision = select_route(registry, requirement, CapabilityScope.from_dict(inputs['scope']),
+        tuple(RuntimeStateSnapshot.from_dict(row) for row in inputs['runtime_state']),
+        at=at, policy_version=policy['policy_version'])
+    need(decision.selected_executor is not None, 'no eligible arithmetic executor')
+    return dict(status='PROPOSAL_ONLY_NOT_ADMITTED', source=proof, case_sha256=CASE, nonce=nonce,
+        managed_routing=inputs, routing_v5=policy, preview=decision.to_json(),
+        external_model_calls=0, host_authority_issued=False)
 
 
 def configure_work(bundle, proposal, admission):
@@ -706,7 +810,8 @@ def configure_work(bundle, proposal, admission):
     task = dict(bind_proposal(bundle, proposal))
     tools = sorted(proposal['tools'] + ['herdr_delegate_child'])
     task.update(issue=0, safety_profile='herdr-core', agent='quantlab-hermes',
-        routing={'selected_agent': 'quantlab-hermes', 'model': MODEL, 'fallback_model': None},
+        routing=({'selected_agent': 'quantlab-hermes'} if bundle['version'] == 2 else
+                 {'selected_agent': 'quantlab-hermes', 'model': MODEL, 'fallback_model': None}),
         hermes_profile='quantlab', parent_role='writer', parent_tools=tools,
         parent_permissions=proposal['permissions'], worktree_root=str(HOME / 'worktrees'),
         spec_hash='sha256:' + proposal['case_sha256'], completion_plan={'base_sha': base},
@@ -739,6 +844,10 @@ def configure_work(bundle, proposal, admission):
     graph = {'envelope': {'issue': task['repo'] + '#0', 'spec_hash': task['spec_hash'],
         'graph_version': '1.1.0', 'created_at': iso(admission['started_epoch']), 'planner': 'offline-clean',
         'max_nodes': 2, 'max_depth': 2, 'max_fanout': 1, 'policy_profile': 'herdr-core'}, 'nodes': [node]}
+    if bundle['version'] == 2:
+        inputs, routing = managed_case_routing(tools, proposal['permissions'], iso(admission['started_epoch']))
+        definition['managed_routing'] = inputs
+        node['model_policy'] = {'routing_v5': routing}
     definition['reviewed_graph'] = {'version': 1, 'graph': graph,
                                     'graph_sha256': TaskGraph.parse_planner_output(graph).graph_hash()}
     private = json.loads((ROOT / 'private-launch.json').read_bytes())
@@ -1209,14 +1318,23 @@ def main():
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument('--inspect', action='store_true')
     modes.add_argument('--inspect-reviewed-source', metavar='COMMIT')
+    modes.add_argument('--prepare-managed-routing', metavar='COMMIT')
     modes.add_argument('--execute-approved-clean-envelope', action='store_true')
     modes.add_argument('--scope', choices=('root', 'child'))
     for mode in ('inner', 'prepare-user', 'host', 'recover', 'sdk'):
         modes.add_argument('--' + mode, action='store_true')
     parser.add_argument('--bundle'); parser.add_argument('--sha256')
     parser.add_argument('--source'); parser.add_argument('--harness'); parser.add_argument('--evidence')
-    parser.add_argument('--repository')
+    parser.add_argument('--repository'); parser.add_argument('--case'); parser.add_argument('--nonce')
     args, rest = parser.parse_known_args()
+    if args.prepare_managed_routing is not None:
+        need(args.repository and args.source and args.case and args.nonce and not
+             (rest or args.bundle or args.sha256 or args.harness or args.evidence),
+             'managed proposal requires repository, source, case and nonce')
+        print(canonical(prepare_managed_route(args.repository, args.source,
+            args.prepare_managed_routing, args.case, args.nonce)).decode())
+        return
+    need(args.case is None and args.nonce is None, 'unexpected proposal argument')
     if args.inspect_reviewed_source is not None:
         need(args.repository and args.source and not (rest or args.bundle or args.sha256 or args.harness or args.evidence),
              'source inspection requires only repository, source and commit')

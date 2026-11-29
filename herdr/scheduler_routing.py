@@ -450,14 +450,15 @@ def build_execution_handoff(
     capabilities = {item.id: item for item in registry.snapshot.capabilities}
     providers = {item.id: item for item in registry.snapshot.providers}
     executors = {item.id: item for item in registry.snapshot.executors}
-    capability_desc = capabilities.get(requirement.capability_id)
     provider_desc = providers.get(decision.selected_provider)
     executor_desc = executors.get(decision.selected_executor)
+    capability_desc = capabilities.get(executor_desc.capability_id) if executor_desc is not None else None
+    permitted = {requirement.capability_id, *requirement.alternative_capabilities}
     if (capability_desc is None or provider_desc is None or executor_desc is None
             or executor_desc.provider_id != decision.selected_provider
-            or executor_desc.capability_id != requirement.capability_id
+            or executor_desc.capability_id not in permitted or executor_desc.capability_id not in policy.capabilities
             or capability_desc.spec_id != decision.selected_model
-            or requirement.capability_id not in provider_desc.capability_refs
+            or executor_desc.capability_id not in provider_desc.capability_refs
             or decision.selected_provider not in policy.providers
             or decision.selected_executor not in policy.executors):
         raise RoutingIntegrationError("handoff selected capability/model is not authorized")

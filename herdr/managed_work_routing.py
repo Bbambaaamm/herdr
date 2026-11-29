@@ -1,6 +1,6 @@
 """Router v5 admission for the existing authenticated ordinary work launcher."""
 import json
-from dataclasses import fields
+from dataclasses import fields, replace
 from datetime import datetime, timezone
 
 from .capability import CapabilityRegistry, CapabilityRequirement, CapabilityScope, RuntimeStateSnapshot
@@ -50,8 +50,15 @@ def bind_managed_work_route(factory, task, launch, parent):
         return scheduler
 
     def handoff_for(scheduler, route):
-        return scheduler.prepare_managed_execution_handoff(route, identity=identity,
+        handoff = scheduler.prepare_managed_execution_handoff(route, identity=identity,
             registry=registry, requirement=requirement, policy=scope, budget_gate=factory.budget_authority)
+
+        selected = next(row for row in registry.snapshot.executors if row.id == handoff.selected_executor)
+        concrete_scope = replace(scope, providers=(selected.provider_id,),
+                                 capabilities=(selected.capability_id,), executors=(selected.id,))
+        require(tuple(grant.scope.executors) == (selected.id,)
+                and concrete_scope.is_subset_of(grant.scope), "managed route differs from sealed launch")
+        return handoff
 
     with parent_attempt_guard(root, identity.task_id, identity.run_token):
         scheduler = read_scheduler()
@@ -76,9 +83,6 @@ def bind_managed_work_route(factory, task, launch, parent):
                     and route.routing_input.budget_allocation_id == allocation.allocation_id,
                     "retained managed routing attempt changed")
         issued = handoff_for(scheduler, route)
-        require(issued.selected_provider in grant.scope.providers
-                and tuple(grant.scope.executors) == (issued.selected_executor,),
-                "managed route differs from sealed launch")
         receipt = {"identity": attempt_binding, "role": parent.graph.nodes[0].role, "grant_sha256": grant.hash,
                    "graph_sha256": parent.graph_sha256, "routing": route.audit_event()}
         if original_record is None:

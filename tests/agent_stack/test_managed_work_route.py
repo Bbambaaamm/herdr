@@ -48,10 +48,14 @@ def test_canonical_work_route_is_issued_and_revalidated_for_same_attempt(tmp_pat
     monkeypatch.setattr("herdr.work_configuration._original_work_admission",
                         lambda *_: (None, factory.host_admission))
     grant = SimpleNamespace(identity=identity, hash="d"*64, is_active=lambda:True,
-                            scope=SimpleNamespace(providers=("a",), executors=("a-runtime",)))
+                            scope=replace(args["policy"], providers=("a",), executors=("a-runtime",)))
     launch = SimpleNamespace(grant=grant)
     with pytest.raises(WorkContractError, match="managed route unavailable"):
         authorize_managed_effect(factory, identity, grant.hash, "a", "logical-spec")
+    narrowed = SimpleNamespace(**vars(grant))
+    narrowed.scope = replace(grant.scope, capabilities=("different-capability",))
+    with pytest.raises(WorkContractError, match="differs from sealed launch"):
+        bind_managed_work_route(factory, task, SimpleNamespace(grant=narrowed), parent)
     bind_managed_work_route(factory, task, launch, parent)
     selected = authorize_managed_effect(factory, identity, grant.hash, "a", "logical-spec")
     assert selected.attempt == 1 and selected.selected_model != node.model_policy["model"]

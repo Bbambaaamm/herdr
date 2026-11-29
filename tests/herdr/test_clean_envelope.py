@@ -610,3 +610,54 @@ def test_inspect_reviewed_source_checks_complete_git_tree(m, tmp_path, change):
         commit = git('rev-parse', 'HEAD')
     with pytest.raises(m.Denied):
         m.inspect_reviewed_source(repo, source, commit)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux Clean Envelope rehearsal')
+def test_managed_case_scheduler_issues_scoped_handoff(m, tmp_path):
+    from herdr.capability import CapabilityRegistry, CapabilityRequirement, CapabilityScope, RuntimeStateSnapshot
+    from herdr.evidence import digest
+    from herdr.scheduler import AuditLog, DynamicChildScheduler
+    from herdr.scheduler_routing import select_managed_task_route
+    from herdr.security import InvocationIdentity
+    from herdr.taskgraph import GRAPH_VERSION, TaskGraph, TaskGraphEnvelope, TaskNode
+    from herdr.work_budget import BudgetAllocation, BudgetLimits, WorkBudgetAuthority
+
+    case = load('offline_pilot').prepare_clean_inputs(
+        ROOT / 'tests/physical/offline_case_inputs.json', m.CASE, 'a' * 32)
+    tools = tuple(sorted(case['tools'] + ['herdr_delegate_child']))
+    permissions = tuple(sorted(case['permissions']))
+    at = m.iso(time.time())
+    raw, policy = m.managed_case_routing(tools, permissions, at)
+    registry = CapabilityRegistry(raw['registry'])
+    req = CapabilityRequirement.from_dict(raw['requirement'])
+    scope = CapabilityScope.from_dict(raw['scope'])
+    state = tuple(RuntimeStateSnapshot.from_dict(row) for row in raw['runtime_state'])
+    node = TaskNode(case['task_seed']['id'], None, 'task', 'writer', case['task_seed']['prompt'],
+        [], [{'kind': 'candidate_commit'}], (), 0, 'standard', {'routing_v5': policy},
+        tools, permissions, 900, 1)
+    scheduler = DynamicChildScheduler(audit_log=AuditLog(tmp_path / 'scheduler.jsonl'))
+    graph = TaskGraph(TaskGraphEnvelope(issue='Bbambaaamm/herdr#184', spec_hash='sha256:' + m.CASE,
+        graph_version=GRAPH_VERSION, created_at=at, planner='offline-clean', policy_profile='herdr-core'), (node,))
+    scheduler.submit(graph, repo='Bbambaaamm/herdr', issue='184')
+    scheduler.dispatch(task_ids={node.id})
+    record = scheduler.record_for(node.id)
+    record.parent_agent_id = 'fixture-supervisor'
+    record.parent_task_id = 'offline-envelope'
+    caller = InvocationIdentity(m.CONSUMER, record.agent_id, record.parent_agent_id,
+        record.parent_task_id, node.id, record.run_token, record.lease.fencing_token)
+    allocation = BudgetAllocation(digest('allocation'), caller.consumer, digest('work'),
+        digest('lineage'), digest('authorization'), BudgetLimits(900000,900000,2,1056768,0,2,0,1,1))
+    (tmp_path / 'budget.jsonl').touch(mode=0o600)
+    budget = WorkBudgetAuthority(audit_log=AuditLog(tmp_path / 'budget.jsonl'), authorize=lambda **_: allocation)
+    budget.open(consumer=caller.consumer, work_key=allocation.work_key, lineage_key=allocation.lineage_key,
+                authorization_reference=allocation.authorization_reference)
+    gate = dict(identity=caller, registry=registry, requirement=req, policy=scope, budget_gate=budget)
+    route = select_managed_task_route(task=node, runtime_state=state, at=at,
+        policy_version=policy['policy_version'], policy_profile='herdr-core',
+        budget_allocation_id=allocation.allocation_id, expected_registry_hash=registry.snapshot.hash,
+        expected_requirement_hash=req.hash, **gate)
+    handoff = scheduler.prepare_managed_execution_handoff(route, **gate)
+    assert (route.decision.selected_model, route.decision.selected_executor) == (
+        'fixture/arithmetic-compact', 'hermes-runtime')
+    handoff.authorize(identity=caller, budget_gate=budget, provider='nous', model=route.decision.selected_model)
+    assert budget.snapshot(allocation.allocation_id)['charged_upper_bounds']['model_calls'] == 0
