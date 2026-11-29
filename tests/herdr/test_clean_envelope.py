@@ -577,10 +577,13 @@ def test_inspect_reviewed_source_checks_complete_git_tree(m, tmp_path, change):
     commit = git('rev-parse', 'HEAD')
     tree = git('rev-parse', 'HEAD^{tree}')
     (source / 'bin').mkdir()
+    for directory in (source, source / 'bin'):
+        directory.chmod(0o700)
     tool = source / 'bin/tool'
     tool.write_bytes(b'first\n')
     tool.chmod(0o555)
     (source / 'notes').write_bytes(b'reviewed\n')
+    (source / 'notes').chmod(0o444)
     if change == 'none':
         assert m.inspect_reviewed_source(repo, source, commit) == {
             'tree': tree, 'commit': commit, 'files': 2, 'bytes': 15}
