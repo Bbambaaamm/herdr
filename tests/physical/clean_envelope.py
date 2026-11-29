@@ -718,11 +718,11 @@ def budgets(bundle):
     child = BudgetAllocation(key('child'), CONSUMER, key('child-work'), parent.lineage_key,
         parent.authorization_reference, replace(limits, max_model_calls=8), parent.allocation_id)
     quote = {'provider': 'nous', 'model': MODEL, 'api_mode': 'chat_completions', 'base_url': URL,
-             'max_request_bytes': 524288, 'max_output_tokens': 512, 'max_tokens': 66048,
+             'max_request_bytes': 65536 if bundle['version'] == 2 else 524288, 'max_output_tokens': 512, 'max_tokens': 66048,
              'max_cost_microusd': 0, 'max_work_ms': 30000}
     quotes = [quote]
     if bundle['version'] == 2:
-        quotes.append(dict(quote, model='fixture/arithmetic-compact'))
+        quotes.append(dict(quote, model='fixture/arithmetic-compact:free'))
     return ({'version': 1, 'allocation': asdict(parent), 'ancestors': [], 'model_quotes': quotes},
             {'version': 1, 'allocation': asdict(child), 'ancestors': [asdict(parent)], 'model_quotes': [quote]})
 
@@ -738,7 +738,7 @@ def managed_case_routing(tools, permissions, observed_at):
                         Retention.INDEFINITE, Training.ALLOWED)
     capability = CapabilityDescriptor('reasoning', '1', MODEL, ('coding', 'tool_use'),
         ('text',), ('text',), 1048576, 1048576, 512, 'standard', policy)
-    compact = CapabilityDescriptor('reasoning-compact', '1', 'fixture/arithmetic-compact',
+    compact = CapabilityDescriptor('reasoning-compact', '1', 'fixture/arithmetic-compact:free',
         ('coding', 'tool_use'), ('text',), ('text',), 131072, 130560, 512,
         'standard', policy)
     capabilities = (capability, compact)
@@ -1016,7 +1016,11 @@ def local_transport(proposal, delegation, admission, bundle):
                 if selected.turn == 2:
                     selected.scope_claim = json.loads(run([PY, '-I', '-B',
                         str(ROOT / 'harness/clean_envelope.py'), '--scope', role], user=True, timeout=20))
-                self.reply(200, fixture.answer(payload))
+                answer = fixture.answer(payload)
+                if bundle['version'] == 2:
+                    # This deterministic peer has no prompt cache. Report both counters explicitly.
+                    answer['usage'].update(prompt_tokens_details={'cached_tokens': 0}, cache_write_tokens=0)
+                self.reply(200, answer)
             except Exception as error:
                 observed['errors'].append(type(error).__name__); self.reply(400, {'error': 'local fixture stopped'})
     server = http.server.HTTPServer(('127.0.0.1', 443), Handler)

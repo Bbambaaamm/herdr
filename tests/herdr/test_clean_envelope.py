@@ -615,12 +615,12 @@ def test_inspect_reviewed_source_checks_complete_git_tree(m, tmp_path, change):
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux Clean Envelope rehearsal')
 def test_managed_case_scheduler_issues_scoped_handoff(m, tmp_path):
     from herdr.capability import CapabilityRegistry, CapabilityRequirement, CapabilityScope, RuntimeStateSnapshot
-    from herdr.evidence import digest
+    from types import SimpleNamespace
     from herdr.scheduler import AuditLog, DynamicChildScheduler
     from herdr.scheduler_routing import select_managed_task_route
     from herdr.security import InvocationIdentity
     from herdr.taskgraph import GRAPH_VERSION, TaskGraph, TaskGraphEnvelope, TaskNode
-    from herdr.work_budget import BudgetAllocation, BudgetLimits, WorkBudgetAuthority
+    from herdr.work_budget_configuration import bind_budget
 
     case = load('offline_pilot').prepare_clean_inputs(
         ROOT / 'tests/physical/offline_case_inputs.json', m.CASE, 'a' * 32)
@@ -629,7 +629,7 @@ def test_managed_case_scheduler_issues_scoped_handoff(m, tmp_path):
     at = m.iso(time.time())
     raw, policy = m.managed_case_routing(tools, permissions, at)
     assert m.fixture_catalogue({'version': 2}, case, {'started_epoch': time.time()}) == {
-        'fixture/arithmetic-compact': 131072, m.MODEL: 1048576}
+        'fixture/arithmetic-compact:free': 131072, m.MODEL: 1048576}
     registry = CapabilityRegistry(raw['registry'])
     req = CapabilityRequirement.from_dict(raw['requirement'])
     scope = CapabilityScope.from_dict(raw['scope'])
@@ -647,12 +647,13 @@ def test_managed_case_scheduler_issues_scoped_handoff(m, tmp_path):
     record.parent_task_id = 'offline-envelope'
     caller = InvocationIdentity(m.CONSUMER, record.agent_id, record.parent_agent_id,
         record.parent_task_id, node.id, record.run_token, record.lease.fencing_token)
-    allocation = BudgetAllocation(digest('allocation'), caller.consumer, digest('work'),
-        digest('lineage'), digest('authorization'), BudgetLimits(900000,900000,2,1056768,0,2,0,1,1))
-    (tmp_path / 'budget.jsonl').touch(mode=0o600)
-    budget = WorkBudgetAuthority(audit_log=AuditLog(tmp_path / 'budget.jsonl'), authorize=lambda **_: allocation)
-    budget.open(consumer=caller.consumer, work_key=allocation.work_key, lineage_key=allocation.lineage_key,
-                authorization_reference=allocation.authorization_reference)
+    parent_budget, child_budget = m.budgets({'version': 2})
+    factory = SimpleNamespace()
+    storage = tmp_path / 'private'
+    storage.mkdir(mode=0o700)
+    allocation = bind_budget(factory, parent_budget, storage=storage)
+    budget = factory.budget_authority
+    bind_budget(SimpleNamespace(), child_budget, storage=storage)
     gate = dict(identity=caller, registry=registry, requirement=req, policy=scope, budget_gate=budget)
     route = select_managed_task_route(task=node, runtime_state=state, at=at,
         policy_version=policy['policy_version'], policy_profile='herdr-core',
@@ -660,6 +661,6 @@ def test_managed_case_scheduler_issues_scoped_handoff(m, tmp_path):
         expected_requirement_hash=req.hash, **gate)
     handoff = scheduler.prepare_managed_execution_handoff(route, **gate)
     assert (route.decision.selected_model, route.decision.selected_executor) == (
-        'fixture/arithmetic-compact', 'hermes-runtime')
+        'fixture/arithmetic-compact:free', 'hermes-runtime')
     handoff.authorize(identity=caller, budget_gate=budget, provider='nous', model=route.decision.selected_model)
     assert budget.snapshot(allocation.allocation_id)['charged_upper_bounds']['model_calls'] == 0
