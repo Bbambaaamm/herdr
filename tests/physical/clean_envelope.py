@@ -147,6 +147,101 @@ def load_pin(path, sha, *, owner=0):
                       parse_constant=lambda _: (_ for _ in ()).throw(Denied('nonfinite JSON')))
 
 
+def inspect_reviewed_source(repository, source, commit):
+    """Point-in-time comparison for preparation. Admission must independently pin execution bytes."""
+    need(sys.platform == 'linux' and os.geteuid() != 0, 'source inspection must run as the test operator')
+    need(isinstance(commit, str) and re.fullmatch('[0-9a-f]{40}', commit),
+         'exact reviewed Git commit required')
+    source = Path(source)
+    need(source.is_absolute() and source.resolve(strict=True) == source and source.is_dir(),
+         'canonical composed source root required')
+    git = ['/usr/bin/git', '--no-replace-objects', '-C', str(repository)]
+    env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_OPTIONAL_LOCKS': '0',
+           'GIT_NO_LAZY_FETCH': '1'}
+    def object_info(*args, limit=4096):
+        import selectors
+        with subprocess.Popen([*git, *args], env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            try:
+                data = bytearray()
+                deadline = time.monotonic() + 30
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        need(remaining > 0 and selector.select(remaining), 'Git inventory timeout')
+                        block = os.read(process.stdout.fileno(), min(65536, limit + 1 - len(data)))
+                        if not block:
+                            break
+                        data.extend(block)
+                        need(len(data) <= limit, 'Git output exceeds bound')
+                need(process.wait(timeout=max(0, deadline - time.monotonic())) == 0, 'Git inspection failed')
+                return bytes(data)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    need(object_info('cat-file', '-t', commit).strip() == b'commit', 'reviewed commit required')
+    raw = object_info('ls-tree', '-rz', '--full-tree', commit, limit=8 * 1024 * 1024)
+    need(raw.endswith(b'\0'), 'incomplete Git inventory')
+    expected = {}
+    for entry in raw.split(b'\0')[:-1]:
+        header, path = entry.split(b'\t', 1)
+        mode, kind, blob = header.decode('ascii').split()
+        name = path.decode('utf-8')
+        relative(name)
+        need(mode in ('100644', '100755') and kind == 'blob' and name not in expected,
+             'unsupported Git tree entry')
+        expected[name] = mode, blob
+    need(0 < len(expected) <= 30000, 'bounded source inventory required')
+    directories = {source / parent for name in expected for parent in PurePosixPath(name).parents}
+    found = set()
+    total = 0
+    root_identity = source.lstat()
+    owners = {0, os.geteuid()}
+    def scan_failed(error):
+        raise error
+    for directory, children, names, parent_fd in os.fwalk(source, onerror=scan_failed):
+        need(Path(directory) in directories, 'unexpected source directory')
+        directory_info = os.fstat(parent_fd)
+        need(directory_info.st_uid in owners and not directory_info.st_mode & 0o7022,
+             'unsafe composed directory metadata')
+        for name in children:
+            info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            need(stat.S_ISDIR(info.st_mode), 'source directory substitution')
+        for name in names:
+            member = (Path(directory) / name).relative_to(source).as_posix()
+            need(member in expected, 'unlisted composed source file')
+            mode, blob = expected[member]
+            named_before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            need(stat.S_ISREG(named_before.st_mode), 'nonregular composed source member')
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent_fd)
+            try:
+                info = os.fstat(fd)
+                need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid in owners
+                     and not info.st_mode & 0o7022 and info.st_size <= 268435456
+                     and bool(info.st_mode & stat.S_IXUSR) == (mode == '100755'),
+                     'composed source type or executable mode differs')
+                total += info.st_size
+                need(total <= 600000000, 'composed source exceeds bound')
+                h = hashlib.sha1(f'blob {info.st_size}\0'.encode())
+                remaining = info.st_size
+                while remaining:
+                    block = os.read(fd, min(65536, remaining))
+                    need(bool(block), 'short composed source file')
+                    h.update(block)
+                    remaining -= len(block)
+                named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                need(not os.read(fd, 1) and stamp(os.fstat(fd)) == stamp(info) == stamp(named) == stamp(named_before)
+                     and h.hexdigest() == blob, 'composed source differs from Git')
+            finally:
+                os.close(fd)
+            found.add(member)
+    need(found == set(expected) and stamp(root_identity) == stamp(source.lstat()),
+         'missing composed source file or changed root')
+    return {'commit': commit, 'tree': object_info('rev-parse', commit + '^{tree}').decode().strip(),
+            'files': len(found), 'bytes': total}
+
+
 def validate_bundle(value):
     closed(value, ('version', 'source_main', 'case_sha256', 'nonce', 'runtime',
                    'harness', 'system', 'check_runtime', 'caps', 'shared_before', 'core_patch'))
@@ -1113,13 +1208,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument('--inspect', action='store_true')
+    modes.add_argument('--inspect-reviewed-source', metavar='COMMIT')
     modes.add_argument('--execute-approved-clean-envelope', action='store_true')
     modes.add_argument('--scope', choices=('root', 'child'))
     for mode in ('inner', 'prepare-user', 'host', 'recover', 'sdk'):
         modes.add_argument('--' + mode, action='store_true')
     parser.add_argument('--bundle'); parser.add_argument('--sha256')
     parser.add_argument('--source'); parser.add_argument('--harness'); parser.add_argument('--evidence')
+    parser.add_argument('--repository')
     args, rest = parser.parse_known_args()
+    if args.inspect_reviewed_source is not None:
+        need(args.repository and args.source and not (rest or args.bundle or args.sha256 or args.harness or args.evidence),
+             'source inspection requires only repository, source and commit')
+        print(canonical(inspect_reviewed_source(args.repository, args.source, args.inspect_reviewed_source)).decode())
+        return
+    need(args.repository is None, 'repository is only for source inspection')
     if args.inspect:
         need(not rest, 'unexpected inspection argument')
         print(canonical(validate_bundle(load_pin(args.bundle, args.sha256))).decode()); return

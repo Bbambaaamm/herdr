@@ -551,3 +551,59 @@ def test_private_entry_accepts_matching_fresh_sealed_inputs(m, bundle, tmp_path,
     (tmp_path / 'admission.json').write_bytes(m.canonical(admission))
     (tmp_path / 'bundle.json').write_bytes(m.canonical(bundle))
     assert m.read_admitted_case() == (bundle, admission)
+
+
+@pytest.mark.skipif(sys.platform != 'linux' or getattr(os, 'geteuid', lambda: 0)() == 0,
+                    reason='unprivileged Linux source preparation')
+@pytest.mark.parametrize('change', ('none', 'content', 'executable', 'missing', 'extra', 'link', 'hardlink', 'writable', 'wrong_commit'))
+def test_inspect_reviewed_source_checks_complete_git_tree(m, tmp_path, change):
+    repo = tmp_path / 'reviewed'
+    source = tmp_path / 'composed'
+    repo.mkdir()
+    source.mkdir()
+    (repo / 'bin').mkdir()
+    (repo / 'bin/tool').write_bytes(b'first\n')
+    (repo / 'bin/tool').chmod(0o755)
+    (repo / 'notes').write_bytes(b'reviewed\n')
+
+    def git(*args):
+        return subprocess.check_output(['/usr/bin/git', '-c', 'user.name=test',
+            '-c', 'user.email=test@localhost', '-c', 'core.filemode=true',
+            '-c', 'commit.gpgsign=false', *args], cwd=repo, text=True).strip()
+
+    git('init', '-q')
+    git('add', '.')
+    git('commit', '-qm', 'first')
+    commit = git('rev-parse', 'HEAD')
+    tree = git('rev-parse', 'HEAD^{tree}')
+    (source / 'bin').mkdir()
+    tool = source / 'bin/tool'
+    tool.write_bytes(b'first\n')
+    tool.chmod(0o555)
+    (source / 'notes').write_bytes(b'reviewed\n')
+    if change == 'none':
+        assert m.inspect_reviewed_source(repo, source, commit) == {
+            'tree': tree, 'commit': commit, 'files': 2, 'bytes': 15}
+        return
+    if change == 'content':
+        tool.chmod(0o755)
+        tool.write_bytes(b'other\n')
+    elif change == 'executable':
+        tool.chmod(0o444)
+    elif change == 'missing':
+        tool.unlink()
+    elif change == 'extra':
+        (source / 'unlisted').mkdir()
+    elif change == 'link':
+        tool.unlink()
+        tool.symlink_to(repo / 'bin/tool')
+    elif change == 'hardlink':
+        os.link(tool, tmp_path / 'other-name')
+    elif change == 'writable':
+        tool.chmod(0o775)
+    else:
+        (repo / 'notes').write_bytes(b'changed\n')
+        git('commit', '-qam', 'second')
+        commit = git('rev-parse', 'HEAD')
+    with pytest.raises(m.Denied):
+        m.inspect_reviewed_source(repo, source, commit)
