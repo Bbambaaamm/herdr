@@ -407,3 +407,15 @@ def test_offline_fixture_usage_is_cache_complete_and_projects_measured():
     assert projected.cached_tokens == 0
     assert projected.cache_read_tokens == 0
     assert projected.cache_write_tokens == 0
+
+
+@pytest.mark.parametrize("child", [False, True])
+def test_reserved_fresh_identity_cannot_fall_back_to_credentials(child):
+    root = "offline188-" + "1" * 32
+    identity = SimpleNamespace(task_id="child" if child else root,
+                               parent_task_id=root if child else None)
+    with pytest.raises((ValueError, WorkContractError), match="managed handoff"):
+        transport._fresh_clean_transport(identity, None)
+    assert transport._fresh_clean_transport(identity, object())
+    identity = SimpleNamespace(task_id="child", parent_task_id="offline188-" + transport._OFFLINE_NONCE)
+    assert not transport._fresh_clean_transport(identity, object())

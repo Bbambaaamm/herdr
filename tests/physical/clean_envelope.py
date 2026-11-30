@@ -246,6 +246,16 @@ def publication_directory(bundle):
     return Path('/opt/herdr/releases') / ('managed-' + bundle['source_main'])
 
 
+def runtime_code(bundle):
+    return publication_directory(bundle) / 'code' if bundle['version'] == 2 else ROOT / 'code'
+
+
+def runtime_python(bundle):
+    if bundle['version'] == 2:
+        return str(publication_directory(bundle) / 'python/bin/python3.11')
+    return PY
+
+
 def publication_binding(bundle):
     """Input for the existing schema-2 host validator; only the publisher supplies the record."""
     directory = publication_directory(bundle)
@@ -501,6 +511,8 @@ def outer(bundle_path, bundle_sha, source, harness, evidence):
             executable = relative_name in bundle['runtime']['code']['executable_files']
             data_bind(code_bytes, ROOT / 'code' / relative_name, 0o555 if executable else 0o444)
             if managed:
+                need(bool((source / relative_name).lstat().st_mode & 0o111) == executable,
+                     'published executable mode differs from reviewed Git tree')
                 blob = hashlib.sha1(b'blob ' + str(len(code_bytes)).encode() + b'\0' + code_bytes).digest()
                 git_members[relative_name] = blob, executable
         if managed:
@@ -617,7 +629,7 @@ def configure_profile(bundle, admission):
     encode = lambda x: base64.urlsafe_b64encode(canonical(x)).decode().rstrip('=')
     token = encode({'alg': 'none', 'typ': 'JWT'}) + '.' + encode({
         'sub': 'herdr-offline-fixture', 'exp': int(admission['deadline_epoch']) + 1800, 'scope': scope}) + '.Zml4dHVyZQ'
-    spec = importlib.util.spec_from_file_location('clean_credential_shape', ROOT / 'code/deploy/herdr/existing_credential_snapshot.py')
+    spec = importlib.util.spec_from_file_location('clean_credential_shape', runtime_code(bundle) / 'deploy/herdr/existing_credential_snapshot.py')
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
     auth = module.minimal_store({'id': 'ab19ef', 'source': 'device_code', 'credential_type': 'oauth',
                                 'agent_key': token, 'access_token': token, 'scope': scope}, token)
@@ -936,7 +948,7 @@ def configure_work(bundle, proposal, admission):
     # PR, success receipt or historical SDK evidence. Offline acceptance stops at
     # verified_local_artifact; any GitHub completion attempt still fails closed.
     kind_policy = typed_policy('coding')
-    workflow = ROOT / 'code/.github/workflows/ci.yml'
+    workflow = runtime_code(bundle) / '.github/workflows/ci.yml'
     workflow_blob = hashlib.sha1(b'blob ' + str(workflow.stat().st_size).encode() + b'\0' + workflow.read_bytes()).hexdigest()
     completion = {'version': 1, 'identity': binding(task), 'repo': task['repo'], 'kind': 'coding',
         'spec_hash': spec_digest(task), 'policy_hash': digest(kind_policy), 'base_sha': base,
@@ -1121,7 +1133,7 @@ def local_transport(proposal, delegation, admission, bundle, *, authority_digest
 
 def worker_module():
     from importlib.machinery import SourceFileLoader
-    loader = SourceFileLoader('clean_original_worker', str(ROOT / 'code/agent-stack/bin/agent-task-worker'))
+    loader = SourceFileLoader('clean_original_worker', str(runtime_code(read_admitted_case()[0]) / 'agent-stack/bin/agent-task-worker'))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec); loader.exec_module(module)
     return module
@@ -1259,7 +1271,7 @@ def host_run(bundle, admission, prepared):
         context = call(['pane', 'process-info', '--pane', control])['result']['process_info']
         context = {k: v for k, v in process_environment(int(context['shell_pid'])).items() if k.startswith('HERDR_')}
         need(context.get('HERDR_ENV') == '1', 'fresh native context required')
-        dispatch = [PY, '-I', '-B', str(ROOT / 'code/agent-stack/bin/agent-herdr-host-entrypoint'),
+        dispatch = [runtime_python(bundle), '-I', '-B', str(runtime_code(bundle) / 'agent-stack/bin/agent-herdr-host-entrypoint'),
                     'agent-stack/bin/agent-task-dispatcher']
         # Only this once: there is no retry, watchdog, intake poll or second queue.
         run(dispatch, env={**env, **context}, timeout=min(300, deadline_check(admission)))
@@ -1334,6 +1346,17 @@ def retained_evidence():
     import tarfile
     chosen = [path for path in (POLICY, POLICY.with_name('launch-plan-issuer.json'), ROOT / 'binding.json',
         ROOT / 'admission.json', ROOT / 'issuer.log', HOME / '.local/state/native.log') if path.is_file()]
+    proof = Path('/etc/herdr/clean-fixture-admission.json')
+    if proof.exists():
+        chosen.append(proof)
+        receipts = list((ROOT / 'fixture-receipts').iterdir())
+        need(len(receipts) <= 2, 'too many peer receipts')
+        for receipt in receipts:
+            need(receipt.suffix == '.json' and SHA.fullmatch(receipt.stem)
+                 and receipt.lstat().st_uid == 0, 'unexpected peer receipt')
+            chosen.append(receipt)
+        bundle, _ = read_admitted_case()
+        chosen.append(publication_directory(bundle) / 'publication.json')
     for root in (QUEUE, HOME / '.local/state/herdr-clean'):
         chosen.extend(p for p in root.rglob('*') if p.is_file() and p.suffix in ('.json', '.jsonl', '.log'))
     chosen.extend(p for p in (HOME / 'worktrees').rglob('*') if p.is_file())
@@ -1377,7 +1400,7 @@ def inner():
     run(['/usr/sbin/ip', 'link', 'set', 'dev', 'lo', 'up'])
     drop_setup_authority()
     setup_private_home()
-    sys.path[:0] = [str(ROOT / 'code'), str(ROOT / 'code/agent-stack/bin')]
+    sys.path[:0] = [str(runtime_code(bundle)), str(runtime_code(bundle) / 'agent-stack/bin')]
     private = configure_profile(bundle, admission)
     write(ROOT / 'private-launch.json', private, mode=0o444)
     raw = run([PY, '-I', '-B', str(ROOT / 'harness/clean_envelope.py'), '--prepare-user'], user=True, timeout=120)
@@ -1409,7 +1432,7 @@ def inner():
     server, fixture, observed = local_transport(proposal, prepared['delegation'], admission,
                                                bundle, authority_digest=authority_digest)
     issuer_log = (ROOT / 'issuer.log').open('xb')
-    process = subprocess.Popen([PY, '-I', '-B', str(ROOT / 'code/scripts/serve-herdr-launch-plan-issuer.py')],
+    process = subprocess.Popen([runtime_python(bundle), '-I', '-B', str(runtime_code(bundle) / 'scripts/serve-herdr-launch-plan-issuer.py')],
                                env=environment(), stdout=issuer_log, stderr=issuer_log)
     try:
         until = time.monotonic() + 30
@@ -1481,7 +1504,7 @@ def main():
         need(not rest, 'unexpected inner argument'); inner(); return
     # These modes can exist only in the private namespace prepared by inner().
     bundle, admission = read_admitted_case()
-    sys.path[:0] = [str(ROOT / 'code'), str(ROOT / 'code/agent-stack/bin')]
+    sys.path[:0] = [str(runtime_code(bundle)), str(runtime_code(bundle) / 'agent-stack/bin')]
     if args.sdk:
         sys.path[:0] = [SDK, SDK + '/venv/lib/python3.11/site-packages']
         sys.argv = ['hermes', *rest]

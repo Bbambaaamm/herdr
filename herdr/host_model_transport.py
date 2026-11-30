@@ -346,6 +346,14 @@ def _clean_root(identity):
     return None
 
 
+def _fresh_clean_transport(identity, managed):
+    root = _clean_root(identity)
+    if root is None or root == "offline188-" + _OFFLINE_NONCE:
+        return False
+    require(managed is not None, "reserved clean identity requires managed handoff")
+    return True
+
+
 def _clean_authority(factory, identity):
     """Read authority from the isolated supervisor and compare the actual host process."""
     from .host_configuration import HOST_POLICY_CONFIG, _read_configuration
@@ -668,7 +676,7 @@ def execute_host_model(owner, header, body, *, perform=None):
             binding["decision_sha256"] = managed.decision_sha256
             binding["allocation_id"] = managed.budget_allocation_id
             binding["quote_sha256"] = digest(quote)
-        fresh = managed is not None and _clean_root(identity) and identity.run_token != _OFFLINE_NONCE
+        fresh = _fresh_clean_transport(identity, managed)
         require(not (_CLEAN_PROOF.exists() and _clean_root(identity)) or fresh,
                 "clean fixture cannot fall through to another transport")
         if fresh:
