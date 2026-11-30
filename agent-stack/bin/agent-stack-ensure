@@ -400,10 +400,9 @@ def decide_herdr_agent_start(spec, group):
 
 
 def ensure_agent(workspace_id, spec, group=None):
-    # Owner evaluation precedes the healthy short-circuit and covers every
-    # Herdr agent.start path (Hermes and Codex). It only skips a start; it
-    # never stops an existing healthy process.
-    if group is not None and group.get("label") == "Herdr":
+    # The standalone supervisor owns only this agent. Key by canonical
+    # agent name so an absent group cannot accidentally skip the guard.
+    if spec["name"] == "herdr-hermes":
         try:
             decision = decide_herdr_agent_start(spec, group)
         except Exception as exc:

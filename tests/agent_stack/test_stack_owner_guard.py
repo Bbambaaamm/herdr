@@ -1050,7 +1050,7 @@ def fake_run(args, timeout=30):
     return ensure.subprocess.CompletedProcess(args, 0, stdout='', stderr='')
 ensure.run = fake_run
 spec = lambda name: {'name': name, 'tab': 'Codex', 'kind': 'codex', 'args': []}
-herdr = ensure.ensure_agent('w', spec('herdr-codex'),
+herdr = ensure.ensure_agent('w', spec('herdr-hermes'),
                            {'label': 'Herdr', 'repository': 'Bbambaaamm/herdr'})
 other = ensure.ensure_agent('w', spec('majak-codex'), {'label': 'Majak'})
 print(json.dumps({'herdr': herdr, 'other': other, 'starts': starts}))
@@ -1090,8 +1090,7 @@ def test_review_guard_precedes_healthy_short_circuit(guard, monkeypatch, tmp_pat
                    "args": ["-p", "quantlab", "chat"]}
     group = {"label": "Herdr", "cwd": "/tmp/herdr",
              "repository": "Bbambaaamm/herdr", "agents": [codex_spec, hermes_spec]}
-    assert ensure.ensure_agent("wid", codex_spec, group) == \
-        guard.DECISION_BLOCKED_RECONCILIATION
+    assert ensure.ensure_agent("wid", codex_spec, group) == "healthy"
     assert ensure.ensure_agent("wid", hermes_spec, group) == \
         guard.DECISION_BLOCKED_RECONCILIATION
     assert started == []
@@ -1194,8 +1193,10 @@ def test_g11_main_isolates_herdr_faults_across_all_consumers(
 
     assert visited == [g["label"] for g in ensure.DESIRED
                        if not (fault == "herdr_checkout" and g["label"] == "Herdr")]
+    if fault not in {"herdr_checkout", "herdr_agent_failure"}:
+        independently_missing.add("herdr-codex")
     assert set(start_calls) == independently_missing
-    assert all(not name.startswith("herdr-") for name in start_calls)
+    assert "herdr-hermes" not in start_calls
     assert healthy_before <= healthy
     assert marker.read_bytes() == b"independent state unchanged\n"
     assert boot.read_bytes() == b"existing boot marker\n"
@@ -1213,7 +1214,7 @@ def test_g11_guard_log_failure_does_not_stop_other_consumers(
         guard, monkeypatch, tmp_path):
     ensure = load_module("ensure_g11_log", ENSURE_PATH)
     group = next(g for g in ensure.DESIRED if g["label"] == "Herdr")
-    spec = group["agents"][0]
+    spec = next(agent for agent in group["agents"] if agent["name"] == "herdr-hermes")
     monkeypatch.setattr(ensure.owner_guard, "collect_herdr_observation",
                         lambda *a, **k: obs_dict(guard, state="PAUSED"))
     monkeypatch.setattr(ensure, "GUARD_AUDIT_LOG", tmp_path / "audit.jsonl")
@@ -1307,12 +1308,12 @@ def test_g11_herdr_block_is_isolated_from_other_consumers(guard, monkeypatch, tm
     assert all(record["operation"] == "agent.start" for record in audit_records)
     blocked_events = [record for record in audit_records
                       if record["event"] == guard.DECISION_BLOCKED_RECONCILIATION]
-    assert len(blocked_events) >= 2
+    assert len(blocked_events) >= 1
 
     assert "herdr-hermes" not in started
-    assert "herdr-codex" not in started
+    assert "herdr-codex" in started
     assert {"majak-codex", "majak-hermes"} <= started
-    assert not any("herdr-" in call for call in calls
+    assert not any("herdr-hermes" in call for call in calls
                    if "agent" in call and "start" in call)
 
 
@@ -1422,7 +1423,7 @@ def test_g11_fake_cli_sandbox_isolates_consumers(guard, tmp_path, scenario, expe
 
     log_lines = (tmp_path / "ensure.log").read_text(encoding="utf-8").splitlines()
     assert any("=== ensure start ===" in line for line in log_lines)
-    assert any(f"herdr-codex: {expected}" in line
+    assert any(f"herdr-hermes: {expected}" in line
                for line in log_lines)
     assert not any("majak-" in line and ("BLOCKED_" in line or "owner_guard" in line)
                    for line in log_lines)
@@ -1434,16 +1435,16 @@ def test_g11_fake_cli_sandbox_isolates_consumers(guard, tmp_path, scenario, expe
     assert {record["consumer"] for record in audit_records} == {"Herdr"}
     blocked_events = [record for record in audit_records
                       if record["event"] == expected]
-    assert len(blocked_events) >= 2
+    assert len(blocked_events) >= 1
 
     started = json.loads(state_file.read_text())["started"]
     assert "herdr-hermes" not in started
-    assert "herdr-codex" not in started
+    assert "herdr-codex" in started
     assert {"majak-codex", "majak-hermes"} <= set(started)
     start_calls = [json.loads(line) for line in calls_file.read_text().splitlines()
                    if "start" in json.loads(line)]
     assert not [call for call in start_calls if len(call) >= 3 and
-                call[:2] == ["agent", "start"] and call[2].startswith("herdr-")]
+                call[:2] == ["agent", "start"] and call[2] == "herdr-hermes"]
 
 
 # --------------------------------------------------------------------------
