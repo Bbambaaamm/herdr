@@ -101,7 +101,7 @@ def stamp(s):
             s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 
-def read_pin(path, sha, *, owner, limit=4194304):
+def read_pin(path, sha, *, owner, limit=4194304, allow_empty=False):
     """Stable exclusive FD, including no-follow ancestry and named substitution."""
     p = Path(path)
     need(SHA.fullmatch(sha or '') and p.is_absolute() and p.resolve(strict=True) == p,
@@ -124,7 +124,7 @@ def read_pin(path, sha, *, owner, limit=4194304):
     try:
         s = os.fstat(fd)
         need(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == owner
-             and (os.name != 'posix' or not s.st_mode & 0o022) and 0 < s.st_size <= limit, 'unsafe pinned input')
+             and (os.name != 'posix' or not s.st_mode & 0o022) and (s.st_size > 0 or allow_empty) and s.st_size <= limit, 'unsafe pinned input')
         data = bytearray()
         while len(data) <= limit:
             part = os.read(fd, min(65536, limit + 1 - len(data)))
@@ -242,15 +242,54 @@ def inspect_reviewed_source(repository, source, commit):
             'files': len(found), 'bytes': total}
 
 
+def publication_directory(bundle):
+    return Path('/opt/herdr/releases') / ('managed-' + bundle['source_main'])
+
+
+def publication_binding(bundle):
+    """Input for the existing schema-2 host validator; only the publisher supplies the record."""
+    directory = publication_directory(bundle)
+    return {'schema_version': 'herdr-runtime-publication-binding-1', 'version': directory.name,
+            'record_path': str(directory / 'publication.json'),
+            'approval_sha256': bundle['publication']['approval_sha256'],
+            'trees': {role: {'manifest_sha256': digest(bundle['runtime'][key]['files'])}
+                      for role, key in (('code', 'code'), ('hermes', 'sdk'), ('python', 'python'))}}
+
+
+def reviewed_git_tree(members):
+    """Git object identity of the exact bytes and executable modes sealed for launch."""
+    root = {}
+    for name, (blob, executable) in members.items():
+        directory = root
+        parts = relative(name).parts
+        for part in parts[:-1]:
+            directory = directory.setdefault(part, {})
+        directory[parts[-1]] = (b'100755' if executable else b'100644', blob)
+    def tree(rows):
+        entries = []
+        for name, value in rows.items():
+            raw = name.encode('utf-8')
+            directory = isinstance(value, dict)
+            mode, oid = (b'40000', tree(value)) if directory else value
+            entries.append((raw + (b'/' if directory else b''), mode + b' ' + raw + b'\0' + oid))
+        body = b''.join(row for _, row in sorted(entries))
+        return hashlib.sha1(b'tree ' + str(len(body)).encode() + b'\0' + body).digest()
+    return tree(root).hex()
+
+
 def validate_bundle(value):
     managed = type(value) is dict and value.get('version') == 2
     common = ('version', 'source_main', 'case_sha256', 'nonce', 'runtime', 'harness',
               'system', 'check_runtime', 'caps', 'shared_before')
-    closed(value, (*common, 'reviewed_tree' if managed else 'core_patch'))
+    closed(value, (*common, 'reviewed_tree', 'publication') if managed else (*common, 'core_patch'))
     need(type(value['version']) is int and value['version'] in (1, 2)
          and value['case_sha256'] == CASE and NONCE.fullmatch(value['nonce'] or '')
          and value['caps'] == CAPS, 'envelope binding changed')
     if managed:
+        pins = closed(value['publication'], ('approval_sha256', 'record_file_sha256', 'host_label'))
+        need(all(isinstance(x, str) and SHA.fullmatch(x) for x in (pins['approval_sha256'], pins['record_file_sha256']))
+             and isinstance(pins['host_label'], str) and re.fullmatch(r'[a-zA-Z0-9._-]{1,128} \(enforce\)', pins['host_label']),
+             'publisher approval and original record digests required')
         # v2 describes a proposed run; structure alone can never authorize execution.
         need(isinstance(value['source_main'], str) and re.fullmatch('[0-9a-f]{40}', value['source_main'])
              and isinstance(value['reviewed_tree'], str) and re.fullmatch('[0-9a-f]{40}', value['reviewed_tree']),
@@ -379,6 +418,7 @@ def sealed(data, name):
         view = memoryview(data)
         while view:
             view = view[os.write(fd, view):]
+        os.lseek(fd, 0, os.SEEK_SET)
         os.fchmod(fd, 0o555)
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW
                     | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
@@ -440,6 +480,11 @@ def outer(bundle_path, bundle_sha, source, harness, evidence):
     need(source.is_absolute() and harness.is_absolute() and source != harness, 'separate runtime/harness roots required')
     memory = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines() if ':' in line)
     need(int(memory['MemAvailable'].split()[0]) * 1024 >= 2684354560, 'host RAM headroom gate failed')
+    managed = bundle['version'] == 2
+    publication = publication_directory(bundle) if managed else None
+    if managed:
+        need(source == publication / 'code', 'exact published code root required')
+        inventory(source, bundle['runtime']['code']['files'])
     files, handles = [], []
     def data_bind(data, target, mode=0o444):
         fd = sealed(data, 'herdr-clean-input'); handles.append(fd)
@@ -447,9 +492,22 @@ def outer(bundle_path, bundle_sha, source, harness, evidence):
     # Snapshot every runtime-code and harness byte into sealed FDs; a later path
     # swap cannot change the executed source. No SDK import occurs here.
     try:
+        git_members = {}
+        if managed:
+            record = publication / 'publication.json'
+            data_bind(read_pin(record, bundle['publication']['record_file_sha256'], owner=0), record)
         for relative_name, sha in bundle['runtime']['code']['files'].items():
-            data_bind(read_pin(source / relative_name, sha, owner=0), ROOT / 'code' / relative_name,
-                      0o555 if relative_name in bundle['runtime']['code']['executable_files'] else 0o444)
+            code_bytes = read_pin(source / relative_name, sha, owner=0, allow_empty=True)
+            executable = relative_name in bundle['runtime']['code']['executable_files']
+            data_bind(code_bytes, ROOT / 'code' / relative_name, 0o555 if executable else 0o444)
+            if managed:
+                blob = hashlib.sha1(b'blob ' + str(len(code_bytes)).encode() + b'\0' + code_bytes).digest()
+                git_members[relative_name] = blob, executable
+        if managed:
+            fd = os.open(source, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+            handles.append(fd)
+            files.extend(['--ro-bind', '/proc/self/fd/' + str(fd), str(source)])
+            need(reviewed_git_tree(git_members) == bundle['reviewed_tree'], 'published code differs from reviewed Git tree')
         for name, sha in bundle['harness'].items():
             data_bind(read_pin(harness / name, sha, owner=0), ROOT / 'harness' / name)
         native = bundle['runtime']['native']
@@ -458,14 +516,17 @@ def outer(bundle_path, bundle_sha, source, harness, evidence):
             read_pin(Path(path).resolve(), sha, owner=0, limit=268435456)
         for name in ('sdk', 'python'):
             row = bundle['runtime'][name]
-            inventory(row['source'], row['files'])
+            runtime_source = publication / ('hermes' if name == 'sdk' else 'python') if managed else Path(row['source'])
+            inventory(runtime_source, row['files'])
             total = 0
             for member, sha in row['files'].items():
-                total += len(read_pin(Path(row['source']) / member, sha, owner=0, limit=row['max_file_bytes']))
+                total += len(read_pin(runtime_source / member, sha, owner=0, limit=row['max_file_bytes'], allow_empty=True))
             need(total <= row['max_bytes'], 'immutable runtime exceeds allowance')
-            fd = os.open(row['source'], os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = os.open(runtime_source, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
             handles.append(fd)
             files.extend(['--ro-bind', '/proc/self/fd/' + str(fd), row['source']])
+            if managed:
+                files.extend(['--ro-bind', '/proc/self/fd/' + str(fd), str(runtime_source)])
         data_bind(canonical(bundle), ROOT / 'bundle.json')
         started = time.time()
         admission = dict(version=1, nonce=bundle['nonce'], bundle_sha256=bundle_sha,
@@ -712,11 +773,12 @@ def budgets(bundle):
     from dataclasses import asdict, replace
     from herdr.work_budget import BudgetAllocation, BudgetLimits
     key = lambda tag: digest({'bundle': digest(bundle), 'tag': tag})
-    limits = BudgetLimits(900000, 900000, 16, 1056768, 0, 2, 0, 1, 1,
+    call_limit = 2 if bundle['version'] == 2 else 16
+    limits = BudgetLimits(900000, 900000, call_limit, 1056768, 0, 2, 0, 1, 1,
                          max_implementation_attempts=1, attempt_override_reference=key('one-attempt'))
     parent = BudgetAllocation(key('parent'), CONSUMER, key('work'), key('lineage'), key('authorization'), limits)
     child = BudgetAllocation(key('child'), CONSUMER, key('child-work'), parent.lineage_key,
-        parent.authorization_reference, replace(limits, max_model_calls=8), parent.allocation_id)
+        parent.authorization_reference, replace(limits, max_model_calls=min(8, call_limit)), parent.allocation_id)
     quote = {'provider': 'nous', 'model': MODEL, 'api_mode': 'chat_completions', 'base_url': URL,
              'max_request_bytes': 65536 if bundle['version'] == 2 else 524288, 'max_output_tokens': 512, 'max_tokens': 66048,
              'max_cost_microusd': 0, 'max_work_ms': 30000}
@@ -856,11 +918,20 @@ def configure_work(bundle, proposal, admission):
     runtime = [dict(bundle['runtime'][name], target=target) for name, target in (
         ('sdk', '/home/agentops/.hermes/hermes-agent'),
         ('python', '/home/agentops/.local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu'))]
+    if bundle['version'] == 2:
+        directory = publication_directory(bundle)
+        code['source'] = str(directory / 'code')
+        for row, role in zip(runtime, ('hermes', 'python')):
+            row['source'] = str(directory / role)
+        private = dict(private, runtime_publication=publication_binding(bundle))
     policy = {'schema_version': 2, 'host_uid': 1001, 'code': code, 'runtime': runtime,
         'storage': str(HOME / '.local/state/herdr-clean'), 'templates': {CONSUMER: grant},
         'grant_ttl_seconds': GRANT_TTL, 'task_store_root': str(QUEUE), 'private_launch': private,
         'work_contracts': {'version': 1, 'environment': asdict(env),
             'plans': {spec_digest(task): definition}, 'review_records': {}}}
+    if bundle['version'] == 2:
+        from herdr.host_configuration import validate_runtime_publication_binding
+        validate_runtime_publication_binding(policy)
     # A NEW protected completion plan is configuration, with no invented checks,
     # PR, success receipt or historical SDK evidence. Offline acceptance stops at
     # verified_local_artifact; any GitHub completion attempt still fails closed.
@@ -960,7 +1031,7 @@ def fixture_catalogue(bundle, proposal, admission):
             for row in CapabilityRegistry(inputs['registry']).snapshot.capabilities}
 
 
-def local_transport(proposal, delegation, admission, bundle):
+def local_transport(proposal, delegation, admission, bundle, *, authority_digest=None):
     import base64
     import http.server
     import socket
@@ -974,6 +1045,8 @@ def local_transport(proposal, delegation, admission, bundle):
         '-subj', '/CN=inference-api.nousresearch.com', '-addext', 'subjectAltName=DNS:inference-api.nousresearch.com',
         '-keyout', key, '-out', cert])
     fixture = import_harness('offline_provider').TeamFixture.for_proposal(proposal, delegation)
+    if bundle['version'] == 2:
+        need(isinstance(authority_digest, str) and SHA.fullmatch(authority_digest), 'root fixture attestation required')
     catalogue = fixture_catalogue(bundle, proposal, admission)
     observed = {'requests': 0, 'errors': [], 'external_http_calls': 0}
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -1003,11 +1076,22 @@ def local_transport(proposal, delegation, admission, bundle):
                 length = int(self.headers.get('Content-Length', '0'))
                 need(0 < length <= 524288, 'bounded fixture request required')
                 bearer = self.headers.get('Authorization', '')
-                need(bearer.startswith('Bearer '), 'synthetic bearer required')
-                claim = bearer[7:].split('.')[1]
-                value = json.loads(base64.urlsafe_b64decode(claim + '=' * (-len(claim) % 4)))
-                need(value.get('sub') == 'herdr-offline-fixture', 'real credential rejected')
-                payload = json.loads(self.rfile.read(length), object_pairs_hook=pairs)
+                intent = self.headers.get('X-Herdr-Fixture-Intent')
+                if bundle['version'] == 2:
+                    need(bearer == 'Bearer herdr-clean-inert' and isinstance(intent, str)
+                         and SHA.fullmatch(intent), 'only a bound inert request is accepted')
+                    challenge = self.headers.get('X-Herdr-Fixture-Challenge')
+                    need(isinstance(challenge, str) and SHA.fullmatch(challenge), 'fixture challenge missing')
+                    need(observed.get('managed_operations', 0) < 2, 'two-operation allowance exhausted')
+                    observed['managed_operations'] = observed.get('managed_operations', 0) + 1
+                else:
+                    need(bearer.startswith('Bearer '), 'synthetic bearer required')
+                    claim = bearer[7:].split('.')[1]
+                    value = json.loads(base64.urlsafe_b64decode(claim + '=' * (-len(claim) % 4)))
+                    need(value.get('sub') == 'herdr-offline-fixture', 'real credential rejected')
+                wire = self.rfile.read(length)
+                need(len(wire) == length, 'incomplete fixture request')
+                payload = json.loads(wire, object_pairs_hook=pairs)
                 names = {item['function']['name'] for item in payload.get('tools', [])}
                 role = 'root' if 'herdr_delegate_child' in names else 'child'
                 need(payload.get('model') in catalogue and (role == 'root' or
@@ -1020,6 +1104,11 @@ def local_transport(proposal, delegation, admission, bundle):
                 if bundle['version'] == 2:
                     # This deterministic peer has no prompt cache. Report both counters explicitly.
                     answer['usage'].update(prompt_tokens_details={'cached_tokens': 0}, cache_write_tokens=0)
+                    received = {'kind': 'http_response', 'http_status': 200, 'body': answer}
+                    write(ROOT / 'fixture-receipts' / (intent + '.json'), {
+                        'authority_sha256': authority_digest, 'intent_sha256': intent,
+                        'challenge_sha256': hashlib.sha256(challenge.encode('ascii')).hexdigest(),
+                        'wire_sha256': hashlib.sha256(wire).hexdigest(), 'response_sha256': digest(received)}, mode=0o444)
                 self.reply(200, answer)
             except Exception as error:
                 observed['errors'].append(type(error).__name__); self.reply(400, {'error': 'local fixture stopped'})
@@ -1273,8 +1362,9 @@ def binding_record(policy, bundle, admission):
 
 def require_binding(record, policy, bundle, admission):
     need(record == binding_record(policy, bundle, admission), 'source/policy/grant/profile binding changed')
+    expected_source = str(publication_directory(bundle) / 'code') if bundle['version'] == 2 else '/run/clean/code'
     need(policy['code']['files'] == bundle['runtime']['code']['files']
-         and policy['code']['source'] == '/run/clean/code', 'runtime code differs from main')
+         and policy['code']['source'] == expected_source, 'runtime code differs from main')
     need(policy['templates'][CONSUMER]['expires_at'] == iso(admission['deadline_epoch']),
          'grant deadline changed after admission')
 
@@ -1298,7 +1388,26 @@ def inner():
     write(POLICY, policy, mode=0o644); write(POLICY.with_name('launch-plan-issuer.json'), issuer, mode=0o644)
     write(ROOT / 'prepared.json', prepared, mode=0o444)
     proposal = import_harness('offline_pilot').prepare_clean_inputs(ROOT / 'harness/offline_case_inputs.json', CASE, bundle['nonce'])
-    server, fixture, observed = local_transport(proposal, prepared['delegation'], admission, bundle)
+    authority_digest = None
+    if bundle['version'] == 2:
+        from herdr.credential_isolation import _approved_confinement, _loaded_profile_sha256
+        confinement = _approved_confinement()
+        need(_loaded_profile_sha256() == confinement['loaded_sha256'], 'loaded worker confinement differs')
+        label = Path('/proc/self/attr/current').read_bytes().rstrip(b'\0\n').decode('ascii')
+        need(label.endswith(' (enforce)') and label == bundle['publication']['host_label'],
+             'fresh host is outside the approved enforcing profile')
+        authority = {'version': 1, 'root_task': prepared['task']['id'], 'nonce': bundle['nonce'],
+                     'bundle_sha256': admission['bundle_sha256'], 'deadline_epoch': admission['deadline_epoch'],
+                     'source_commit': bundle['source_main'], 'source_tree': bundle['reviewed_tree'],
+                     'record_file_sha256': bundle['publication']['record_file_sha256'],
+                     'worker_confinement_sha256': digest(confinement), 'host_label': label,
+                     'namespaces': dict(namespaces, user=os.readlink('/proc/self/ns/user')),
+                     'policy_sha256': digest(policy), 'max_operations': 2}
+        (ROOT / 'fixture-receipts').mkdir(mode=0o755)
+        write(Path('/etc/herdr/clean-fixture-admission.json'), authority, mode=0o444)
+        authority_digest = digest(authority)
+    server, fixture, observed = local_transport(proposal, prepared['delegation'], admission,
+                                               bundle, authority_digest=authority_digest)
     issuer_log = (ROOT / 'issuer.log').open('xb')
     process = subprocess.Popen([PY, '-I', '-B', str(ROOT / 'code/scripts/serve-herdr-launch-plan-issuer.py')],
                                env=environment(), stdout=issuer_log, stderr=issuer_log)

@@ -156,16 +156,48 @@ def model_effect(factory,identity,grant_sha256,action,payload):
             metering = retained.get("metering")
             if not metering:
                 return {"settled": False, "unknown_measurements": ["work_ms", "tokens", "cost_microusd"]}
+            from . import host_model_transport as transport
+            directory = factory.storage / "model-transport"
+            require(transport._read_private(directory / (operation + ".intent.json")) == link,
+                    "model receipt differs from original transport intent")
             obs = metering["observation"]
-            require(obs["request_id"] == operation, "managed usage operation changed")
+            require(obs["request_id"] == operation and obs["provider"] == record["provider"],
+                    "managed usage operation changed")
+            source = metering["source"]
+            require(source in {"host_https", "isolated_fixture", "isolated_clean_peer"},
+                    "unknown managed usage source")
+            if source == "isolated_clean_peer" or "fixture_authority_sha256" in link:
+                require(source == "isolated_clean_peer" and link["model"] == obs["model"]
+                        and link["provider"] == obs["provider"], "clean fixture route changed")
+                with authority._serialized():
+                    op = authority._state()["operations"][operation]
+                    semantic = digest({"sdk_request": link["request_id"], "identity": identity.to_json(),
+                                       "plan": cycle.plan.hash, "request": link["body_sha256"]})
+                    require(op["allocation_id"] == allocation.allocation_id and op["semantic_key"] == semantic,
+                            "clean fixture reservation differs")
+                proof = transport._clean_authority(factory, identity)
+                transport._verify_clean_response(proof, link, retained["result"])
+                # Reconcile the already-started operation under its original handoff.
+                # A new dispatch budget check belongs to the following operation.
+                handoff = factory.issued_work_route
+                handoff.authorize_identity(identity=identity, provider=link["provider"], model=link["model"])
+                quote = factory.budget_quotes.get((link["provider"], link["model"], "chat_completions", transport.ENDPOINT))
+                require(quote and quote["max_cost_microusd"] == 0 and digest(quote) == link["quote_sha256"]
+                        and handoff.decision_sha256 == link["decision_sha256"] and handoff.attempt == link["attempt"]
+                        and handoff.budget_allocation_id == link["allocation_id"], "clean settlement authority changed")
+            elif source == "isolated_fixture":
+                require(transport._case_host() and transport._case_unit()
+                        and (identity.run_token == transport._OFFLINE_NONCE or
+                             (transport._clean_root(identity) or "").endswith(transport._OFFLINE_NONCE)),
+                        "historical fixture settlement outside its host")
+            expected = transport._managed_usage(retained["result"], link, obs["model"],
+                obs["attempt"], metering["elapsed_ms"], offline=source == "isolated_fixture")
+            require(expected and expected["observation"] == obs and type(metering["elapsed_ms"]) is int
+                    and metering["elapsed_ms"] >= 0, "managed usage differs from original response")
             buckets = [obs[name] for name in ("input_tokens", "output_tokens",
                                              "cache_read_tokens", "cache_write_tokens")]
-            tokens = sum(buckets) if all(type(x) is int for x in buckets) else None
-            cost = obs["actual_cost_microusd"]
-            if metering["source"] == "isolated_fixture" and tokens is not None:
-                # The isolated runner owns its own synthetic ledger. This records
-                # simulated spend only; the observation never reports a provider bill.
-                cost = 0
+            tokens = sum(buckets) if all(type(x) is int and x >= 0 for x in buckets) else None
+            cost = 0 if source in {"isolated_fixture", "isolated_clean_peer"} and tokens is not None else None
             unknown = [key for key, value in (("tokens", tokens), ("cost_microusd", cost)) if value is None]
             if unknown:
                 # The immutable response already retains measured counters. Keep the

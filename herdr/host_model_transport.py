@@ -12,6 +12,7 @@ import secrets
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -32,7 +33,8 @@ def _json(value):
 
 def _request_http(request):
     """Fixed URL, no proxy, redirects, refresh, retries, or inherited secrets."""
-    if set(request) != {"credential", "payload", "timeout_seconds"}:
+    if set(request) not in ({"credential", "payload", "timeout_seconds"},
+                            {"credential", "payload", "timeout_seconds", "fixture_intent", "fixture_challenge"}):
         raise SystemExit(2)
     seconds = request["timeout_seconds"]
     if type(seconds) not in (int, float) or not 0 < seconds <= 900:
@@ -50,10 +52,19 @@ def _request_http(request):
     extra = payload.pop("extra_body", {})
     payload.pop("timeout", None)
     payload.update(extra)  # The pinned OpenAI SDK flattens its extra_body argument too.
+    headers = {"Authorization": "Bearer " + credential,
+               "Content-Type": "application/json", "Accept": "application/json"}
+    if "fixture_intent" in request:
+        tag = request["fixture_intent"]
+        if credential != "herdr-clean-inert" or not isinstance(tag, str) or not re.fullmatch("[0-9a-f]{64}", tag):
+            raise SystemExit(2)
+        challenge = request["fixture_challenge"]
+        if not isinstance(challenge, str) or not re.fullmatch("[0-9a-f]{64}", challenge):
+            raise SystemExit(2)
+        headers["X-Herdr-Fixture-Intent"] = tag
+        headers["X-Herdr-Fixture-Challenge"] = challenge
     wire = urllib.request.Request(ENDPOINT + "/chat/completions",
-        data=_json(payload), method="POST",
-        headers={"Authorization": "Bearer " + credential,
-                 "Content-Type": "application/json", "Accept": "application/json"})
+        data=_json(payload), method="POST", headers=headers)
     try:
         try:
             response = opener.open(wire, timeout=seconds)
@@ -202,8 +213,10 @@ def _credential(snapshot, reference):
     raise PolicyDenied("host_model_credential_expired")
 
 
-def _perform_http(credential, payload, seconds):
+def _perform_http(credential, payload, seconds, *, fixture_intent=None, fixture_challenge=None):
     request = {"credential": credential, "payload": payload, "timeout_seconds": seconds}
+    if fixture_intent is not None:
+        request.update(fixture_intent=fixture_intent, fixture_challenge=fixture_challenge)
     # The existing host entrypoint must have protected the credential owner.
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(3, 0, 0, 0, 0) != 0 or not 0 < seconds <= 900:
@@ -320,6 +333,64 @@ def _case_unit():
     finally:
         os.close(fd)
     return groups == ["0::/system.slice/herdr-offline-host-03414499dd0d1986.service"]
+
+
+_CLEAN_PROOF = Path("/etc/herdr/clean-fixture-admission.json")
+_CLEAN_RECEIPTS = Path("/run/clean/fixture-receipts")
+
+
+def _clean_root(identity):
+    for task in (identity.task_id, identity.parent_task_id):
+        if isinstance(task, str) and re.fullmatch(r"offline188-[0-9a-f]{32}", task):
+            return task
+    return None
+
+
+def _clean_authority(factory, identity):
+    """Read authority from the isolated supervisor and compare the actual host process."""
+    from .host_configuration import HOST_POLICY_CONFIG, _read_configuration
+    from .credential_isolation import _approved_confinement, _loaded_profile_sha256
+    root = _clean_root(identity)
+    require(root and identity.consumer == "github:Bbambaaamm/herdr", "foreign clean fixture identity")
+    proof = _read_configuration(_CLEAN_PROOF)
+    nonce = root.removeprefix("offline188-")
+    require(proof.get("version") == 1 and proof.get("nonce") == nonce
+            and proof.get("root_task") == root and proof.get("max_operations") == 2
+            and proof.get("deadline_epoch", 0) > time.time(), "clean fixture authority unavailable or expired")
+    admission = _read_configuration(Path("/run/clean/admission.json"))
+    require(proof["bundle_sha256"] == admission["bundle_sha256"] and admission["nonce"] == nonce
+            and proof["deadline_epoch"] == admission["deadline_epoch"], "clean fixture bundle changed")
+    policy = _read_configuration(HOST_POLICY_CONFIG)
+    require(digest(policy) == proof["policy_sha256"] and policy.get("storage") ==
+            "/home/agentops/.local/state/herdr-clean" and factory.storage.is_relative_to(Path(policy["storage"]))
+            and factory.storage.resolve(strict=True) == factory.storage,
+            "clean fixture ledger or policy changed")
+    binding = policy["private_launch"]["runtime_publication"]
+    record = _read_configuration(Path(binding["record_path"]))
+    require(binding["version"] == "managed-" + proof["source_commit"]
+            and digest(record) == proof["record_file_sha256"], "clean runtime publication changed")
+    confinement = _approved_confinement()
+    require(_loaded_profile_sha256() == confinement["loaded_sha256"] and
+            proof["worker_confinement_sha256"] == digest(confinement), "clean fixture confinement changed")
+    label = Path("/proc/self/attr/current").read_bytes().rstrip(b"\0\n").decode("ascii")
+    require(label.endswith(" (enforce)") and label == proof["host_label"]
+            and Path("/proc/self/cgroup").read_text().splitlines() == ["0::/system.slice/herdr-clean-" + nonce + ".service"]
+            and proof["namespaces"] == {key: os.readlink("/proc/self/ns/" + key)
+                for key in ("mnt", "pid", "net", "ipc", "user")}
+            and socket.if_nameindex() == [(1, "lo")], "clean fixture host isolation changed")
+    require(factory.host_task.get("id") == identity.task_id and factory.host_task.get("run_token") == identity.run_token
+            and factory.host_task.get("fencing_token") == identity.fencing_token, "clean fixture attempt changed")
+    return proof
+
+
+def _verify_clean_response(proof, link, answer):
+    from .host_configuration import _read_configuration
+    intent_hash = digest(link)
+    receipt = _read_configuration(_CLEAN_RECEIPTS / (intent_hash + ".json"))
+    require(link.get("fixture_authority_sha256") == digest(proof)
+            and receipt == {"authority_sha256": digest(proof), "intent_sha256": intent_hash,
+                            "challenge_sha256": link["challenge_sha256"], "wire_sha256": link["wire_sha256"],
+                            "response_sha256": digest(answer)}, "clean fixture peer receipt differs")
 
 
 def _fixture_binding(factory, identity, grant, payload):
@@ -597,6 +668,27 @@ def execute_host_model(owner, header, body, *, perform=None):
             binding["decision_sha256"] = managed.decision_sha256
             binding["allocation_id"] = managed.budget_allocation_id
             binding["quote_sha256"] = digest(quote)
+        fresh = managed is not None and _clean_root(identity) and identity.run_token != _OFFLINE_NONCE
+        require(not (_CLEAN_PROOF.exists() and _clean_root(identity)) or fresh,
+                "clean fixture cannot fall through to another transport")
+        if fresh:
+            proof = _clean_authority(factory, identity)
+            require(perform is None, "clean fixture requires original transport")
+            binding["fixture_authority_sha256"] = digest(proof)
+            if intent.exists():
+                original = _read_private(intent)
+                binding["challenge_sha256"] = original["challenge_sha256"]
+            else:
+                challenge = secrets.token_hex(32)
+                binding["challenge_sha256"] = hashlib.sha256(challenge.encode("ascii")).hexdigest()
+            wire_payload = dict(payload)
+            extra = wire_payload.pop("extra_body", {})
+            wire_payload.pop("timeout", None)
+            wire_payload.update(extra)
+            binding["wire_sha256"] = hashlib.sha256(_json(wire_payload)).hexdigest()
+            binding["attempt"] = managed.attempt
+            binding["provider"] = managed.selected_provider
+            binding["model"] = managed.selected_model
         offline = _case_host()
         in_case_unit = _case_unit()
         require(offline == in_case_unit,
@@ -628,14 +720,18 @@ def execute_host_model(owner, header, body, *, perform=None):
         seconds = min(seconds, (datetime.fromisoformat(grant.expires_at) -
                        datetime.now(datetime.fromisoformat(grant.expires_at).tzinfo)).total_seconds() - 5)
         require(seconds > 0, "host model transport deadline exhausted")
-        if not offline:
+        if not offline and not fresh:
             credential = _credential(launch.private_profile_snapshot, route.credential_refs[0])
         _write_once(intent, binding)  # Durable one-shot boundary precedes HTTPS.
         cycle._record("model_transport_intent", grant_sha256=grant.hash,
             operation_id=header["operation_id"], body_sha256=header["body_sha256"])
         # No URL or authentication comes from the peer. The fixed child performs one request.
         started_ns = time.monotonic_ns()
-        answer = (_perform_fixture(factory, identity, grant, payload,
+        if fresh:
+            answer = _perform_http("herdr-clean-inert", payload, seconds, fixture_intent=digest(binding),
+                                   fixture_challenge=challenge)
+        else:
+            answer = (_perform_fixture(factory, identity, grant, payload,
                                    header["operation_id"]) if offline else
                   (perform or _perform_http)(credential, payload, seconds))
         encoded = canonical(answer)
@@ -645,6 +741,9 @@ def execute_host_model(owner, header, body, *, perform=None):
             elapsed_ms = (time.monotonic_ns() - started_ns + 999999) // 1000000
             retained["metering"] = _managed_usage(answer, binding, managed.selected_model,
                 managed.attempt, elapsed_ms, offline=offline)
+            if fresh and retained["metering"] is not None:
+                _verify_clean_response(proof, binding, answer)
+                retained["metering"]["source"] = "isolated_clean_peer"
         _write_once(result, retained)
         _record_receipt(cycle, grant, header["operation_id"], answer)
         return answer

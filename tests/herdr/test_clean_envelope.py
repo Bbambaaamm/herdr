@@ -664,3 +664,37 @@ def test_managed_case_scheduler_issues_scoped_handoff(m, tmp_path):
         'fixture/arithmetic-compact:free', 'hermes-runtime')
     handoff.authorize(identity=caller, budget_gate=budget, provider='nous', model=route.decision.selected_model)
     assert budget.snapshot(allocation.allocation_id)['charged_upper_bounds']['model_calls'] == 0
+
+
+def test_publisher_git_tree_includes_order_type_and_executable_mode(m, tmp_path):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    subprocess.run(['git', '-C', str(repo), 'config', 'core.autocrlf', 'false'], check=True)
+    (repo / 'a').mkdir()
+    members = {}
+    for name, raw in [('a/b', b'child'), ('a.c', b'file'), ('empty', b'')]:
+        (repo / name).write_bytes(raw)
+        blob = hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).digest()
+        members[name] = blob, False
+    subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+    expected = subprocess.check_output(['git', '-C', str(repo), 'write-tree'], text=True).strip()
+    assert m.reviewed_git_tree(members) == expected
+    members['a/b'] = members['a/b'][0], True
+    assert m.reviewed_git_tree(members) != expected
+
+
+def test_managed_publication_requires_separate_immutable_record_and_approval(m, bundle):
+    bundle.pop('core_patch')
+    bundle.update(version=2, reviewed_tree='b' * 40, publication={
+        'approval_sha256': 'c' * 64, 'record_file_sha256': 'e' * 64, 'host_label': 'fixture-host (enforce)'})
+    m.validate_bundle(bundle)
+    binding = m.publication_binding(bundle)
+    assert binding['record_path'] == '/opt/herdr/releases/managed-' + bundle['source_main'] + '/publication.json'
+    assert binding['approval_sha256'] == bundle['publication']['approval_sha256']
+    assert set(binding['trees']) == {'code', 'hermes', 'python'}
+    for field in ('approval_sha256', 'record_file_sha256', 'host_label'):
+        broken = deepcopy(bundle)
+        broken['publication'][field] = 'unconfined'
+        with pytest.raises(m.Denied):
+            m.validate_bundle(broken)

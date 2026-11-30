@@ -95,6 +95,22 @@ def test_two_fixture_operations_and_ambiguous_third_keep_separate_original_reser
     response_dir = tmp_path / "model-transport"
     response_dir.mkdir(mode=0o700)
     operations = []
+    proof = {"nonce": "fixture-proof", "max_operations": 2}
+    peer_records = {}
+    from herdr import host_configuration
+    from herdr.security import SecurityError
+    real_read = host_configuration._read_configuration
+    def read_peer(path):
+        if path.parent == transport._CLEAN_RECEIPTS:
+            return peer_records[path.stem]
+        return real_read(path)
+    monkeypatch.setattr(host_configuration, "_read_configuration", read_peer)
+    # Only the privileged origin is a test double. The intent/peer binding and ledger are real.
+    monkeypatch.setattr(transport, "_clean_authority", lambda factory, identity: proof)
+    selected.decision_sha256 = digest("original-decision")
+    selected.attempt = 1
+    selected.authorize_identity = lambda **kwargs: None
+    factory.issued_work_route = selected
     def effect(action, payload):
         return model_effect(factory, caller, cycle.plan.grant_sha256, action, payload)
     # A second host process must be excluded from the unsettled-effect check
@@ -126,16 +142,44 @@ def test_two_fixture_operations_and_ambiguous_third_keep_separate_original_reser
         answer = {"kind":"http_response", "http_status":200, "body":{"model":model, "usage":{
             "prompt_tokens":4, "completion_tokens":3, "total_tokens":7,
             "prompt_tokens_details":{"cached_tokens":1}, "cache_write_tokens":0}}}
-        meter = transport._managed_usage(answer, link, model, 1, 5, offline=True)
+        link.update(request_id=request["request_id"], body_sha256=request["request_sha256"],
+                    fixture_authority_sha256=digest(proof), decision_sha256=selected.decision_sha256,
+                    challenge_sha256=digest(index+10), wire_sha256=digest(index+20),
+                    quote_sha256=digest(quote), attempt=1, model=model, provider="nous")
+        transport._write_once(response_dir / (op+".intent.json"), link)
+        peer = {"authority_sha256": digest(proof), "intent_sha256": digest(link),
+                "challenge_sha256": link["challenge_sha256"], "wire_sha256": link["wire_sha256"],
+                "response_sha256": digest(answer)}
+        peer_records[digest(link)] = peer
+        meter = transport._managed_usage(answer, link, model, 1, 5, offline=False)
+        meter["source"] = "isolated_clean_peer"
         assert meter["observation"]["actual_cost_microusd"] is None
         transport._write_once(response_dir / (op+".response.json"), {"binding":link,"result":answer,"metering":meter})
+        if index == 0:
+            for field in peer:
+                peer_records[digest(link)] = dict(peer, **{field:"a"*64})
+                with pytest.raises(WorkContractError, match="peer receipt differs"):
+                    effect("returned", {"operation_id":op})
+                assert budget.reconcile(op)["usage"] is None
+            peer_records[digest(link)] = peer
+            with monkeypatch.context() as clean:
+                def reject(*_):
+                    raise SecurityError("outside authorized test")
+                clean.setattr(transport, "_clean_authority", reject)
+                with pytest.raises(SecurityError):
+                    effect("returned", {"operation_id":op})
         assert effect("returned", {"operation_id":op}) == {"settled":True,"unknown_measurements":[]}
+        settled = budget.snapshot(approved.allocation_id)
+        assert effect("returned", {"operation_id":op})["settled"]
+        assert budget.snapshot(approved.allocation_id)["charged_upper_bounds"] == settled["charged_upper_bounds"]
         assert budget.reconcile(op)["usage"]["tokens"] == 7
     assert len(set(operations)) == 3
     with pytest.raises(FileNotFoundError):
         effect("returned", {"operation_id":operations[-1]})
     # Delivered HTTPS data can confirm tokens while the actual charge remains unknown.
     link = dict(link, operation_id=operations[-1])
+    del link["fixture_authority_sha256"]
+    transport._write_once(response_dir / (operations[-1]+".intent.json"), link)
     meter = transport._managed_usage(answer, link, model, 1, 5, offline=False)
     transport._write_once(response_dir / (operations[-1]+".response.json"),
         {"binding":link,"result":answer,"metering":meter})
