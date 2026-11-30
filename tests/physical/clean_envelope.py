@@ -51,6 +51,7 @@ HARNESSES = ('offline_pilot.py', 'offline_provider.py', 'clean_envelope.py')
 GRANT_TTL = 1500
 CREDENTIAL_REF = 'pool:nous:ab19ef'
 _BOUNDARY_VERIFIED = False
+_ADMITTED_PUBLICATION = None
 CAPS = dict(external_model_calls=0, external_auth_calls=0, external_github_calls=0,
             local_requests=16, work_seconds=900, envelope_seconds=1800,
             memory_bytes=2147483648, tmpfs_bytes=536870912, persistent_bytes=134217728,
@@ -1095,7 +1096,6 @@ def local_transport(proposal, delegation, admission, bundle, *, authority_digest
                     challenge = self.headers.get('X-Herdr-Fixture-Challenge')
                     need(isinstance(challenge, str) and SHA.fullmatch(challenge), 'fixture challenge missing')
                     need(observed.get('managed_operations', 0) < 2, 'two-operation allowance exhausted')
-                    observed['managed_operations'] = observed.get('managed_operations', 0) + 1
                 else:
                     need(bearer.startswith('Bearer '), 'synthetic bearer required')
                     claim = bearer[7:].split('.')[1]
@@ -1108,6 +1108,10 @@ def local_transport(proposal, delegation, admission, bundle, *, authority_digest
                 role = 'root' if 'herdr_delegate_child' in names else 'child'
                 need(payload.get('model') in catalogue and (role == 'root' or
                      payload['model'] == delegation['model']), 'unauthorized fixture model')
+                if bundle['version'] == 2:
+                    need(not (ROOT / 'fixture-receipts' / (intent + '.json')).exists(),
+                         'fixture intent already answered')
+                    observed['managed_operations'] = observed.get('managed_operations', 0) + 1
                 selected = getattr(fixture, role)
                 if selected.turn == 2:
                     selected.scope_claim = json.loads(run([PY, '-I', '-B',
@@ -1355,8 +1359,8 @@ def retained_evidence():
             need(receipt.suffix == '.json' and SHA.fullmatch(receipt.stem)
                  and receipt.lstat().st_uid == 0, 'unexpected peer receipt')
             chosen.append(receipt)
-        bundle, _ = read_admitted_case()
-        chosen.append(publication_directory(bundle) / 'publication.json')
+        need(_ADMITTED_PUBLICATION is not None, 'original publication path unavailable')
+        chosen.append(_ADMITTED_PUBLICATION / 'publication.json')
     for root in (QUEUE, HOME / '.local/state/herdr-clean'):
         chosen.extend(p for p in root.rglob('*') if p.is_file() and p.suffix in ('.json', '.jsonl', '.log'))
     chosen.extend(p for p in (HOME / 'worktrees').rglob('*') if p.is_file())
@@ -1393,9 +1397,11 @@ def require_binding(record, policy, bundle, admission):
 
 
 def inner():
-    global _BOUNDARY_VERIFIED
+    global _BOUNDARY_VERIFIED, _ADMITTED_PUBLICATION
     bundle, admission = read_admitted_case()
     namespaces = private_boundary(bundle)
+    if bundle['version'] == 2:
+        _ADMITTED_PUBLICATION = publication_directory(bundle)
     _BOUNDARY_VERIFIED = True
     run(['/usr/sbin/ip', 'link', 'set', 'dev', 'lo', 'up'])
     drop_setup_authority()
