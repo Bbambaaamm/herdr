@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
+import fcntl
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -343,22 +347,92 @@ def ensure_agent(workspace_id, spec):
         raise RuntimeError((proc.stderr or proc.stdout).strip())
     log(f"{spec['name']}: restored in {pane}")
 
+@contextmanager
+def pr274_admission():
+    # The supervisor takes LOCK_EX on this same stable directory when publishing
+    # or retiring remote-pr274.json. This covers direct ExecStartPre as well.
+    fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def pr274_reservation_active():
+    """Only reconciliation may retire a reservation, including after its deadline."""
+    directory = STATE / "herdr-development"
+    try:
+        folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    try:
+        meta = os.fstat(folder)
+        if meta.st_uid != os.geteuid() or meta.st_mode & 0o022:
+            raise ValueError("unsafe supervisor directory")
+        try:
+            fd = os.open("remote-pr274.json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+                         dir_fd=folder)
+        except FileNotFoundError:
+            return False
+        with os.fdopen(fd, "rb") as source:
+            meta = os.fstat(source.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                    or stat.S_IMODE(meta.st_mode) != 0o600 or meta.st_nlink != 1
+                    or not 0 < meta.st_size <= 4096):
+                raise ValueError("unsafe reservation")
+            data = source.read(4097)
+            if len(data) != meta.st_size:
+                raise ValueError("unstable reservation")
+        record = json.loads(data)
+        expected = {"pr": 274, "repo": "Bbambaaamm/herdr", "owner": "hermes",
+                    "worker": "herdr-worker-01",
+                    "head": "156a4c0ffcec51b3d73747c1cfa503b1abda6aa2",
+                    "task": "separate two inert SDK settlements from team acceptance"}
+        if (not isinstance(record, dict) or any(record.get(k) != v for k, v in expected.items())
+                or not isinstance(record.get("id"), str)
+                or not re.fullmatch("[0-9a-f]{32}", record["id"])
+                or not isinstance(record.get("deadline"), str) or not record["deadline"]):
+            raise ValueError("invalid PR 274 reservation")
+        return True
+    finally:
+        os.close(folder)
+
+
 def main():
     STATE.mkdir(parents=True, exist_ok=True)
     log("=== ensure start ===")
     ensure_desktop_commander()
     ensure_herdr_server()
+    error = None
+    required = []
     for group in DESIRED:
         if group.get("repository"):
             ensure_repo_checkout(group["cwd"], group["repository"], group["repo_url"])
         wid = ensure_workspace(group["label"], group["cwd"])
         ensure_tabs(wid, group["cwd"], [spec["tab"] for spec in group["agents"]])
         for spec in group["agents"]:
-            ensure_agent(wid, spec)
+            if group.get("repository") == "Bbambaaamm/herdr" and spec["name"] == "herdr-hermes":
+                with pr274_admission():
+                    try:
+                        held = pr274_reservation_active()
+                    except (OSError, ValueError, RecursionError) as exc:
+                        error = type(exc).__name__
+                        held = True
+                    if held:
+                        log("herdr-hermes: start held for PR 274" if error is None else
+                            "herdr-hermes: start held pending reservation inspection")
+                        continue
+                    ensure_agent(wid, spec)
+            else:
+                ensure_agent(wid, spec)
+            required.append(spec["name"])
     names = sorted(a.get("name", "") for a in list_agents())
-    missing = [s["name"] for g in DESIRED for s in g["agents"] if s["name"] not in names]
+    missing = [name for name in required if name not in names]
     if missing:
         raise RuntimeError("Missing after ensure: " + ", ".join(missing))
+    if error:
+        raise RuntimeError("Cannot verify PR 274 reservation: " + error)
     log("Stack ready: " + ", ".join(n for n in names if n))
     log("=== ensure complete ===")
 

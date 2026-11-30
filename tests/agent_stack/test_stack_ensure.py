@@ -156,3 +156,58 @@ def test_watchdog_units_start_with_clean_native_loader_environment():
                     key, value = assignment.split("=", 1)
                     environment[key] = value
         require_clean_environment(environment)
+
+
+def test_pr274_only_holds_exact_agent_and_releases_after_reconciliation(tmp_path, monkeypatch):
+    import json
+    import pytest
+    ensure = load_module()
+    monkeypatch.setattr(ensure, "STATE", tmp_path)
+    for name in ("log", "ensure_desktop_commander", "ensure_herdr_server", "ensure_repo_checkout",
+                 "ensure_tabs", "ensure_workspace"):
+        monkeypatch.setattr(ensure, name, lambda *args: None)
+    started = []
+    monkeypatch.setattr(ensure, "ensure_agent", lambda wid, spec: started.append(spec["name"]))
+    monkeypatch.setattr(ensure, "list_agents", lambda: [{"name": name} for name in started])
+    ensure.main()
+    all_names = started.copy()
+    assert len(set(all_names)) == 13
+    directory = tmp_path / "herdr-development"
+    directory.mkdir(mode=0o700)
+    path = directory / "remote-pr274.json"
+    rec = dict(repo="Bbambaaamm/herdr", pr=274, owner="hermes", worker="herdr-worker-01",
+               head="156a4c0ffcec51b3d73747c1cfa503b1abda6aa2", id="a"*32,
+               task="separate two inert SDK settlements from team acceptance",
+               deadline="2026-01-01T00:00:00Z")
+    path.write_text(json.dumps(rec))
+    path.chmod(0o600)
+    started.clear()
+    ensure.main()
+    remaining = [name for name in all_names if name != "herdr-hermes"]
+    assert started == remaining
+    rec["repo"] = "elsewhere"
+    path.write_text(json.dumps(rec))
+    started.clear()
+    with pytest.raises(RuntimeError, match="Cannot verify PR 274"):
+        ensure.main()
+    assert started == remaining
+    path.rename(directory / "closed.json")
+    started.clear()
+    ensure.main()
+    assert started == all_names
+
+
+def test_pr274_direct_start_serializes_with_publication(tmp_path, monkeypatch):
+    import fcntl
+    import os
+    import pytest
+    ensure = load_module()
+    monkeypatch.setattr(ensure, "STATE", tmp_path)
+    fd = os.open(tmp_path, os.O_DIRECTORY)
+    try:
+        with ensure.pr274_admission():
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
