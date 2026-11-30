@@ -353,8 +353,12 @@ def pr274_admission():
     # or retiring remote-pr274.json. This covers direct ExecStartPre as well.
     fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
-        yield
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
     finally:
         os.close(fd)
 
@@ -413,7 +417,10 @@ def main():
         ensure_tabs(wid, group["cwd"], [spec["tab"] for spec in group["agents"]])
         for spec in group["agents"]:
             if group.get("repository") == "Bbambaaamm/herdr" and spec["name"] == "herdr-hermes":
-                with pr274_admission():
+                with pr274_admission() as admitted:
+                    if not admitted:
+                        log("herdr-hermes: reservation transition in progress")
+                        continue
                     try:
                         held = pr274_reservation_active()
                     except (OSError, ValueError, RecursionError) as exc:

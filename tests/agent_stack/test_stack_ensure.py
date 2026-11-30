@@ -205,9 +205,12 @@ def test_pr274_direct_start_serializes_with_publication(tmp_path, monkeypatch):
     monkeypatch.setattr(ensure, "STATE", tmp_path)
     fd = os.open(tmp_path, os.O_DIRECTORY)
     try:
-        with ensure.pr274_admission():
+        with ensure.pr274_admission() as admitted:
+            assert admitted
             with pytest.raises(BlockingIOError):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with ensure.pr274_admission() as admitted:
+            assert not admitted
     finally:
         os.close(fd)
