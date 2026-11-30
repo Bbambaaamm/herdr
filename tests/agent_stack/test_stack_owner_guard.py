@@ -1468,11 +1468,14 @@ def test_g12_real_active_release_path_and_nonactive_copy(guard):
     active_sha = hashlib.sha256(active.read_bytes()).hexdigest()
     assert active_sha == expected
 
-    # Owner-verified RC6 payload identity, pinned independently of the branch
+    # Owner-verified staging payload identities, pinned independently of the branch
     # manifest so a development checkout cannot masquerade as deployment.
     release_json = json.loads((release_dir / "RELEASE.json").read_text(encoding="utf-8"))
-    assert release_json["tag"] == "v0.3.0-router-v5-p1d-rc6"
-    assert release_json["commit"] == "8d8ad50375557b7ac77348e6475cb455682f4a9a"
+    baseline_commits = {
+        "v0.3.0-router-v5-p1d-rc6": "8d8ad50375557b7ac77348e6475cb455682f4a9a",
+        "v0.3.0-router-v5-p1d-rc12": "28726e6f0b8b0c52a6e3d01911c64939bdca6f8e",
+    }
+    assert release_json["commit"] == baseline_commits[release_json["tag"]]
 
     watchdog = (ROOT / "agent-stack" / "bin" / "agent-stack-watchdog").read_text(encoding="utf-8")
     assert 'BIN_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"' in watchdog
