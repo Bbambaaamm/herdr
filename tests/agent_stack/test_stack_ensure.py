@@ -188,8 +188,7 @@ def test_pr274_only_holds_exact_agent_and_releases_after_reconciliation(tmp_path
     rec["repo"] = "elsewhere"
     path.write_text(json.dumps(rec))
     started.clear()
-    with pytest.raises(RuntimeError, match="Cannot verify PR 274"):
-        ensure.main()
+    ensure.main()
     assert started == remaining
     path.rename(directory / "closed.json")
     started.clear()
@@ -214,3 +213,25 @@ def test_pr274_direct_start_serializes_with_publication(tmp_path, monkeypatch):
             assert not admitted
     finally:
         os.close(fd)
+
+
+def test_scoped_start_timeout_retains_pending_intent(tmp_path, monkeypatch):
+    import pytest
+    ensure = load_module()
+    monkeypatch.setattr(ensure, "STATE", tmp_path)
+    monkeypatch.setattr(ensure, "healthy_agent_names", set)
+    monkeypatch.setattr(ensure, "list_tabs", lambda: [{"label": "Hermes", "tab_id": "t", "workspace_id": "w"}])
+    monkeypatch.setattr(ensure, "pane_for_tab", lambda *_: "p")
+    spec = next(a for g in ensure.DESIRED for a in g["agents"] if a["name"]=="herdr-hermes")
+    pending = tmp_path / "pr274-herdr-hermes-start.pending"
+
+    def timeout(*args, **kwargs):
+        assert pending.is_file()
+        raise ensure.subprocess.TimeoutExpired("herdr", 70)
+
+    monkeypatch.setattr(ensure, "run", timeout)
+    with pytest.raises(ensure.subprocess.TimeoutExpired):
+        ensure.ensure_agent("w", spec)
+    assert pending.is_file()
+    with pytest.raises(FileExistsError):
+        ensure.ensure_agent("w", spec)

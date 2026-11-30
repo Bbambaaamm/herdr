@@ -342,10 +342,36 @@ def ensure_agent(workspace_id, spec):
     ]
     if spec["args"]:
         cmd += ["--", *spec["args"]]
+    scoped = spec["name"] == "herdr-hermes"
+    pending = STATE / "pr274-herdr-hermes-start.pending"
+    if scoped:
+        # EXCL and directory fsync precede the request. Ambiguous delivery must
+        # survive client death, supervisor restart, and host restart.
+        fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as out:
+            json.dump({"pane": pane, "requester_pid": os.getpid()}, out)
+            out.flush()
+            os.fsync(out.fileno())
+        sync_state_directory()
     proc = run(cmd, timeout=AGENT_START_TIMEOUT_SECONDS)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout).strip())
+    if scoped:
+        confirmed = any(a.get("pane_id") == pane and a.get("name") == spec["name"]
+                        and a.get("interactive_ready") for a in list_agents())
+        if not confirmed:
+            raise RuntimeError("herdr-hermes start unconfirmed")
+        pending.unlink()
+        sync_state_directory()
     log(f"{spec['name']}: restored in {pane}")
+
+def sync_state_directory():
+    fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
 
 @contextmanager
 def pr274_admission():
@@ -408,7 +434,6 @@ def main():
     log("=== ensure start ===")
     ensure_desktop_commander()
     ensure_herdr_server()
-    error = None
     required = []
     for group in DESIRED:
         if group.get("repository"):
@@ -417,20 +442,19 @@ def main():
         ensure_tabs(wid, group["cwd"], [spec["tab"] for spec in group["agents"]])
         for spec in group["agents"]:
             if group.get("repository") == "Bbambaaamm/herdr" and spec["name"] == "herdr-hermes":
-                with pr274_admission() as admitted:
-                    if not admitted:
-                        log("herdr-hermes: reservation transition in progress")
-                        continue
-                    try:
-                        held = pr274_reservation_active()
-                    except (OSError, ValueError, RecursionError) as exc:
-                        error = type(exc).__name__
-                        held = True
-                    if held:
-                        log("herdr-hermes: start held for PR 274" if error is None else
-                            "herdr-hermes: start held pending reservation inspection")
-                        continue
-                    ensure_agent(wid, spec)
+                try:
+                    with pr274_admission() as admitted:
+                        if not admitted or pr274_reservation_active() or os.path.lexists(
+                            STATE / "pr274-herdr-hermes-start.pending"
+                        ):
+                            log("herdr-hermes: restore held for reservation or pending start")
+                            continue
+                        ensure_agent(wid, spec)
+                except (OSError, ValueError, RecursionError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    # ExecStartPre also runs this program. A scoped hold must not
+                    # prevent the watchdog from serving the remaining agents.
+                    log("herdr-hermes: restore requires inspection: " + type(exc).__name__)
+                    continue
             else:
                 ensure_agent(wid, spec)
             required.append(spec["name"])
@@ -438,8 +462,6 @@ def main():
     missing = [name for name in required if name not in names]
     if missing:
         raise RuntimeError("Missing after ensure: " + ", ".join(missing))
-    if error:
-        raise RuntimeError("Cannot verify PR 274 reservation: " + error)
     log("Stack ready: " + ", ".join(n for n in names if n))
     log("=== ensure complete ===")
 
