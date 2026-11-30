@@ -499,3 +499,84 @@ def test_clean_case_version_change_during_read_is_denied(clean_case_file,monkeyp
         return data
     monkeypatch.setattr(m.os,'read',changing)
     with pytest.raises(RuntimeError,match='changed'):m.prepare_clean_inputs(path,sha,'a'*32)
+
+
+# Separately-selectable two-operation responder (single SDK, two inert responses,
+# no team delegation, cap of two). Serving two operations is inert bookkeeping
+# only and is deliberately not equated with host-ledger settlement.
+
+
+class _TwoOpPayload(dict):
+    def __init__(self, intent='offline-fixture-intent-binding'):
+        super().__init__()
+        self['intent'] = intent
+        self['model'] = 'meituan/longcat-2.0:free'
+        self['tools'] = [{'type': 'function', 'function': {'name': name}}
+                         for name in ('read_file', 'write_file',
+                                      'herdr_verify_work', 'herdr_submit_result')]
+        self['messages'] = []
+
+def _payload(**overrides):
+    p = _TwoOpPayload()
+    for key, value in overrides.items():
+        p[key] = value
+    return p
+
+
+def test_two_operation_responder_serves_two_inert_responses_with_distinct_economic_operation_ids():
+    m=load('offline_provider.py');TP=m.TwoOperationResponder
+    responder = TP()
+    assert responder.operation_ids == ('credit_ledger_settle', 'debit_ledger_settle')
+    r1 = responder.answer(_payload())
+    r2 = responder.answer(_payload())
+    assert responder.calls == 2
+    assert responder.complete is True
+    assert [r['operation_id'] for r in responder.responses] == [
+        'credit_ledger_settle', 'debit_ledger_settle']
+    assert {r['operation_id'] for r in responder.responses} == {
+        'credit_ledger_settle', 'debit_ledger_settle'}
+    assert all(r['status'] == 'inert' for r in responder.responses)
+    assert r1['operation_id'] != r2['operation_id']
+
+
+def test_two_operation_responder_caps_at_two():
+    m=load('offline_provider.py');TP=m.TwoOperationResponder
+    responder = TP()
+    responder.answer(_payload())
+    responder.answer(_payload())
+    with pytest.raises(ValueError, match='responder_two_operation_cap_exceeded'):
+        responder.answer(_payload())
+    assert responder.complete is True
+    assert responder.calls == 2
+
+
+def test_two_operation_responder_rejects_mismatched_intent_without_consuming_a_slot():
+    m=load('offline_provider.py');TP=m.TwoOperationResponder
+    responder = TP()
+    with pytest.raises(ValueError, match='responder_intent_binding_mismatch'):
+        responder.answer(_payload(intent='wrong-intent'))
+    assert responder.calls == 0
+    assert responder.complete is False
+    assert responder.ledger_settled is False
+
+
+def test_two_operation_responder_requires_single_sdk_tool_surface():
+    m=load('offline_provider.py');TP=m.TwoOperationResponder
+    responder = TP()
+    p = _payload()
+    p["tools"] = []
+    with pytest.raises(ValueError, match='responder_missing_sdk_tools'):
+        responder.answer(p)
+    assert responder.calls == 0
+    assert responder.complete is False
+
+
+def test_two_operation_responder_has_no_delegation_and_completion_is_not_ledger_settlement():
+    m=load('offline_provider.py');TP=m.TwoOperationResponder
+    responder = TP()
+    responder.answer(_payload())
+    responder.answer(_payload())
+    assert responder.delegated is False
+    assert responder.ledger_settled is False
+    assert responder.complete is True
+    assert responder.calls == 2

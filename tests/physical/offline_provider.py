@@ -153,3 +153,47 @@ class TeamFixture:
                         'name': 'herdr_delegate_child', 'arguments': json.dumps(self.delegation)}}]},
                 'finish_reason': 'tool_calls'}],
             'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}}
+
+
+class TwoOperationResponder:
+    """Separately-selectable minimal responder for offline tests.
+
+    Serves two inert operations for a single SDK, binds a genuine challenge/
+    intent, exposes two explicit distinct economic operation IDs, caps at two
+    responses, performs no team delegation, and never equates fixture
+    completion with host-ledger settlement.
+    """
+
+    OPERATION_IDS = ('credit_ledger_settle', 'debit_ledger_settle')
+
+    def __init__(self, challenge=None):
+        self.challenge = challenge or 'offline-fixture-intent-binding'
+        self.operation_ids = tuple(self.OPERATION_IDS)
+        self.responses = []
+        self.calls = 0
+        self.complete = False
+        self.delegated = False
+        self.ledger_settled = False
+
+    def answer(self, payload):
+        if self.calls >= 2:
+            raise ValueError('responder_two_operation_cap_exceeded')
+        # Genuine challenge/intent binding: the caller must present the bound
+        # intent, otherwise the responder refuses and consumes no slot.
+        if payload.get('intent') != self.challenge:
+            raise ValueError('responder_intent_binding_mismatch')
+        # Single-SDK disclosure gate: the four ordinary tools must be present.
+        names = {item['function']['name'] for item in payload.get('tools', [])}
+        required = {'read_file', 'write_file', 'herdr_verify_work', 'herdr_submit_result'}
+        if not required <= names:
+            raise ValueError('responder_missing_sdk_tools')
+        self.calls += 1
+        op_id = self.operation_ids[self.calls - 1]
+        self.responses.append({
+            'operation_id': op_id,
+            'intent': self.challenge,
+            'status': 'inert',
+        })
+        if self.calls >= 2:
+            self.complete = True
+        return {'index': self.calls, 'operation_id': op_id, 'status': 'inert'}
