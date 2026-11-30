@@ -1904,6 +1904,11 @@ def test_copilot_readonly_registry_valid_claim_does_not_write(tmp_path):
     reader = ReadOnlyOwnershipRegistry(root)
     reader.reconcile_claim(key, parent, "child", None, child, read_only=True)
     assert reader.snapshot()["reservations"][key]["state"] == "claimed"
+    from herdr.child_ownership import OwnershipError
+    before = {p.relative_to(root) for p in root.rglob("*")}
+    with pytest.raises(OwnershipError, match="ownership_result_not_quiescent"):
+        reader.require_result_current(key, child)
+    assert {p.relative_to(root) for p in root.rglob("*")} == before
     assert path.read_bytes() == original
 
 

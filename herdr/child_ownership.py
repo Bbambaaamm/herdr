@@ -505,12 +505,14 @@ class ReadOnlyOwnershipRegistry(OwnershipRegistry):
     reconciles claims. The transaction takes a bounded shared lock.
     """
 
-    def __init__(self, root, *, verify_contract=None, verify_release=None,
-                 verify_legacy=None):
+    def __init__(self, root, *, verify_contract=None, verify_legacy=None):
         import os, stat
         from pathlib import Path
         self.root = Path(root).absolute()
-        self.verify_contract, self.verify_release = verify_contract, verify_release
+        self.verify_contract = verify_contract
+        # A claimed row has no durable release receipt. Only the owning
+        # recovery path may validate closure and publish its release.
+        self.verify_release = self._unreleased_claim
         self.verify_legacy = verify_legacy
         require(self.root.resolve(strict=True) == self.root, "ownership_symlink_root")
         info = self.root.lstat()
@@ -521,6 +523,10 @@ class ReadOnlyOwnershipRegistry(OwnershipRegistry):
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
                 and stat.S_IMODE(info.st_mode) == 0o700, "ownership_private_directory")
         self._directory_identity = (info.st_dev, info.st_ino)
+
+    @staticmethod
+    def _unreleased_claim(identity, evidence):
+        return False
 
     def _transaction(self):
         import os, fcntl, stat, time

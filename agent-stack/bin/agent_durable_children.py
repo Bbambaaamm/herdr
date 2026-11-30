@@ -346,8 +346,7 @@ def replay_host_scheduler(root: Path, ledger: Path, *,
     from herdr.ownership_release import HostOwnershipRelease
     registry = None if owner is None else (
         ReadOnlyOwnershipRegistry(root,
-            verify_legacy=ReadOnlyLegacyOwnershipInventory(root),
-            verify_release=HostOwnershipRelease(root))
+            verify_legacy=ReadOnlyLegacyOwnershipInventory(root))
         if snapshot is not None else OwnershipRegistry(root,
             verify_legacy=LegacyOwnershipInventory(root),
             verify_release=HostOwnershipRelease(root)))
