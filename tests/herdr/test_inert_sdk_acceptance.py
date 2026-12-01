@@ -31,7 +31,7 @@ def model_only_factory(tmp_path):
     from herdr.evidence import binding
     _, root, plan, log = setup(tmp_path, baseline_policy='host-approved-omission',
                                baseline_omission_reason='model transport component only')
-    binary = Path('/usr/bin/true')
+    binary = Path('/usr/bin/true').resolve(strict=True)
     manifest = ((str(binary), hashlib.sha256(binary.read_bytes()).hexdigest()),)
     profile = CheckEnvironment('model-component', manifest, (str(binary),))
     approved = replace(grant(root), identity=plan.identity)
