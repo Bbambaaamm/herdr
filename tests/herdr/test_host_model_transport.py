@@ -15,8 +15,8 @@ from herdr.work_cycle import WorkContractError
 from tests.herdr.test_work_contract_host import factory_fixture
 
 
-def prepared(tmp_path, monkeypatch, large=False, shared=False):
-    factory, root, original, grant, log = factory_fixture(tmp_path)
+def prepared(tmp_path, monkeypatch, large=False, shared=False, tools=None, build_factory=factory_fixture, storage=None):
+    factory, root, original, grant, log = build_factory(tmp_path)
     route = replace(grant.provider_routes[0], provider="nous", base_url=transport.ENDPOINT,
                     api_mode="chat_completions", max_egress=Egress.GLOBAL,
                     credential_refs=("pool:nous:test",))
@@ -35,12 +35,15 @@ def prepared(tmp_path, monkeypatch, large=False, shared=False):
              "max_work_ms": 20000}
     plan = replace(original, grant_sha256=grant.hash, budget_reference=allocation.hash)
     factory.approve = lambda **kwargs: plan
-    private = tmp_path / "private"; private.mkdir(mode=0o700)
+    private = tmp_path / "private" if storage is None else storage
+    private.mkdir(mode=0o700, parents=True)
     bind_budget(factory, {"version": 1, "allocation": asdict(allocation), "ancestors": [],
                          "model_quotes": [quote]}, storage=private, writable_roots=(root,))
     factory.prepare(identity=grant.identity, workspace=root, grant=grant, spec_sha256=plan.spec_sha256)
     payload = {"model": quote["model"], "messages": [{"role": "user", "content": "x" * 10000 if large else "private-input-sentinel"}],
                "max_tokens": 50}
+    if tools is not None:
+        payload['tools'] = tools
     body = canonical(payload); request_id = "sdk:transport:one"
     receipt = factory.budget_effect(grant.identity, grant.hash, "start", {
         "request_id": request_id, **{k: quote[k] for k in ("provider", "model", "api_mode", "base_url")},

@@ -342,6 +342,9 @@ def validate_bundle(value):
     harness = closed(value['harness'], (*HARNESSES, 'offline_case_inputs.json'))
     need(all(SHA.fullmatch(sha or '') for sha in harness.values())
          and harness['offline_case_inputs.json'] == CASE, 'harness/case pin changed')
+    if managed:
+        need(all(runtime['code']['files'].get('tests/physical/' + name) == sha
+                 for name, sha in harness.items()), 'harness differs from reviewed source')
     system = value['system']
     need(isinstance(system, dict) and 1 <= len(system) <= 8192, 'system manifest required')
     for path, sha in system.items():
@@ -1045,9 +1048,7 @@ def fixture_catalogue(bundle, proposal, admission):
 
 
 def local_transport(proposal, delegation, admission, bundle, *, authority_digest=None):
-    import base64
     import http.server
-    import socket
     import ssl
     import threading
     need(all(row.split()[1] != '00000000' for row in Path('/proc/net/route').read_text().splitlines()[1:]),
@@ -1057,7 +1058,20 @@ def local_transport(proposal, delegation, admission, bundle, *, authority_digest
     run(['/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
         '-subj', '/CN=inference-api.nousresearch.com', '-addext', 'subjectAltName=DNS:inference-api.nousresearch.com',
         '-keyout', key, '-out', cert])
-    fixture = import_harness('offline_provider').TeamFixture.for_proposal(proposal, delegation)
+    Handler, fixture, observed = fixture_handler(proposal, delegation, admission, bundle, authority_digest)
+    server = http.server.HTTPServer(('127.0.0.1', 443), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain(cert, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    return server, fixture, observed
+
+
+def fixture_handler(proposal, delegation, admission, bundle, authority_digest):
+    import base64
+    import http.server
+    provider = import_harness('offline_provider')
+    fixture = (provider.TwoOperationResponder(proposal) if bundle['version'] == 2
+               else provider.TeamFixture.for_proposal(proposal, delegation))
     if bundle['version'] == 2:
         need(isinstance(authority_digest, str) and SHA.fullmatch(authority_digest), 'root fixture attestation required')
     catalogue = fixture_catalogue(bundle, proposal, admission)
@@ -1112,11 +1126,14 @@ def local_transport(proposal, delegation, admission, bundle, *, authority_digest
                     need(not (ROOT / 'fixture-receipts' / (intent + '.json')).exists(),
                          'fixture intent already answered')
                     observed['managed_operations'] = observed.get('managed_operations', 0) + 1
-                selected = getattr(fixture, role)
-                if selected.turn == 2:
-                    selected.scope_claim = json.loads(run([PY, '-I', '-B',
-                        str(ROOT / 'harness/clean_envelope.py'), '--scope', role], user=True, timeout=20))
-                answer = fixture.answer(payload)
+                    need(role == 'root', 'only root SDK admitted')
+                    answer = fixture.answer(payload, intent=intent, challenge=challenge)
+                else:
+                    selected = getattr(fixture, role)
+                    if selected.turn == 2:
+                        selected.scope_claim = json.loads(run([PY, '-I', '-B',
+                            str(ROOT / 'harness/clean_envelope.py'), '--scope', role], user=True, timeout=20))
+                    answer = fixture.answer(payload)
                 if bundle['version'] == 2:
                     # This deterministic peer has no prompt cache. Report both counters explicitly.
                     answer['usage'].update(prompt_tokens_details={'cached_tokens': 0}, cache_write_tokens=0)
@@ -1128,11 +1145,7 @@ def local_transport(proposal, delegation, admission, bundle, *, authority_digest
                 self.reply(200, answer)
             except Exception as error:
                 observed['errors'].append(type(error).__name__); self.reply(400, {'error': 'local fixture stopped'})
-    server = http.server.HTTPServer(('127.0.0.1', 443), Handler)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain(cert, key)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
-    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
-    return server, fixture, observed
+    return Handler, fixture, observed
 
 
 def worker_module():
@@ -1232,6 +1245,77 @@ def economic_history():
             for path in (HOME / '.local/state/herdr-clean/work-budget').glob('*/events.jsonl')}
 
 
+def settled_sdk_pair(records, allocation, task, storage, proof):
+    """Observe original settled effects only. A pending/unknown response never grants a retry."""
+    from herdr.host_model_transport import _read_private, _verify_clean_response
+    model_ops = [op for op in records if op['demand']['model_calls']]
+    need(len(model_ops) <= 2, 'extra economic operation')
+    rows = []
+    binding = None
+    challenges, requests = set(), set()
+    for op in model_ops:
+        identity = op['identity']
+        need(op['allocation_id'] == allocation and identity['consumer'] == CONSUMER
+             and identity['task_id'] == task['id'] and identity['run_token'] == task['run_token']
+             and identity['fencing_token'] == task['fencing_token'] and op['provider'] == 'nous',
+             'economic operation outside original root')
+        usage = op['usage']
+        if usage is None:
+            continue
+        operation = op['operation_id']
+        link = _read_private(storage / (operation + '.intent.json'))
+        receipt = _read_private(storage / (operation + '.response.json'))
+        need(op['started'] and SHA.fullmatch(op['settlement_sha256']) and
+             usage['model_calls'] == 1 and usage['cost_microusd'] == 0 and
+             type(usage['tokens']) is int and type(usage['work_ms']) is int and
+             usage['proof_sha256'] == digest(receipt), 'unverified budget settlement')
+        need(receipt['binding'] == link and link['operation_id'] == operation
+             and link['allocation_id'] == allocation and link['identity'] == identity
+             and link['plan_sha256'] == op['plan_sha256'] and
+             op['semantic_key'] == digest({'sdk_request': link['request_id'], 'identity': identity,
+                                          'plan': op['plan_sha256'], 'request': link['body_sha256']})
+             and receipt['metering']['source'] == 'isolated_clean_peer', 'original clean transport required')
+        _verify_clean_response(proof, link, receipt['result'])
+        current = (link['sdk_peer_sha256'], link['grant_sha256'], link['plan_sha256'],
+                   link['decision_sha256'], link['model'], digest(identity))
+        need(SHA.fullmatch(current[0]) and (binding is None or binding == current),
+             'SDK peer or admitted route changed')
+        binding = current
+        need(link['challenge_sha256'] not in challenges and link['request_id'] not in requests,
+             'repeated SDK request or challenge')
+        challenges.add(link['challenge_sha256'])
+        requests.add(link['request_id'])
+        rows.append({'operation_id': operation, 'intent_sha256': digest(link),
+                     'settlement_sha256': op['settlement_sha256']})
+    if len(rows) == 2:
+        return {'scenario': 'single_sdk_two_inert_operations', 'sdk_peer_sha256': binding[0],
+                'settlements': sorted(rows, key=lambda row: row['operation_id'])}
+
+
+def observe_settled_pair(bundle, task):
+    from herdr.evidence import binding
+    from herdr.host_configuration import _read_configuration
+    from herdr.scheduler import AuditLog
+    from herdr.work_budget import WorkBudgetAuthority
+    storage = HOME / '.local/state/herdr-clean'
+    allocation = budgets(bundle)[0]['allocation']
+    path = storage / 'work-budget' / allocation['lineage_key'] / 'events.jsonl'
+    if not path.exists():
+        return None
+    info = path.lstat()
+    need(path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+         and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600, 'untrusted original budget ledger')
+    proof = _read_configuration(Path('/etc/herdr/clean-fixture-admission.json'))
+    need(proof['bundle_sha256'] == digest(bundle) and proof['root_task'] == task['id']
+         and proof['max_operations'] == 2, 'original fixture authority changed')
+    budget = WorkBudgetAuthority(audit_log=AuditLog(path), authorize=lambda **_: None)
+    with budget._serialized():
+        records = budget._state()['operations'].values()
+        directory = storage / 'work-contracts' / digest(binding(task)) / 'checks' / 'model-transport'
+        need(directory.resolve() == directory, 'original transport directory changed')
+        return settled_sdk_pair(records, allocation['allocation_id'], task, directory, proof)
+
+
 def host_run(bundle, admission, prepared):
     """Observe/control only one native session; ordinary dispatcher owns the task."""
     import signal
@@ -1283,7 +1367,11 @@ def host_run(bundle, admission, prepared):
             path, current = observe_task(task['id'])
             need(current['run_token'] == task['run_token'] and current['fencing_token'] == task['fencing_token'],
                  'original task identity changed')
-            if current.get('attempt_state') == 'result_ready' and current.get('watchdog_blocker') == 'active_durable_children':
+            if bundle['version'] == 2:
+                evidence = observe_settled_pair(bundle, task)
+                if evidence is not None:
+                    return evidence
+            elif current.get('attempt_state') == 'result_ready' and current.get('watchdog_blocker') == 'active_durable_children':
                 # This separate process is a cold reconstruction of existing ports.
                 wait_original_worker(admission)
                 raw = run([PY, '-I', '-B', str(ROOT / 'harness/clean_envelope.py'), '--recover'], timeout=120)
@@ -1448,7 +1536,12 @@ def inner():
         raw = run([PY, '-I', '-B', str(ROOT / 'harness/clean_envelope.py'), '--host'], user=True,
                   timeout=max(1, deadline_check(admission) - 20))
         result = json.loads(raw)
-        need(fixture.complete and not observed['errors'], 'root/child local fixture incomplete')
+        need(fixture.complete and not observed['errors'], 'local fixture incomplete')
+        if bundle['version'] == 2:
+            need(result.get('scenario') == 'single_sdk_two_inert_operations'
+                 and observed.get('managed_operations') == 2
+                 and {row['intent_sha256'] for row in result['settlements']} == fixture.intents,
+                 'economic evidence differs from peer observations')
         # This observation is NOT a semantic coding DONE or accepted child handoff.
         print(canonical({'schema_version': 'herdr-clean-local-envelope-1', 'local': result,
             'namespace_observation': namespaces, 'transport': observed, 'source_main': bundle['source_main'],
@@ -1456,7 +1549,7 @@ def inner():
                else {'core_patch': bundle['core_patch']}),
             'composed_runtime_manifest_sha256': digest(bundle['runtime']['code']['files']),
             'original_evidence': retained_evidence(),
-            'physical_local_handoff': True, 'semantic_child_acceptance': 'NOT_ESTABLISHED',
+            'physical_local_handoff': bundle['version'] == 1, 'semantic_child_acceptance': 'NOT_ESTABLISHED',
             'parent_dependency_released': False, 'quarantined_until_private_unit_teardown': True,
             'full_e2e': 'NOT_ESTABLISHED', 'usage_is_fixture_only': True, 'automatic_retry_allowed': False}).decode(), flush=True)
     finally:

@@ -688,6 +688,12 @@ def test_managed_publication_requires_separate_immutable_record_and_approval(m, 
     bundle.pop('core_patch')
     bundle.update(version=2, reviewed_tree='b' * 40, publication={
         'approval_sha256': 'c' * 64, 'record_file_sha256': 'e' * 64, 'host_label': 'fixture-host (enforce)'})
+    files = bundle['runtime']['code']['files']
+    files.update({'tests/physical/' + name: sha for name, sha in bundle['harness'].items()})
+    changed = deepcopy(bundle)
+    changed['harness']['offline_provider.py'] = 'f' * 64
+    with pytest.raises(m.Denied, match='harness differs'):
+        m.validate_bundle(changed)
     m.validate_bundle(bundle)
     binding = m.publication_binding(bundle)
     assert binding['record_path'] == '/opt/herdr/releases/managed-' + bundle['source_main'] + '/publication.json'

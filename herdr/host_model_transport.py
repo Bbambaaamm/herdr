@@ -682,6 +682,11 @@ def execute_host_model(owner, header, body, *, perform=None):
         if fresh:
             proof = _clean_authority(factory, identity)
             require(perform is None, "clean fixture requires original transport")
+            # The work listener has authenticated this bootstrap peer by PID and start ticks.
+            peer = launch._published_bootstrap_receipt
+            require(peer is not None, "fresh fixture requires an authenticated SDK peer")
+            binding["sdk_peer_sha256"] = digest({"pid": peer.peer_pid, "start": peer.process_start_ticks,
+                                                "proof": peer.proof_sha256})
             binding["fixture_authority_sha256"] = digest(proof)
             if intent.exists():
                 original = _read_private(intent)

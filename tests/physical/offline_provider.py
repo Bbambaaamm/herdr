@@ -156,44 +156,41 @@ class TeamFixture:
 
 
 class TwoOperationResponder:
-    """Separately-selectable minimal responder for offline tests.
+    """Root-only, two-turn peer. Only the host can attest economic settlement."""
 
-    Serves two inert operations for a single SDK, binds a genuine challenge/
-    intent, exposes two explicit distinct economic operation IDs, caps at two
-    responses, performs no team delegation, and never equates fixture
-    completion with host-ledger settlement.
-    """
+    def __init__(self, proposal):
+        self.path = str(Path(proposal['task_seed']['workspace']) / proposal['workspace_files'][0])
+        self.intents = set()
+        self.challenges = set()
+        self.tool_call = None
 
-    OPERATION_IDS = ('credit_ledger_settle', 'debit_ledger_settle')
+    @property
+    def complete(self):
+        return len(self.intents) == 2
 
-    def __init__(self, challenge=None):
-        self.challenge = challenge or 'offline-fixture-intent-binding'
-        self.operation_ids = tuple(self.OPERATION_IDS)
-        self.responses = []
-        self.calls = 0
-        self.complete = False
-        self.delegated = False
-        self.ledger_settled = False
-
-    def answer(self, payload):
-        if self.calls >= 2:
-            raise ValueError('responder_two_operation_cap_exceeded')
-        # Genuine challenge/intent binding: the caller must present the bound
-        # intent, otherwise the responder refuses and consumes no slot.
-        if payload.get('intent') != self.challenge:
-            raise ValueError('responder_intent_binding_mismatch')
-        # Single-SDK disclosure gate: the four ordinary tools must be present.
-        names = {item['function']['name'] for item in payload.get('tools', [])}
-        required = {'read_file', 'write_file', 'herdr_verify_work', 'herdr_submit_result'}
-        if not required <= names:
-            raise ValueError('responder_missing_sdk_tools')
-        self.calls += 1
-        op_id = self.operation_ids[self.calls - 1]
-        self.responses.append({
-            'operation_id': op_id,
-            'intent': self.challenge,
-            'status': 'inert',
-        })
-        if self.calls >= 2:
-            self.complete = True
-        return {'index': self.calls, 'operation_id': op_id, 'status': 'inert'}
+    def answer(self, payload, *, intent, challenge):
+        if self.complete:
+            raise ValueError('two-operation allowance exhausted')
+        if not all(isinstance(v, str) and re.fullmatch('[a-f0-9]{64}', v) for v in (intent, challenge)):
+            raise ValueError('invalid fixture binding')
+        if intent in self.intents or challenge in self.challenges:
+            raise ValueError('repeated fixture binding')
+        message = {'role': 'assistant', 'content': 'Offline fixture complete.'}
+        finish = 'stop'
+        if not self.intents:
+            if 'read_file' not in ProviderFixture._tools(payload):
+                raise ValueError('read_file not disclosed')
+            self.tool_call = 'read_' + intent[:20]
+            message = {'role': 'assistant', 'content': None, 'tool_calls': [{
+                'id': self.tool_call, 'type': 'function', 'function': {'name': 'read_file',
+                'arguments': json.dumps({'path': self.path, 'offset': 1, 'limit': 1})}}]}
+            finish = 'tool_calls'
+        elif not any(row.get('role') == 'tool' and row.get('tool_call_id') == self.tool_call
+                     for row in payload.get('messages', [])):
+            raise ValueError('original tool result missing')
+        self.intents.add(intent)
+        self.challenges.add(challenge)
+        return {'id': 'offline-' + intent, 'object': 'chat.completion', 'created': 1,
+                'model': payload['model'], 'choices': [{'index': 0, 'message': message,
+                'finish_reason': finish}], 'usage': {'prompt_tokens': 1, 'completion_tokens': 1,
+                'total_tokens': 2, 'prompt_tokens_details': {'cached_tokens': 0}, 'cache_write_tokens': 0}}
