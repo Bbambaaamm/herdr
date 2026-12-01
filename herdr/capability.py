@@ -481,10 +481,16 @@ class CapabilityRequirement:
     max_latency: Latency | None = None
     schema_version: str = VERSION
 
+    alternative_capabilities: tuple[str, ...] = ()
+
     def __post_init__(self) -> None:
         if self.schema_version != VERSION:
             raise CapabilityError("incompatible schema version")
         _token(self.capability_id, "capability_id")
+        object.__setattr__(self, "alternative_capabilities",
+                           _set(self.alternative_capabilities, "alternative_capabilities"))
+        if self.capability_id in self.alternative_capabilities or len(self.alternative_capabilities) > 15:
+            raise CapabilityError("alternative capabilities must be distinct and bounded")
         if self.max_latency is not None:
             object.__setattr__(self, "max_latency", _enum(self.max_latency, "max_latency", Latency))
         for name, typ in (("features", Feature), ("input_modalities", Modality),
@@ -517,6 +523,8 @@ class CapabilityRequirement:
         result: dict[str, Any] = {}
         for field in fields(self):
             value = getattr(self, field.name)
+            if field.name == "alternative_capabilities" and not value:
+                continue  # Preserve the existing v1 hash and wire format.
             result[field.name] = list(value) if isinstance(value, tuple) else value
         return result
 
@@ -528,7 +536,9 @@ class CapabilityRequirement:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CapabilityRequirement:
-        return cls(**_strict(cls, raw))
+        if not isinstance(raw, Mapping):
+            raise CapabilityError("CapabilityRequirement must be an object")
+        return cls(**_strict(cls, {"alternative_capabilities": (), **raw}))
 
 
 @dataclass(frozen=True)
@@ -716,6 +726,7 @@ class CapabilityRegistry:
         registry_hash = snapshot.hash
         caps = {x.id: x for x in snapshot.capabilities}
         providers = {x.id: x for x in snapshot.providers}
+        admitted = {requirement.capability_id, *requirement.alternative_capabilities}
         if requirement.capability_id not in caps:
             return CandidateResult((), (Rejection(None, Reason.UNKNOWN_CAPABILITY),), registry_hash)
         states: dict[str, RuntimeStateSnapshot] = {}
@@ -723,12 +734,12 @@ class CapabilityRegistry:
             if not isinstance(state, RuntimeStateSnapshot) or state.executor_id in states:
                 raise CapabilityError("runtime observations must be typed and unique")
             states[state.executor_id] = state
-        cap = caps[requirement.capability_id]
         matches: list[CapabilityMatch] = []
         rejects: list[Rejection] = []
         for executor in snapshot.executors:
-            if executor.capability_id != cap.id:
+            if executor.capability_id not in admitted:
                 continue
+            cap = caps[executor.capability_id]
             provider = providers[executor.provider_id]
             reason = _reject(requirement, policy, cap, provider, executor, states.get(executor.id),
                              registry_hash, at)
@@ -738,7 +749,13 @@ class CapabilityRegistry:
             provenance = RouteProvenance(registry_hash, cap.hash, provider.hash, executor.hash)
             matches.append(CapabilityMatch(executor.id, provider.id, cap.id,
                                            int(provider.id in requirement.preferred_providers), provenance))
-        matches.sort(key=lambda x: (-x.preference_score, x.executor_id))
+        if requirement.alternative_capabilities:
+            # Every match has already passed the bounded price and freshness gates.
+            matches.sort(key=lambda x: (-x.preference_score,
+                states[x.executor_id].estimated_cost_microusd,
+                x.executor_id))
+        else:
+            matches.sort(key=lambda x: (-x.preference_score, x.executor_id))
         return CandidateResult(tuple(matches), tuple(rejects), registry_hash)
 
 
@@ -811,7 +828,7 @@ def _reject(req: CapabilityRequirement, grant: CapabilityScope, cap: CapabilityD
     if state.remaining_requests is None or state.remaining_requests == 0:
         return Reason.RATE_LIMITED
     ceilings = [x for x in (req.max_cost_microusd, grant.max_cost_microusd) if x is not None]
-    if ceilings and (state.estimated_cost_microusd is None or
+    if (ceilings or req.alternative_capabilities) and (state.estimated_cost_microusd is None or
                      state.requirement_hash != req.hash):
         return Reason.PRICE_UNKNOWN
     if ceilings and state.estimated_cost_microusd > min(ceilings):
