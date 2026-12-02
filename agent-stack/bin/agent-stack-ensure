@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
+import fcntl
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -431,11 +435,93 @@ def ensure_agent(workspace_id, spec, group=None):
     ]
     if spec["args"]:
         cmd += ["--", *spec["args"]]
+    scoped = spec["name"] == "herdr-hermes"
+    pending = STATE / "pr274-herdr-hermes-start.pending"
+    if scoped:
+        # EXCL and directory fsync precede the request. Ambiguous delivery must
+        # survive client death, supervisor restart, and host restart.
+        fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as out:
+            json.dump({"pane": pane, "requester_pid": os.getpid()}, out)
+            out.flush()
+            os.fsync(out.fileno())
+        sync_state_directory()
     proc = run(cmd, timeout=AGENT_START_TIMEOUT_SECONDS)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout).strip())
+    if scoped:
+        confirmed = any(a.get("pane_id") == pane and a.get("name") == spec["name"]
+                        and a.get("interactive_ready") for a in list_agents())
+        if not confirmed:
+            raise RuntimeError("herdr-hermes start unconfirmed")
+        pending.unlink()
+        sync_state_directory()
     log(f"{spec['name']}: restored in {pane}")
     return "restored"
+
+
+def sync_state_directory():
+    fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def pr274_admission():
+    # The supervisor takes LOCK_EX on this same stable directory when publishing
+    # or retiring remote-pr274.json. This covers direct ExecStartPre as well.
+    fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def pr274_reservation_active():
+    """Only reconciliation may retire a reservation, including after its deadline."""
+    directory = STATE / "herdr-development"
+    try:
+        folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    try:
+        meta = os.fstat(folder)
+        if meta.st_uid != os.geteuid() or meta.st_mode & 0o022:
+            raise ValueError("unsafe supervisor directory")
+        try:
+            fd = os.open("remote-pr274.json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+                         dir_fd=folder)
+        except FileNotFoundError:
+            return False
+        with os.fdopen(fd, "rb") as source:
+            meta = os.fstat(source.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                    or stat.S_IMODE(meta.st_mode) != 0o600 or meta.st_nlink != 1
+                    or not 0 < meta.st_size <= 4096):
+                raise ValueError("unsafe reservation")
+            data = source.read(4097)
+            if len(data) != meta.st_size:
+                raise ValueError("unstable reservation")
+        record = json.loads(data)
+        expected = {"pr": 274, "repo": "Bbambaaamm/herdr", "owner": "hermes",
+                    "worker": "herdr-worker-01",
+                    "head": "156a4c0ffcec51b3d73747c1cfa503b1abda6aa2",
+                    "task": "separate two inert SDK settlements from team acceptance"}
+        if (not isinstance(record, dict) or any(record.get(k) != v for k, v in expected.items())
+                or not isinstance(record.get("id"), str)
+                or not re.fullmatch("[0-9a-f]{32}", record["id"])
+                or not isinstance(record.get("deadline"), str) or not record["deadline"]):
+            raise ValueError("invalid PR 274 reservation")
+        return True
+    finally:
+        os.close(folder)
 
 
 def main():
@@ -459,7 +545,17 @@ def main():
             continue
         for spec in group["agents"]:
             try:
-                action = ensure_agent(wid, spec, group)
+                if spec["name"] == "herdr-hermes":
+                    with pr274_admission() as admitted:
+                        if not admitted or pr274_reservation_active() or os.path.lexists(
+                            STATE / "pr274-herdr-hermes-start.pending"
+                        ):
+                            log_guard_block("herdr-hermes: restore held for reservation or pending start")
+                            blocked.append((spec["name"], DECISION_BLOCKED_UNKNOWN))
+                            continue
+                        action = ensure_agent(wid, spec, group)
+                else:
+                    action = ensure_agent(wid, spec, group)
             except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired):
                 if group.get("label") != "Herdr":
                     raise
