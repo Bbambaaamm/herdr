@@ -208,10 +208,12 @@ def main():
             expected=("before interpreter exec" if ns.tamper_stdlib or ns.tamper_runtime_library
                       else "identity mismatch" if ns.stale_fence else "authority")
             for _ in range(400):
+                terminal = process.poll() is not None
                 output=result.read_text() if result.stat().st_size else None
                 if output and ((denial and expected in output) or (not denial and observations and "0.21.5" in output)):
                     break
-                if process.poll() is not None and not output: raise RuntimeError(process.stderr.read(8192).decode())
+                if terminal:
+                    break
                 time.sleep(.05)
             if denial:
                 if (output is None or expected not in output or "HERDR_CORRUPT_STDLIB_EXECUTED" in output
