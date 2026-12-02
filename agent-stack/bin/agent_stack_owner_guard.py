@@ -265,17 +265,31 @@ def _parse_consumer_policy(raw: bytes) -> dict:
     return values
 
 
+def _inventory_entries(directory: Path, reason: str) -> list[Path]:
+    paths = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if len(paths) >= 1024:
+                raise GuardObservationError(reason)
+            paths.append(Path(entry.path))
+    return sorted(paths)
+
+
 def _native_attempt_entry(directory: Path):
-    """Yield (name, task) for one inventory directory, failing closed."""
+    """Bound the entry count and JSON bytes for this queue."""
+    remaining = 16 * 1024 * 1024
     try:
-        with os.scandir(directory) as entries:
-            paths = sorted((Path(entry.path) for entry in entries
-                            if entry.name.endswith(".json")))
+        paths = _inventory_entries(directory, "native_inventory_oversize")
         for path in paths:
+            if not path.name.endswith(".json"):
+                continue
             if path.is_symlink() or not path.is_file():
                 raise GuardObservationError("native_attempt_entry_invalid")
             try:
-                _, task = read_bounded_json(path)
+                raw, task = read_bounded_json(path)
+                remaining -= len(raw)
+                if remaining < 0:
+                    raise GuardObservationError("native_inventory_oversize")
             except GuardObservationError as exc:
                 if exc.reason == "unreadable":
                     raise GuardObservationError("native_inventory_unreadable") from None
@@ -310,13 +324,9 @@ def _durable_child_ledger_hits_local(root: Path, repository: str) -> tuple:
     if not stat.S_ISDIR(mode):
         raise GuardObservationError("durable_inventory_invalid")
     try:
-        with os.scandir(container) as entries:
-            paths = sorted((Path(item.path) for item in entries),
-                           key=lambda item: item.name)
+        paths = _inventory_entries(container, "durable_inventory_oversize")
     except OSError:
         raise GuardObservationError("durable_inventory_unreadable") from None
-    if len(paths) > 1024:
-        raise GuardObservationError("durable_inventory_oversize")
 
     # Admission-time resource bounds; no writes and no new authority.
     import sys
@@ -358,7 +368,7 @@ def _durable_child_ledger_hits_local(root: Path, repository: str) -> tuple:
     return tuple(hits)
 
 
-def _durable_child_ledger_hits(root: Path, repository: str) -> tuple:
+def _native_attempt_hits(root: Path, repository: str) -> tuple:
     """Isolate the entire replay/registry observation behind a hard deadline.
 
     The subprocess cannot stall agent-stack-ensure. An unknown result causes
@@ -366,7 +376,7 @@ def _durable_child_ledger_hits(root: Path, repository: str) -> tuple:
     """
     try:
         proc = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "--observe-durable",
+            [sys.executable, str(Path(__file__).resolve()), "--observe-inventory",
              str(root), repository],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             timeout=2.0, check=False,
@@ -374,11 +384,16 @@ def _durable_child_ledger_hits(root: Path, repository: str) -> tuple:
         if proc.returncode != 0 or len(proc.stdout) > 131072:
             raise GuardObservationError("durable_observation_unavailable")
         data = json.loads(proc.stdout)
+        if isinstance(data, dict) and set(data) == {"error"}:
+            reason = data["error"]
+            if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,64}", reason):
+                raise GuardObservationError(reason)
+            raise GuardObservationError("durable_observation_unavailable")
         if not isinstance(data, dict) or set(data) != {"hits"} or not isinstance(data["hits"], list):
             raise GuardObservationError("durable_observation_unavailable")
         hits = data["hits"]
-        if (len(hits) > 1024 or any(not isinstance(x, str) or
-                not re.fullmatch(r"durable-children/[0-9a-f]{64}/scheduler\.jsonl", x)
+        if (len(hits) > 4096 or any(not isinstance(x, str) or
+                not re.fullmatch(r"(?:durable-children/[0-9a-f]{64}/scheduler\.jsonl|(?:pending|running|blocked)/[^/\x00-\x1f]+\.json)", x)
                 for x in hits)):
             raise GuardObservationError("durable_observation_unavailable")
         return tuple(hits)
@@ -390,7 +405,7 @@ def _durable_child_ledger_hits(root: Path, repository: str) -> tuple:
         raise GuardObservationError("durable_observation_unavailable") from None
 
 
-def _native_attempt_hits(tasks_root: Path, repository: str) -> tuple:
+def _native_attempt_hits_local(tasks_root: Path, repository: str) -> tuple:
     """Existing durable admission evidence. No new queue, no retry.
 
     Missing, unreadable, symlinked, oversized or malformed native inventory is
@@ -433,7 +448,7 @@ def _native_attempt_hits(tasks_root: Path, repository: str) -> tuple:
                 or task.get("watchdog_blocker") in blocking_reasons
                 or legacy_blocker in {"uncertain", "unknown"}):
             hits.append("blocked/" + name)
-    hits.extend(_durable_child_ledger_hits(root, repository))
+    hits.extend(_durable_child_ledger_hits_local(root, repository))
     return tuple(hits)
 
 
@@ -1107,7 +1122,7 @@ def plan_agent_start(
 
 if __name__ == "__main__":
     # Private, read-only bounded observer command. Not a task/start authority.
-    if len(sys.argv) != 4 or sys.argv[1] != "--observe-durable":
+    if len(sys.argv) != 4 or sys.argv[1] != "--observe-inventory":
         raise SystemExit(2)
     try:
         root_arg = Path(sys.argv[2])
@@ -1115,7 +1130,9 @@ if __name__ == "__main__":
         if (not root_arg.is_absolute() or ".." in root_arg.parts
                 or not repository_arg or len(repository_arg) > 256):
             raise GuardObservationError("durable_observation_arguments")
-        result = _durable_child_ledger_hits_local(root_arg, repository_arg)
+        result = _native_attempt_hits_local(root_arg, repository_arg)
         print(json.dumps({"hits": result}, separators=(",", ":")))
-    except (GuardObservationError, OSError, ValueError, TypeError):
+    except GuardObservationError as exc:
+        print(json.dumps({"error": exc.reason}))
+    except (OSError, ValueError, TypeError):
         raise SystemExit(3)

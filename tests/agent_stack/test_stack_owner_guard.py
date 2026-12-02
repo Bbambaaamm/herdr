@@ -1810,10 +1810,12 @@ def test_authoritative_durable_observation_is_read_only(guard, tmp_path):
 
 def test_copilot_watchdog_observation_has_hard_timeout(guard, monkeypatch, tmp_path):
     def timed_out(*args, **kwargs):
-        raise subprocess.TimeoutExpired(args[0] if args else "python", 2)
+        assert "--observe-inventory" in args[0]
+        assert kwargs["timeout"] == 2
+        raise subprocess.TimeoutExpired(args[0], 2)
     monkeypatch.setattr(guard.subprocess, "run", timed_out)
     with pytest.raises(guard.GuardObservationError) as caught:
-        guard._durable_child_ledger_hits(tmp_path, "Bbambaaamm/herdr")
+        guard._native_attempt_hits(tmp_path, "Bbambaaamm/herdr")
     assert caught.value.reason == "durable_observation_timeout"
 
 
