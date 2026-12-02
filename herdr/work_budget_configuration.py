@@ -101,6 +101,12 @@ def model_effect(factory,identity,grant_sha256,action,payload):
         allocation=factory.allocations.get(digest(identity.to_json()))
         require(allocation is not None,"model work budget unavailable")
         authority=factory.budget_authority
+        if action in {"ceiling", "start"}:
+            from .managed_work_routing import authorize_managed_effect
+            route = authorize_managed_effect(factory, identity, grant_sha256, payload.get("provider"), payload.get("model"))
+            if route is not None:
+                from .scheduler_routing import _validate_budget_snapshot
+                _validate_budget_snapshot(authority, route.budget_allocation_id)
         if action=="ceiling":
             require(cycle.phase is WorkPhase.WORK,"model implementation has ended")
             closed(payload,("provider","model","api_mode","base_url"),"physical SDK quote route")
@@ -126,18 +132,80 @@ def model_effect(factory,identity,grant_sha256,action,payload):
                 require(not any(row["usage"] is None and row["started"]
                     and allocation.allocation_id in authority._ancestors(state,row["allocation_id"])
                     for row in state["operations"].values()),"uncertain model effect requires original reconciliation")
-            semantic=digest({"sdk_request":payload["request_id"],"identity":identity.to_json(),
-                             "plan":cycle.plan.hash,"request":payload["request_sha256"]})
-            operation=authority.reserve(allocation_id=allocation.allocation_id,semantic_key=semantic,
-                identity=identity,plan_sha256=cycle.plan.hash,provider=payload["provider"],
-                demand=Demand(quote["max_work_ms"],1,quote["max_tokens"],quote["max_cost_microusd"]))
-            require(authority.claim_start(operation),"model effect already started; reconcile original")
+                semantic=digest({"sdk_request":payload["request_id"],"identity":identity.to_json(),
+                                 "plan":cycle.plan.hash,"request":payload["request_sha256"]})
+                operation=authority.reserve(allocation_id=allocation.allocation_id,semantic_key=semantic,
+                    identity=identity,plan_sha256=cycle.plan.hash,provider=payload["provider"],
+                    demand=Demand(quote["max_work_ms"],1,quote["max_tokens"],quote["max_cost_microusd"]))
+                require(authority.claim_start(operation),"model effect already started; reconcile original")
             return {"operation_id":operation,"quote_sha256":digest(quote),"max_work_ms":quote["max_work_ms"]}
         closed(payload,("operation_id",),"original SDK effect completion")
         require(action=="returned","unknown delivery cannot release its reservation")
         record=authority.reconcile(payload["operation_id"])
         require(record["started"] and record["identity"]==identity.to_json()
                 and record["plan_sha256"]==cycle.plan.hash,"returned effect binding changed")
+        if "managed_routing" in getattr(factory, "host_admission", {}).get("definition", {}):
+            # A client 'returned' message cannot settle an unobserved or ambiguous dispatch.
+            from .host_model_transport import _read_private
+            operation = payload["operation_id"]
+            retained = _read_private(factory.storage / "model-transport" / (operation + ".response.json"))
+            link = retained["binding"]
+            require(link["operation_id"] == operation and link["identity"] == identity.to_json()
+                    and link["grant_sha256"] == grant_sha256 and link["plan_sha256"] == cycle.plan.hash
+                    and link["allocation_id"] == allocation.allocation_id, "managed usage binding changed")
+            metering = retained.get("metering")
+            if not metering:
+                return {"settled": False, "unknown_measurements": ["work_ms", "tokens", "cost_microusd"]}
+            from . import host_model_transport as transport
+            directory = factory.storage / "model-transport"
+            require(transport._read_private(directory / (operation + ".intent.json")) == link,
+                    "model receipt differs from original transport intent")
+            obs = metering["observation"]
+            require(obs["request_id"] == operation and obs["provider"] == record["provider"],
+                    "managed usage operation changed")
+            source = metering["source"]
+            require(source in {"host_https", "isolated_fixture", "isolated_clean_peer"},
+                    "unknown managed usage source")
+            if source == "isolated_clean_peer" or "fixture_authority_sha256" in link:
+                require(source == "isolated_clean_peer" and link["model"] == obs["model"]
+                        and link["provider"] == obs["provider"], "clean fixture route changed")
+                with authority._serialized():
+                    op = authority._state()["operations"][operation]
+                    semantic = digest({"sdk_request": link["request_id"], "identity": identity.to_json(),
+                                       "plan": cycle.plan.hash, "request": link["body_sha256"]})
+                    require(op["allocation_id"] == allocation.allocation_id and op["semantic_key"] == semantic,
+                            "clean fixture reservation differs")
+                proof = transport._clean_authority(factory, identity)
+                transport._verify_clean_response(proof, link, retained["result"])
+                # Reconcile the already-started operation under its original handoff.
+                # A new dispatch budget check belongs to the following operation.
+                handoff = factory.issued_work_route
+                handoff.authorize_identity(identity=identity, provider=link["provider"], model=link["model"])
+                quote = factory.budget_quotes.get((link["provider"], link["model"], "chat_completions", transport.ENDPOINT))
+                require(quote and quote["max_cost_microusd"] == 0 and digest(quote) == link["quote_sha256"]
+                        and handoff.decision_sha256 == link["decision_sha256"] and handoff.attempt == link["attempt"]
+                        and handoff.budget_allocation_id == link["allocation_id"], "clean settlement authority changed")
+            elif source == "isolated_fixture":
+                require(transport._case_host() and transport._case_unit()
+                        and (identity.run_token == transport._OFFLINE_NONCE or
+                             (transport._clean_root(identity) or "").endswith(transport._OFFLINE_NONCE)),
+                        "historical fixture settlement outside its host")
+            expected = transport._managed_usage(retained["result"], link, obs["model"],
+                obs["attempt"], metering["elapsed_ms"], offline=source == "isolated_fixture")
+            require(expected and expected["observation"] == obs and type(metering["elapsed_ms"]) is int
+                    and metering["elapsed_ms"] >= 0, "managed usage differs from original response")
+            buckets = [obs[name] for name in ("input_tokens", "output_tokens",
+                                             "cache_read_tokens", "cache_write_tokens")]
+            tokens = sum(buckets) if all(type(x) is int and x >= 0 for x in buckets) else None
+            cost = 0 if source in {"isolated_fixture", "isolated_clean_peer"} and tokens is not None else None
+            unknown = [key for key, value in (("tokens", tokens), ("cost_microusd", cost)) if value is None]
+            if unknown:
+                # The immutable response already retains measured counters. Keep the
+                # original reservation open for a future trusted per-operation bill.
+                return {"settled": False, "unknown_measurements": unknown}
+            usage = Usage(metering["elapsed_ms"], 1, tokens, cost, digest(retained))
+            authority.settle(operation, usage)
+            return {"settled": True, "unknown_measurements": []}
         if record["usage"] is not None:
             return {"settled":True,"unknown_measurements":["work_ms","tokens","cost_microusd"]}
         # SDK transport return is observable; provider billing/token usage is not

@@ -51,6 +51,7 @@ HARNESSES = ('offline_pilot.py', 'offline_provider.py', 'clean_envelope.py')
 GRANT_TTL = 1500
 CREDENTIAL_REF = 'pool:nous:ab19ef'
 _BOUNDARY_VERIFIED = False
+_ADMITTED_PUBLICATION = None
 CAPS = dict(external_model_calls=0, external_auth_calls=0, external_github_calls=0,
             local_requests=16, work_seconds=900, envelope_seconds=1800,
             memory_bytes=2147483648, tmpfs_bytes=536870912, persistent_bytes=134217728,
@@ -101,7 +102,7 @@ def stamp(s):
             s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 
-def read_pin(path, sha, *, owner, limit=4194304):
+def read_pin(path, sha, *, owner, limit=4194304, allow_empty=False):
     """Stable exclusive FD, including no-follow ancestry and named substitution."""
     p = Path(path)
     need(SHA.fullmatch(sha or '') and p.is_absolute() and p.resolve(strict=True) == p,
@@ -124,7 +125,7 @@ def read_pin(path, sha, *, owner, limit=4194304):
     try:
         s = os.fstat(fd)
         need(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == owner
-             and (os.name != 'posix' or not s.st_mode & 0o022) and 0 < s.st_size <= limit, 'unsafe pinned input')
+             and (os.name != 'posix' or not s.st_mode & 0o022) and (s.st_size > 0 or allow_empty) and s.st_size <= limit, 'unsafe pinned input')
         data = bytearray()
         while len(data) <= limit:
             part = os.read(fd, min(65536, limit + 1 - len(data)))
@@ -147,16 +148,170 @@ def load_pin(path, sha, *, owner=0):
                       parse_constant=lambda _: (_ for _ in ()).throw(Denied('nonfinite JSON')))
 
 
+def inspect_reviewed_source(repository, source, commit):
+    """Point-in-time comparison for preparation. Admission must independently pin execution bytes."""
+    need(sys.platform == 'linux' and os.geteuid() != 0, 'source inspection must run as the test operator')
+    need(isinstance(commit, str) and re.fullmatch('[0-9a-f]{40}', commit),
+         'exact reviewed Git commit required')
+    source = Path(source)
+    need(source.is_absolute() and source.resolve(strict=True) == source and source.is_dir(),
+         'canonical composed source root required')
+    git = ['/usr/bin/git', '--no-replace-objects', '-C', str(repository)]
+    env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_OPTIONAL_LOCKS': '0',
+           'GIT_NO_LAZY_FETCH': '1'}
+    def object_info(*args, limit=4096):
+        import selectors
+        with subprocess.Popen([*git, *args], env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            try:
+                data = bytearray()
+                deadline = time.monotonic() + 30
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        need(remaining > 0 and selector.select(remaining), 'Git inventory timeout')
+                        block = os.read(process.stdout.fileno(), min(65536, limit + 1 - len(data)))
+                        if not block:
+                            break
+                        data.extend(block)
+                        need(len(data) <= limit, 'Git output exceeds bound')
+                need(process.wait(timeout=max(0, deadline - time.monotonic())) == 0, 'Git inspection failed')
+                return bytes(data)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    need(object_info('cat-file', '-t', commit).strip() == b'commit', 'reviewed commit required')
+    raw = object_info('ls-tree', '-rz', '--full-tree', commit, limit=8 * 1024 * 1024)
+    need(raw.endswith(b'\0'), 'incomplete Git inventory')
+    expected = {}
+    for entry in raw.split(b'\0')[:-1]:
+        header, path = entry.split(b'\t', 1)
+        mode, kind, blob = header.decode('ascii').split()
+        name = path.decode('utf-8')
+        relative(name)
+        need(mode in ('100644', '100755') and kind == 'blob' and name not in expected,
+             'unsupported Git tree entry')
+        expected[name] = mode, blob
+    need(0 < len(expected) <= 30000, 'bounded source inventory required')
+    directories = {source / parent for name in expected for parent in PurePosixPath(name).parents}
+    found = set()
+    total = 0
+    root_identity = source.lstat()
+    owners = {0, os.geteuid()}
+    def scan_failed(error):
+        raise error
+    for directory, children, names, parent_fd in os.fwalk(source, onerror=scan_failed):
+        need(Path(directory) in directories, 'unexpected source directory')
+        directory_info = os.fstat(parent_fd)
+        need(directory_info.st_uid in owners and not directory_info.st_mode & 0o7022,
+             'unsafe composed directory metadata')
+        for name in children:
+            info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            need(stat.S_ISDIR(info.st_mode), 'source directory substitution')
+        for name in names:
+            member = (Path(directory) / name).relative_to(source).as_posix()
+            need(member in expected, 'unlisted composed source file')
+            mode, blob = expected[member]
+            named_before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            need(stat.S_ISREG(named_before.st_mode), 'nonregular composed source member')
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent_fd)
+            try:
+                info = os.fstat(fd)
+                need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid in owners
+                     and not info.st_mode & 0o7022 and info.st_size <= 268435456
+                     and bool(info.st_mode & stat.S_IXUSR) == (mode == '100755'),
+                     'composed source type or executable mode differs')
+                total += info.st_size
+                need(total <= 600000000, 'composed source exceeds bound')
+                h = hashlib.sha1(f'blob {info.st_size}\0'.encode())
+                remaining = info.st_size
+                while remaining:
+                    block = os.read(fd, min(65536, remaining))
+                    need(bool(block), 'short composed source file')
+                    h.update(block)
+                    remaining -= len(block)
+                named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                need(not os.read(fd, 1) and stamp(os.fstat(fd)) == stamp(info) == stamp(named) == stamp(named_before)
+                     and h.hexdigest() == blob, 'composed source differs from Git')
+            finally:
+                os.close(fd)
+            found.add(member)
+    need(found == set(expected) and stamp(root_identity) == stamp(source.lstat()),
+         'missing composed source file or changed root')
+    return {'commit': commit, 'tree': object_info('rev-parse', commit + '^{tree}').decode().strip(),
+            'files': len(found), 'bytes': total}
+
+
+def publication_directory(bundle):
+    return Path('/opt/herdr/releases') / ('managed-' + bundle['source_main'])
+
+
+def runtime_code(bundle):
+    return publication_directory(bundle) / 'code' if bundle['version'] == 2 else ROOT / 'code'
+
+
+def runtime_python(bundle):
+    if bundle['version'] == 2:
+        return str(publication_directory(bundle) / 'python/bin/python3.11')
+    return PY
+
+
+def publication_binding(bundle):
+    """Input for the existing schema-2 host validator; only the publisher supplies the record."""
+    directory = publication_directory(bundle)
+    return {'schema_version': 'herdr-runtime-publication-binding-1', 'version': directory.name,
+            'record_path': str(directory / 'publication.json'),
+            'approval_sha256': bundle['publication']['approval_sha256'],
+            'trees': {role: {'manifest_sha256': digest(bundle['runtime'][key]['files'])}
+                      for role, key in (('code', 'code'), ('hermes', 'sdk'), ('python', 'python'))}}
+
+
+def reviewed_git_tree(members):
+    """Git object identity of the exact bytes and executable modes sealed for launch."""
+    root = {}
+    for name, (blob, executable) in members.items():
+        directory = root
+        parts = relative(name).parts
+        for part in parts[:-1]:
+            directory = directory.setdefault(part, {})
+        directory[parts[-1]] = (b'100755' if executable else b'100644', blob)
+    def tree(rows):
+        entries = []
+        for name, value in rows.items():
+            raw = name.encode('utf-8')
+            directory = isinstance(value, dict)
+            mode, oid = (b'40000', tree(value)) if directory else value
+            entries.append((raw + (b'/' if directory else b''), mode + b' ' + raw + b'\0' + oid))
+        body = b''.join(row for _, row in sorted(entries))
+        return hashlib.sha1(b'tree ' + str(len(body)).encode() + b'\0' + body).digest()
+    return tree(root).hex()
+
+
 def validate_bundle(value):
-    closed(value, ('version', 'source_main', 'case_sha256', 'nonce', 'runtime',
-                   'harness', 'system', 'check_runtime', 'caps', 'shared_before', 'core_patch'))
-    need(value['version'] == 1 and value['source_main'] == MAIN and value['case_sha256'] == CASE
-         and NONCE.fullmatch(value['nonce'] or '') and value['caps'] == CAPS, 'envelope binding changed')
-    patch = closed(value['core_patch'], ('baseline_main', 'baseline_manifest_sha256', 'files', 'manifest_sha256', 'source_sha'))
-    need(patch['baseline_main'] == MAIN and patch['baseline_manifest_sha256'] == BASE_MAIN_MANIFEST
-         and patch['files'] == CORE_PATCH and patch['manifest_sha256'] == PATCH_MANIFEST
-         and digest(patch['files']) == PATCH_MANIFEST and isinstance(patch['source_sha'], str)
-         and re.fullmatch(r'[0-9a-f]{40}', patch['source_sha']), 'reviewed core patch binding changed')
+    managed = type(value) is dict and value.get('version') == 2
+    common = ('version', 'source_main', 'case_sha256', 'nonce', 'runtime', 'harness',
+              'system', 'check_runtime', 'caps', 'shared_before')
+    closed(value, (*common, 'reviewed_tree', 'publication') if managed else (*common, 'core_patch'))
+    need(type(value['version']) is int and value['version'] in (1, 2)
+         and value['case_sha256'] == CASE and NONCE.fullmatch(value['nonce'] or '')
+         and value['caps'] == CAPS, 'envelope binding changed')
+    if managed:
+        pins = closed(value['publication'], ('approval_sha256', 'record_file_sha256', 'host_label'))
+        need(all(isinstance(x, str) and SHA.fullmatch(x) for x in (pins['approval_sha256'], pins['record_file_sha256']))
+             and isinstance(pins['host_label'], str) and re.fullmatch(r'[a-zA-Z0-9._-]{1,128} \(enforce\)', pins['host_label']),
+             'publisher approval and original record digests required')
+        # v2 describes a proposed run; structure alone can never authorize execution.
+        need(isinstance(value['source_main'], str) and re.fullmatch('[0-9a-f]{40}', value['source_main'])
+             and isinstance(value['reviewed_tree'], str) and re.fullmatch('[0-9a-f]{40}', value['reviewed_tree']),
+             'reviewed managed Git identity required')
+    else:
+        need(value['source_main'] == MAIN, 'historical source required')
+        patch = closed(value['core_patch'], ('baseline_main', 'baseline_manifest_sha256', 'files', 'manifest_sha256', 'source_sha'))
+        need(patch['baseline_main'] == MAIN and patch['baseline_manifest_sha256'] == BASE_MAIN_MANIFEST
+             and patch['files'] == CORE_PATCH and patch['manifest_sha256'] == PATCH_MANIFEST
+             and digest(patch['files']) == PATCH_MANIFEST and isinstance(patch['source_sha'], str)
+             and re.fullmatch(r'[0-9a-f]{40}', patch['source_sha']), 'reviewed core patch binding changed')
     runtime = closed(value['runtime'], ('code', 'sdk', 'python', 'native'))
     for name in ('code', 'sdk', 'python'):
         row = closed(runtime[name], ('source', 'files', 'executable_files', 'max_bytes', 'max_file_bytes'))
@@ -169,7 +324,8 @@ def validate_bundle(value):
             relative(path); need(SHA.fullmatch(sha or ''), 'manifest digest required')
         need(isinstance(row['executable_files'], list) and set(row['executable_files']) <= set(row['files']),
              'executable inventory changed')
-    need(digest(runtime['code']['files']) == MAIN_MANIFEST
+    if not managed:
+        need(digest(runtime['code']['files']) == MAIN_MANIFEST
          and all(runtime['code']['files'].get(p) == sha for p, sha in CORE_PATCH.items()),
          'composed runtime manifest changed')
     need(digest(runtime['sdk']['files']) == SDK_MANIFEST
@@ -186,6 +342,9 @@ def validate_bundle(value):
     harness = closed(value['harness'], (*HARNESSES, 'offline_case_inputs.json'))
     need(all(SHA.fullmatch(sha or '') for sha in harness.values())
          and harness['offline_case_inputs.json'] == CASE, 'harness/case pin changed')
+    if managed:
+        need(all(runtime['code']['files'].get('tests/physical/' + name) == sha
+                 for name, sha in harness.items()), 'harness differs from reviewed source')
     system = value['system']
     need(isinstance(system, dict) and 1 <= len(system) <= 8192, 'system manifest required')
     for path, sha in system.items():
@@ -247,6 +406,17 @@ def deadline_check(admission, *, now=None):
     return admission['deadline_epoch'] - current
 
 
+def read_admitted_case():
+    # Both files are sealed by outer() before entering the private namespace.
+    # Check them together on each fresh process entry, including cold recovery.
+    bundle = validate_bundle(json.loads((ROOT / 'bundle.json').read_bytes()))
+    admission = json.loads((ROOT / 'admission.json').read_bytes())
+    deadline_check(admission)
+    need(admission['nonce'] == bundle['nonce'] and admission['bundle_sha256'] == digest(bundle),
+         'bundle/admission identity changed')
+    return bundle, admission
+
+
 def environment():
     return {'PATH': '/home/agentops/.local/bin:/usr/bin:/bin:/usr/sbin', 'HOME': str(HOME),
             'LANG': 'C.UTF-8', 'SHELL': '/bin/bash', 'XDG_RUNTIME_DIR': '/run/user/1001',
@@ -262,6 +432,7 @@ def sealed(data, name):
         view = memoryview(data)
         while view:
             view = view[os.write(fd, view):]
+        os.lseek(fd, 0, os.SEEK_SET)
         os.fchmod(fd, 0o555)
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW
                     | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
@@ -308,7 +479,9 @@ def inventory(root, expected):
 def outer(bundle_path, bundle_sha, source, harness, evidence):
     need(EXECUTABLE_SOURCE_READY, 'pinned core lacks a safe admitted child snapshot/write partition; do not run this draft')
     need(sys.platform == 'linux' and os.geteuid() == 0, 'separately approved Linux administrator run required')
-    bundle = validate_bundle(load_pin(bundle_path, bundle_sha))
+    bundle = load_pin(bundle_path, bundle_sha)
+    validate_bundle(bundle)
+    need(bundle['version'] == 1, 'managed execution requires fresh approved settlement and runtime authority')
     need(digest(bundle) == bundle_sha, 'canonical approved bundle bytes required')
     verify_unit(bundle)
     evidence = Path(evidence)
@@ -321,6 +494,11 @@ def outer(bundle_path, bundle_sha, source, harness, evidence):
     need(source.is_absolute() and harness.is_absolute() and source != harness, 'separate runtime/harness roots required')
     memory = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines() if ':' in line)
     need(int(memory['MemAvailable'].split()[0]) * 1024 >= 2684354560, 'host RAM headroom gate failed')
+    managed = bundle['version'] == 2
+    publication = publication_directory(bundle) if managed else None
+    if managed:
+        need(source == publication / 'code', 'exact published code root required')
+        inventory(source, bundle['runtime']['code']['files'])
     files, handles = [], []
     def data_bind(data, target, mode=0o444):
         fd = sealed(data, 'herdr-clean-input'); handles.append(fd)
@@ -328,9 +506,24 @@ def outer(bundle_path, bundle_sha, source, harness, evidence):
     # Snapshot every runtime-code and harness byte into sealed FDs; a later path
     # swap cannot change the executed source. No SDK import occurs here.
     try:
+        git_members = {}
+        if managed:
+            record = publication / 'publication.json'
+            data_bind(read_pin(record, bundle['publication']['record_file_sha256'], owner=0), record)
         for relative_name, sha in bundle['runtime']['code']['files'].items():
-            data_bind(read_pin(source / relative_name, sha, owner=0), ROOT / 'code' / relative_name,
-                      0o555 if relative_name in bundle['runtime']['code']['executable_files'] else 0o444)
+            code_bytes = read_pin(source / relative_name, sha, owner=0, allow_empty=True)
+            executable = relative_name in bundle['runtime']['code']['executable_files']
+            data_bind(code_bytes, ROOT / 'code' / relative_name, 0o555 if executable else 0o444)
+            if managed:
+                need(bool((source / relative_name).lstat().st_mode & 0o111) == executable,
+                     'published executable mode differs from reviewed Git tree')
+                blob = hashlib.sha1(b'blob ' + str(len(code_bytes)).encode() + b'\0' + code_bytes).digest()
+                git_members[relative_name] = blob, executable
+        if managed:
+            fd = os.open(source, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+            handles.append(fd)
+            files.extend(['--ro-bind', '/proc/self/fd/' + str(fd), str(source)])
+            need(reviewed_git_tree(git_members) == bundle['reviewed_tree'], 'published code differs from reviewed Git tree')
         for name, sha in bundle['harness'].items():
             data_bind(read_pin(harness / name, sha, owner=0), ROOT / 'harness' / name)
         native = bundle['runtime']['native']
@@ -339,14 +532,17 @@ def outer(bundle_path, bundle_sha, source, harness, evidence):
             read_pin(Path(path).resolve(), sha, owner=0, limit=268435456)
         for name in ('sdk', 'python'):
             row = bundle['runtime'][name]
-            inventory(row['source'], row['files'])
+            runtime_source = publication / ('hermes' if name == 'sdk' else 'python') if managed else Path(row['source'])
+            inventory(runtime_source, row['files'])
             total = 0
             for member, sha in row['files'].items():
-                total += len(read_pin(Path(row['source']) / member, sha, owner=0, limit=row['max_file_bytes']))
+                total += len(read_pin(runtime_source / member, sha, owner=0, limit=row['max_file_bytes'], allow_empty=True))
             need(total <= row['max_bytes'], 'immutable runtime exceeds allowance')
-            fd = os.open(row['source'], os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = os.open(runtime_source, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
             handles.append(fd)
             files.extend(['--ro-bind', '/proc/self/fd/' + str(fd), row['source']])
+            if managed:
+                files.extend(['--ro-bind', '/proc/self/fd/' + str(fd), str(runtime_source)])
         data_bind(canonical(bundle), ROOT / 'bundle.json')
         started = time.time()
         admission = dict(version=1, nonce=bundle['nonce'], bundle_sha256=bundle_sha,
@@ -437,7 +633,7 @@ def configure_profile(bundle, admission):
     encode = lambda x: base64.urlsafe_b64encode(canonical(x)).decode().rstrip('=')
     token = encode({'alg': 'none', 'typ': 'JWT'}) + '.' + encode({
         'sub': 'herdr-offline-fixture', 'exp': int(admission['deadline_epoch']) + 1800, 'scope': scope}) + '.Zml4dHVyZQ'
-    spec = importlib.util.spec_from_file_location('clean_credential_shape', ROOT / 'code/deploy/herdr/existing_credential_snapshot.py')
+    spec = importlib.util.spec_from_file_location('clean_credential_shape', runtime_code(bundle) / 'deploy/herdr/existing_credential_snapshot.py')
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
     auth = module.minimal_store({'id': 'ab19ef', 'source': 'device_code', 'credential_type': 'oauth',
                                 'agent_key': token, 'access_token': token, 'scope': scope}, token)
@@ -522,7 +718,22 @@ def root_grant(bundle, proposal, admission, private, task):
     from herdr.delegation_tool import ARGUMENTS
     rules.append(ToolRule('herdr_delegate_child', RiskClass.DELEGATION, allowed_arg_keys=ARGUMENTS,
                           requires_sandbox=True))
-    scope = CapabilityScope(providers=('nous',), capabilities=('reasoning',), executors=('hermes-runtime',),
+    capabilities, executors = ('reasoning',), ('hermes-runtime',)
+    if bundle['version'] == 2:
+        # Seal a single concrete executor. The scheduler later selects again under
+        # its real allocation and must agree with this original host grant.
+        from herdr.capability import CapabilityRegistry, CapabilityRequirement, CapabilityScope as RouteScope, RuntimeStateSnapshot
+        from herdr.routing import select_route
+        inputs, _ = managed_case_routing(tools, proposal['permissions'], iso(admission['started_epoch']))
+        registry = CapabilityRegistry(inputs['registry'])
+        requirement = CapabilityRequirement.from_dict(inputs['requirement'])
+        decision = select_route(registry, requirement, RouteScope.from_dict(inputs['scope']),
+            tuple(RuntimeStateSnapshot.from_dict(row) for row in inputs['runtime_state']),
+            at=iso(time.time()), policy_version='router-v5-policy-1')
+        need(decision.selected_executor is not None, 'no eligible arithmetic executor')
+        capabilities = tuple(cap.id for cap in registry.snapshot.capabilities)
+        executors = (decision.selected_executor,)
+    scope = CapabilityScope(providers=('nous',), capabilities=capabilities, executors=executors,
         tools=tuple(tools), permissions=tuple(proposal['permissions']), regions=('global',),
         data_classes=(DataClass.INTERNAL,), input_modalities=('text',), output_modalities=('text',),
         max_cost_microusd=0, max_context_tokens=1048576, max_egress=Egress.GLOBAL,
@@ -578,16 +789,93 @@ def budgets(bundle):
     from dataclasses import asdict, replace
     from herdr.work_budget import BudgetAllocation, BudgetLimits
     key = lambda tag: digest({'bundle': digest(bundle), 'tag': tag})
-    limits = BudgetLimits(900000, 900000, 16, 1056768, 0, 2, 0, 1, 1,
+    call_limit = 2 if bundle['version'] == 2 else 16
+    limits = BudgetLimits(900000, 900000, call_limit, 1056768, 0, 2, 0, 1, 1,
                          max_implementation_attempts=1, attempt_override_reference=key('one-attempt'))
     parent = BudgetAllocation(key('parent'), CONSUMER, key('work'), key('lineage'), key('authorization'), limits)
     child = BudgetAllocation(key('child'), CONSUMER, key('child-work'), parent.lineage_key,
-        parent.authorization_reference, replace(limits, max_model_calls=8), parent.allocation_id)
+        parent.authorization_reference, replace(limits, max_model_calls=min(8, call_limit)), parent.allocation_id)
     quote = {'provider': 'nous', 'model': MODEL, 'api_mode': 'chat_completions', 'base_url': URL,
-             'max_request_bytes': 524288, 'max_output_tokens': 512, 'max_tokens': 66048,
+             'max_request_bytes': 65536 if bundle['version'] == 2 else 524288, 'max_output_tokens': 512, 'max_tokens': 66048,
              'max_cost_microusd': 0, 'max_work_ms': 30000}
-    return ({'version': 1, 'allocation': asdict(parent), 'ancestors': [], 'model_quotes': [quote]},
+    quotes = [quote]
+    if bundle['version'] == 2:
+        quotes.append(dict(quote, model='fixture/arithmetic-compact:free'))
+    return ({'version': 1, 'allocation': asdict(parent), 'ancestors': [], 'model_quotes': quotes},
             {'version': 1, 'allocation': asdict(child), 'ancestors': [asdict(parent)], 'model_quotes': [quote]})
+
+
+def managed_case_routing(tools, permissions, observed_at):
+    """Closed arithmetic fixture inputs. Only the admitted host may install them in a plan."""
+    from herdr.capability import (CapabilityDescriptor, CapabilityRegistry, CapabilityRequirement,
+        CapabilityScope, DataClass, DataPolicy, Egress, ExecutorDescriptor, Health, Latency,
+        ProviderDescriptor, RegistrySnapshot, Retention, RuntimeStateSnapshot, Training)
+    from herdr.evidence import digest as route_digest
+
+    policy = DataPolicy(('global',), (DataClass.INTERNAL,), Egress.GLOBAL,
+                        Retention.INDEFINITE, Training.ALLOWED)
+    capability = CapabilityDescriptor('reasoning', '1', MODEL, ('coding', 'tool_use'),
+        ('text',), ('text',), 1048576, 1048576, 512, 'standard', policy)
+    compact = CapabilityDescriptor('reasoning-compact', '1', 'fixture/arithmetic-compact:free',
+        ('coding', 'tool_use'), ('text',), ('text',), 131072, 130560, 512,
+        'standard', policy)
+    capabilities = (capability, compact)
+    executors = tuple(ExecutorDescriptor(name, '1', 'nous', cap.id, 'hermes-runtime',
+        'adapter', 'http', 'stateless', tuple(tools)) for name, cap in
+        (('hermes-runtime-wide', capability), ('hermes-runtime', compact)))
+    ids = tuple(cap.id for cap in capabilities)
+    provider = ProviderDescriptor('nous', '1', ids, 'synthetic-arithmetic-only', policy,
+                                  ('http',), ('stateless',))
+    registry = CapabilityRegistry(RegistrySnapshot(capabilities, (provider,), executors))
+    scope = CapabilityScope(('nous',), ids, tuple(e.id for e in executors), tuple(tools),
+        tuple(permissions), ('global',), (DataClass.INTERNAL,), ('text',), ('text',),
+        0, 1048576, Egress.GLOBAL, Retention.INDEFINITE, Training.ALLOWED)
+    requirement = CapabilityRequirement(capability.id, ('coding', 'tool_use'), ('text',),
+        ('text',), tuple(tools), tuple(permissions), 'global', DataClass.INTERNAL,
+        Egress.GLOBAL, Retention.INDEFINITE, Training.ALLOWED, 66048, 65536, 512, 0,
+        alternative_capabilities=(compact.id,))
+    observations = [RuntimeStateSnapshot(e.id, observed_at, GRANT_TTL, Health.HEALTHY,
+        CAPS['local_requests'], 0, None, registry.snapshot.hash, requirement.hash).to_json()
+        for e in executors]
+    inputs = dict(registry=registry.snapshot.to_json(), scope=scope.to_json(),
+                  requirement=requirement.to_json(), runtime_state=observations)
+    routing = dict(enabled=True, capability_id=capability.id, policy_version='router-v5-policy-1',
+        policy_profile='herdr-core', registry_hash=registry.snapshot.hash, scope_hash=scope.hash,
+        requirement_hash=requirement.hash, requirement_tools_sha256=route_digest(sorted(tools)),
+        requirement_permissions_sha256=route_digest(sorted(permissions)))
+    return inputs, routing
+
+
+def prepare_managed_route(repository, source, commit, case_file, nonce):
+    """Build and exercise a proposal without mount publication, an SDK launch or an external request."""
+    proof = inspect_reviewed_source(repository, source, commit)
+    source = Path(source)
+    harness = source / 'tests/physical/clean_envelope.py'
+    need(harness.resolve(strict=True) == harness and Path(__file__).read_bytes() == harness.read_bytes(),
+         'running preparation code differs from reviewed source')
+    case = source / 'tests/physical/offline_case_inputs.json'
+    need(Path(case_file).resolve(strict=True) == case and NONCE.fullmatch(nonce or ''),
+         'exact reviewed case and fresh nonce required')
+    pilot_path = source / 'tests/physical/offline_pilot.py'
+    pilot_spec = importlib.util.spec_from_file_location('reviewed_arithmetic_pilot', pilot_path)
+    pilot = importlib.util.module_from_spec(pilot_spec)
+    pilot_spec.loader.exec_module(pilot)
+    proposal = pilot.prepare_clean_inputs(case, CASE, nonce)
+    from herdr.capability import CapabilityRegistry, CapabilityRequirement, CapabilityScope, RuntimeStateSnapshot
+    from herdr.routing import select_route
+
+    tools = sorted(proposal['tools'] + ['herdr_delegate_child'])
+    at = iso(time.time())
+    inputs, policy = managed_case_routing(tools, proposal['permissions'], at)
+    registry = CapabilityRegistry(inputs['registry'])
+    requirement = CapabilityRequirement.from_dict(inputs['requirement'])
+    decision = select_route(registry, requirement, CapabilityScope.from_dict(inputs['scope']),
+        tuple(RuntimeStateSnapshot.from_dict(row) for row in inputs['runtime_state']),
+        at=at, policy_version=policy['policy_version'])
+    need(decision.selected_executor is not None, 'no eligible arithmetic executor')
+    return dict(status='PROPOSAL_ONLY_NOT_ADMITTED', source=proof, case_sha256=CASE, nonce=nonce,
+        managed_routing=inputs, routing_v5=policy, preview=decision.to_json(),
+        external_model_calls=0, host_authority_issued=False)
 
 
 def configure_work(bundle, proposal, admission):
@@ -600,7 +888,8 @@ def configure_work(bundle, proposal, admission):
     task = dict(bind_proposal(bundle, proposal))
     tools = sorted(proposal['tools'] + ['herdr_delegate_child'])
     task.update(issue=0, safety_profile='herdr-core', agent='quantlab-hermes',
-        routing={'selected_agent': 'quantlab-hermes', 'model': MODEL, 'fallback_model': None},
+        routing=({'selected_agent': 'quantlab-hermes'} if bundle['version'] == 2 else
+                 {'selected_agent': 'quantlab-hermes', 'model': MODEL, 'fallback_model': None}),
         hermes_profile='quantlab', parent_role='writer', parent_tools=tools,
         parent_permissions=proposal['permissions'], worktree_root=str(HOME / 'worktrees'),
         spec_hash='sha256:' + proposal['case_sha256'], completion_plan={'base_sha': base},
@@ -633,6 +922,10 @@ def configure_work(bundle, proposal, admission):
     graph = {'envelope': {'issue': task['repo'] + '#0', 'spec_hash': task['spec_hash'],
         'graph_version': '1.1.0', 'created_at': iso(admission['started_epoch']), 'planner': 'offline-clean',
         'max_nodes': 2, 'max_depth': 2, 'max_fanout': 1, 'policy_profile': 'herdr-core'}, 'nodes': [node]}
+    if bundle['version'] == 2:
+        inputs, routing = managed_case_routing(tools, proposal['permissions'], iso(admission['started_epoch']))
+        definition['managed_routing'] = inputs
+        node['model_policy'] = {'routing_v5': routing}
     definition['reviewed_graph'] = {'version': 1, 'graph': graph,
                                     'graph_sha256': TaskGraph.parse_planner_output(graph).graph_hash()}
     private = json.loads((ROOT / 'private-launch.json').read_bytes())
@@ -641,16 +934,25 @@ def configure_work(bundle, proposal, admission):
     runtime = [dict(bundle['runtime'][name], target=target) for name, target in (
         ('sdk', '/home/agentops/.hermes/hermes-agent'),
         ('python', '/home/agentops/.local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu'))]
+    if bundle['version'] == 2:
+        directory = publication_directory(bundle)
+        code['source'] = str(directory / 'code')
+        for row, role in zip(runtime, ('hermes', 'python')):
+            row['source'] = str(directory / role)
+        private = dict(private, runtime_publication=publication_binding(bundle))
     policy = {'schema_version': 2, 'host_uid': 1001, 'code': code, 'runtime': runtime,
         'storage': str(HOME / '.local/state/herdr-clean'), 'templates': {CONSUMER: grant},
         'grant_ttl_seconds': GRANT_TTL, 'task_store_root': str(QUEUE), 'private_launch': private,
         'work_contracts': {'version': 1, 'environment': asdict(env),
             'plans': {spec_digest(task): definition}, 'review_records': {}}}
+    if bundle['version'] == 2:
+        from herdr.host_configuration import validate_runtime_publication_binding
+        validate_runtime_publication_binding(policy)
     # A NEW protected completion plan is configuration, with no invented checks,
     # PR, success receipt or historical SDK evidence. Offline acceptance stops at
     # verified_local_artifact; any GitHub completion attempt still fails closed.
     kind_policy = typed_policy('coding')
-    workflow = ROOT / 'code/.github/workflows/ci.yml'
+    workflow = runtime_code(bundle) / '.github/workflows/ci.yml'
     workflow_blob = hashlib.sha1(b'blob ' + str(workflow.stat().st_size).encode() + b'\0' + workflow.read_bytes()).hexdigest()
     completion = {'version': 1, 'identity': binding(task), 'repo': task['repo'], 'kind': 'coding',
         'spec_hash': spec_digest(task), 'policy_hash': digest(kind_policy), 'base_sha': base,
@@ -734,10 +1036,19 @@ def current_scope_claim(role):
         'shared_contract_changes': [], 'verdict': 'IN_SCOPE'}
 
 
-def local_transport(proposal, delegation, admission):
-    import base64
+def fixture_catalogue(bundle, proposal, admission):
+    """Transport capabilities only. A catalogue entry carries no spending authority."""
+    if bundle['version'] == 1:
+        return {MODEL: 1048576}
+    from herdr.capability import CapabilityRegistry
+    tools = sorted(proposal['tools'] + ['herdr_delegate_child'])
+    inputs, _ = managed_case_routing(tools, proposal['permissions'], iso(admission['started_epoch']))
+    return {row.spec_id: row.context_tokens
+            for row in CapabilityRegistry(inputs['registry']).snapshot.capabilities}
+
+
+def local_transport(proposal, delegation, admission, bundle, *, authority_digest=None):
     import http.server
-    import socket
     import ssl
     import threading
     need(all(row.split()[1] != '00000000' for row in Path('/proc/net/route').read_text().splitlines()[1:]),
@@ -747,7 +1058,23 @@ def local_transport(proposal, delegation, admission):
     run(['/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
         '-subj', '/CN=inference-api.nousresearch.com', '-addext', 'subjectAltName=DNS:inference-api.nousresearch.com',
         '-keyout', key, '-out', cert])
-    fixture = import_harness('offline_provider').TeamFixture.for_proposal(proposal, delegation)
+    Handler, fixture, observed = fixture_handler(proposal, delegation, admission, bundle, authority_digest)
+    server = http.server.HTTPServer(('127.0.0.1', 443), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain(cert, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    return server, fixture, observed
+
+
+def fixture_handler(proposal, delegation, admission, bundle, authority_digest):
+    import base64
+    import http.server
+    provider = import_harness('offline_provider')
+    fixture = (provider.TwoOperationResponder(proposal) if bundle['version'] == 2
+               else provider.TeamFixture.for_proposal(proposal, delegation))
+    if bundle['version'] == 2:
+        need(isinstance(authority_digest, str) and SHA.fullmatch(authority_digest), 'root fixture attestation required')
+    catalogue = fixture_catalogue(bundle, proposal, admission)
     observed = {'requests': 0, 'errors': [], 'external_http_calls': 0}
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.0'
@@ -764,9 +1091,9 @@ def local_transport(proposal, delegation, admission):
         def do_GET(self):
             try:
                 self.bounded(); need(self.path == '/v1/models', 'only local model catalogue allowed')
-                self.reply(200, {'data': [{'id': MODEL, 'pricing': {'prompt': '0', 'completion': '0',
-                    'input_cache_read': '0'}, 'context_length': 1048576,
-                    'top_provider': {'max_completion_tokens': 512}, 'supported_parameters': ['tools', 'max_tokens']}]})
+                self.reply(200, {'data': [{'id': model, 'pricing': {'prompt': '0', 'completion': '0',
+                    'input_cache_read': '0', 'input_cache_write': '0'}, 'context_length': context_limit,
+                    'top_provider': {'max_completion_tokens': 512}, 'supported_parameters': ['tools', 'max_tokens']} for model, context_limit in catalogue.items()]})
             except Exception as error:
                 observed['errors'].append(type(error).__name__); self.reply(400, {'error': 'local fixture stopped'})
         def do_POST(self):
@@ -776,31 +1103,54 @@ def local_transport(proposal, delegation, admission):
                 length = int(self.headers.get('Content-Length', '0'))
                 need(0 < length <= 524288, 'bounded fixture request required')
                 bearer = self.headers.get('Authorization', '')
-                need(bearer.startswith('Bearer '), 'synthetic bearer required')
-                claim = bearer[7:].split('.')[1]
-                value = json.loads(base64.urlsafe_b64decode(claim + '=' * (-len(claim) % 4)))
-                need(value.get('sub') == 'herdr-offline-fixture', 'real credential rejected')
-                payload = json.loads(self.rfile.read(length), object_pairs_hook=pairs)
-                need(payload.get('model') == MODEL, 'model substitution denied')
+                intent = self.headers.get('X-Herdr-Fixture-Intent')
+                if bundle['version'] == 2:
+                    need(bearer == 'Bearer herdr-clean-inert' and isinstance(intent, str)
+                         and SHA.fullmatch(intent), 'only a bound inert request is accepted')
+                    challenge = self.headers.get('X-Herdr-Fixture-Challenge')
+                    need(isinstance(challenge, str) and SHA.fullmatch(challenge), 'fixture challenge missing')
+                    need(observed.get('managed_operations', 0) < 2, 'two-operation allowance exhausted')
+                else:
+                    need(bearer.startswith('Bearer '), 'synthetic bearer required')
+                    claim = bearer[7:].split('.')[1]
+                    value = json.loads(base64.urlsafe_b64decode(claim + '=' * (-len(claim) % 4)))
+                    need(value.get('sub') == 'herdr-offline-fixture', 'real credential rejected')
+                wire = self.rfile.read(length)
+                need(len(wire) == length, 'incomplete fixture request')
+                payload = json.loads(wire, object_pairs_hook=pairs)
                 names = {item['function']['name'] for item in payload.get('tools', [])}
                 role = 'root' if 'herdr_delegate_child' in names else 'child'
-                selected = getattr(fixture, role)
-                if selected.turn == 2:
-                    selected.scope_claim = json.loads(run([PY, '-I', '-B',
-                        str(ROOT / 'harness/clean_envelope.py'), '--scope', role], user=True, timeout=20))
-                self.reply(200, fixture.answer(payload))
+                need(payload.get('model') in catalogue and (role == 'root' or
+                     payload['model'] == delegation['model']), 'unauthorized fixture model')
+                if bundle['version'] == 2:
+                    need(not (ROOT / 'fixture-receipts' / (intent + '.json')).exists(),
+                         'fixture intent already answered')
+                    observed['managed_operations'] = observed.get('managed_operations', 0) + 1
+                    need(role == 'root', 'only root SDK admitted')
+                    answer = fixture.answer(payload, intent=intent, challenge=challenge)
+                else:
+                    selected = getattr(fixture, role)
+                    if selected.turn == 2:
+                        selected.scope_claim = json.loads(run([PY, '-I', '-B',
+                            str(ROOT / 'harness/clean_envelope.py'), '--scope', role], user=True, timeout=20))
+                    answer = fixture.answer(payload)
+                if bundle['version'] == 2:
+                    # This deterministic peer has no prompt cache. Report both counters explicitly.
+                    answer['usage'].update(prompt_tokens_details={'cached_tokens': 0}, cache_write_tokens=0)
+                    received = {'kind': 'http_response', 'http_status': 200, 'body': answer}
+                    write(ROOT / 'fixture-receipts' / (intent + '.json'), {
+                        'authority_sha256': authority_digest, 'intent_sha256': intent,
+                        'challenge_sha256': hashlib.sha256(challenge.encode('ascii')).hexdigest(),
+                        'wire_sha256': hashlib.sha256(wire).hexdigest(), 'response_sha256': digest(received)}, mode=0o444)
+                self.reply(200, answer)
             except Exception as error:
                 observed['errors'].append(type(error).__name__); self.reply(400, {'error': 'local fixture stopped'})
-    server = http.server.HTTPServer(('127.0.0.1', 443), Handler)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain(cert, key)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
-    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
-    return server, fixture, observed
+    return Handler, fixture, observed
 
 
 def worker_module():
     from importlib.machinery import SourceFileLoader
-    loader = SourceFileLoader('clean_original_worker', str(ROOT / 'code/agent-stack/bin/agent-task-worker'))
+    loader = SourceFileLoader('clean_original_worker', str(runtime_code(read_admitted_case()[0]) / 'agent-stack/bin/agent-task-worker'))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec); loader.exec_module(module)
     return module
@@ -895,6 +1245,77 @@ def economic_history():
             for path in (HOME / '.local/state/herdr-clean/work-budget').glob('*/events.jsonl')}
 
 
+def settled_sdk_pair(records, allocation, task, storage, proof):
+    """Observe original settled effects only. A pending/unknown response never grants a retry."""
+    from herdr.host_model_transport import _read_private, _verify_clean_response
+    model_ops = [op for op in records if op['demand']['model_calls']]
+    need(len(model_ops) <= 2, 'extra economic operation')
+    rows = []
+    binding = None
+    challenges, requests = set(), set()
+    for op in model_ops:
+        identity = op['identity']
+        need(op['allocation_id'] == allocation and identity['consumer'] == CONSUMER
+             and identity['task_id'] == task['id'] and identity['run_token'] == task['run_token']
+             and identity['fencing_token'] == task['fencing_token'] and op['provider'] == 'nous',
+             'economic operation outside original root')
+        usage = op['usage']
+        if usage is None:
+            continue
+        operation = op['operation_id']
+        link = _read_private(storage / (operation + '.intent.json'))
+        receipt = _read_private(storage / (operation + '.response.json'))
+        need(op['started'] and SHA.fullmatch(op['settlement_sha256']) and
+             usage['model_calls'] == 1 and usage['cost_microusd'] == 0 and
+             type(usage['tokens']) is int and type(usage['work_ms']) is int and
+             usage['proof_sha256'] == digest(receipt), 'unverified budget settlement')
+        need(receipt['binding'] == link and link['operation_id'] == operation
+             and link['allocation_id'] == allocation and link['identity'] == identity
+             and link['plan_sha256'] == op['plan_sha256'] and
+             op['semantic_key'] == digest({'sdk_request': link['request_id'], 'identity': identity,
+                                          'plan': op['plan_sha256'], 'request': link['body_sha256']})
+             and receipt['metering']['source'] == 'isolated_clean_peer', 'original clean transport required')
+        _verify_clean_response(proof, link, receipt['result'])
+        current = (link['sdk_peer_sha256'], link['grant_sha256'], link['plan_sha256'],
+                   link['decision_sha256'], link['model'], digest(identity))
+        need(SHA.fullmatch(current[0]) and (binding is None or binding == current),
+             'SDK peer or admitted route changed')
+        binding = current
+        need(link['challenge_sha256'] not in challenges and link['request_id'] not in requests,
+             'repeated SDK request or challenge')
+        challenges.add(link['challenge_sha256'])
+        requests.add(link['request_id'])
+        rows.append({'operation_id': operation, 'intent_sha256': digest(link),
+                     'settlement_sha256': op['settlement_sha256']})
+    if len(rows) == 2:
+        return {'scenario': 'single_sdk_two_inert_operations', 'sdk_peer_sha256': binding[0],
+                'settlements': sorted(rows, key=lambda row: row['operation_id'])}
+
+
+def observe_settled_pair(bundle, task):
+    from herdr.evidence import binding
+    from herdr.host_configuration import _read_configuration
+    from herdr.scheduler import AuditLog
+    from herdr.work_budget import WorkBudgetAuthority
+    storage = HOME / '.local/state/herdr-clean'
+    allocation = budgets(bundle)[0]['allocation']
+    path = storage / 'work-budget' / allocation['lineage_key'] / 'events.jsonl'
+    if not path.exists():
+        return None
+    info = path.lstat()
+    need(path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+         and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600, 'untrusted original budget ledger')
+    proof = _read_configuration(Path('/etc/herdr/clean-fixture-admission.json'))
+    need(proof['bundle_sha256'] == digest(bundle) and proof['root_task'] == task['id']
+         and proof['max_operations'] == 2, 'original fixture authority changed')
+    budget = WorkBudgetAuthority(audit_log=AuditLog(path), authorize=lambda **_: None)
+    with budget._serialized():
+        records = budget._state()['operations'].values()
+        directory = storage / 'work-contracts' / digest(binding(task)) / 'checks' / 'model-transport'
+        need(directory.resolve() == directory, 'original transport directory changed')
+        return settled_sdk_pair(records, allocation['allocation_id'], task, directory, proof)
+
+
 def host_run(bundle, admission, prepared):
     """Observe/control only one native session; ordinary dispatcher owns the task."""
     import signal
@@ -938,7 +1359,7 @@ def host_run(bundle, admission, prepared):
         context = call(['pane', 'process-info', '--pane', control])['result']['process_info']
         context = {k: v for k, v in process_environment(int(context['shell_pid'])).items() if k.startswith('HERDR_')}
         need(context.get('HERDR_ENV') == '1', 'fresh native context required')
-        dispatch = [PY, '-I', '-B', str(ROOT / 'code/agent-stack/bin/agent-herdr-host-entrypoint'),
+        dispatch = [runtime_python(bundle), '-I', '-B', str(runtime_code(bundle) / 'agent-stack/bin/agent-herdr-host-entrypoint'),
                     'agent-stack/bin/agent-task-dispatcher']
         # Only this once: there is no retry, watchdog, intake poll or second queue.
         run(dispatch, env={**env, **context}, timeout=min(300, deadline_check(admission)))
@@ -946,7 +1367,11 @@ def host_run(bundle, admission, prepared):
             path, current = observe_task(task['id'])
             need(current['run_token'] == task['run_token'] and current['fencing_token'] == task['fencing_token'],
                  'original task identity changed')
-            if current.get('attempt_state') == 'result_ready' and current.get('watchdog_blocker') == 'active_durable_children':
+            if bundle['version'] == 2:
+                evidence = observe_settled_pair(bundle, task)
+                if evidence is not None:
+                    return evidence
+            elif current.get('attempt_state') == 'result_ready' and current.get('watchdog_blocker') == 'active_durable_children':
                 # This separate process is a cold reconstruction of existing ports.
                 wait_original_worker(admission)
                 raw = run([PY, '-I', '-B', str(ROOT / 'harness/clean_envelope.py'), '--recover'], timeout=120)
@@ -1013,6 +1438,17 @@ def retained_evidence():
     import tarfile
     chosen = [path for path in (POLICY, POLICY.with_name('launch-plan-issuer.json'), ROOT / 'binding.json',
         ROOT / 'admission.json', ROOT / 'issuer.log', HOME / '.local/state/native.log') if path.is_file()]
+    proof = Path('/etc/herdr/clean-fixture-admission.json')
+    if proof.exists():
+        chosen.append(proof)
+        receipts = list((ROOT / 'fixture-receipts').iterdir())
+        need(len(receipts) <= 2, 'too many peer receipts')
+        for receipt in receipts:
+            need(receipt.suffix == '.json' and SHA.fullmatch(receipt.stem)
+                 and receipt.lstat().st_uid == 0, 'unexpected peer receipt')
+            chosen.append(receipt)
+        need(_ADMITTED_PUBLICATION is not None, 'original publication path unavailable')
+        chosen.append(_ADMITTED_PUBLICATION / 'publication.json')
     for root in (QUEUE, HOME / '.local/state/herdr-clean'):
         chosen.extend(p for p in root.rglob('*') if p.is_file() and p.suffix in ('.json', '.jsonl', '.log'))
     chosen.extend(p for p in (HOME / 'worktrees').rglob('*') if p.is_file())
@@ -1041,23 +1477,24 @@ def binding_record(policy, bundle, admission):
 
 def require_binding(record, policy, bundle, admission):
     need(record == binding_record(policy, bundle, admission), 'source/policy/grant/profile binding changed')
+    expected_source = str(publication_directory(bundle) / 'code') if bundle['version'] == 2 else '/run/clean/code'
     need(policy['code']['files'] == bundle['runtime']['code']['files']
-         and policy['code']['source'] == '/run/clean/code', 'runtime code differs from main')
+         and policy['code']['source'] == expected_source, 'runtime code differs from main')
     need(policy['templates'][CONSUMER]['expires_at'] == iso(admission['deadline_epoch']),
          'grant deadline changed after admission')
 
 
 def inner():
-    global _BOUNDARY_VERIFIED
-    bundle = validate_bundle(json.loads((ROOT / 'bundle.json').read_bytes()))
-    admission = json.loads((ROOT / 'admission.json').read_bytes())
-    need(digest(bundle) == admission['bundle_sha256'], 'bundle/admission changed')
-    deadline_check(admission); namespaces = private_boundary(bundle)
+    global _BOUNDARY_VERIFIED, _ADMITTED_PUBLICATION
+    bundle, admission = read_admitted_case()
+    namespaces = private_boundary(bundle)
+    if bundle['version'] == 2:
+        _ADMITTED_PUBLICATION = publication_directory(bundle)
     _BOUNDARY_VERIFIED = True
     run(['/usr/sbin/ip', 'link', 'set', 'dev', 'lo', 'up'])
     drop_setup_authority()
     setup_private_home()
-    sys.path[:0] = [str(ROOT / 'code'), str(ROOT / 'code/agent-stack/bin')]
+    sys.path[:0] = [str(runtime_code(bundle)), str(runtime_code(bundle) / 'agent-stack/bin')]
     private = configure_profile(bundle, admission)
     write(ROOT / 'private-launch.json', private, mode=0o444)
     raw = run([PY, '-I', '-B', str(ROOT / 'harness/clean_envelope.py'), '--prepare-user'], user=True, timeout=120)
@@ -1068,9 +1505,28 @@ def inner():
     write(POLICY, policy, mode=0o644); write(POLICY.with_name('launch-plan-issuer.json'), issuer, mode=0o644)
     write(ROOT / 'prepared.json', prepared, mode=0o444)
     proposal = import_harness('offline_pilot').prepare_clean_inputs(ROOT / 'harness/offline_case_inputs.json', CASE, bundle['nonce'])
-    server, fixture, observed = local_transport(proposal, prepared['delegation'], admission)
+    authority_digest = None
+    if bundle['version'] == 2:
+        from herdr.credential_isolation import _approved_confinement, _loaded_profile_sha256
+        confinement = _approved_confinement()
+        need(_loaded_profile_sha256() == confinement['loaded_sha256'], 'loaded worker confinement differs')
+        label = Path('/proc/self/attr/current').read_bytes().rstrip(b'\0\n').decode('ascii')
+        need(label.endswith(' (enforce)') and label == bundle['publication']['host_label'],
+             'fresh host is outside the approved enforcing profile')
+        authority = {'version': 1, 'root_task': prepared['task']['id'], 'nonce': bundle['nonce'],
+                     'bundle_sha256': admission['bundle_sha256'], 'deadline_epoch': admission['deadline_epoch'],
+                     'source_commit': bundle['source_main'], 'source_tree': bundle['reviewed_tree'],
+                     'record_file_sha256': bundle['publication']['record_file_sha256'],
+                     'worker_confinement_sha256': digest(confinement), 'host_label': label,
+                     'namespaces': dict(namespaces, user=os.readlink('/proc/self/ns/user')),
+                     'policy_sha256': digest(policy), 'max_operations': 2}
+        (ROOT / 'fixture-receipts').mkdir(mode=0o755)
+        write(Path('/etc/herdr/clean-fixture-admission.json'), authority, mode=0o444)
+        authority_digest = digest(authority)
+    server, fixture, observed = local_transport(proposal, prepared['delegation'], admission,
+                                               bundle, authority_digest=authority_digest)
     issuer_log = (ROOT / 'issuer.log').open('xb')
-    process = subprocess.Popen([PY, '-I', '-B', str(ROOT / 'code/scripts/serve-herdr-launch-plan-issuer.py')],
+    process = subprocess.Popen([runtime_python(bundle), '-I', '-B', str(runtime_code(bundle) / 'scripts/serve-herdr-launch-plan-issuer.py')],
                                env=environment(), stdout=issuer_log, stderr=issuer_log)
     try:
         until = time.monotonic() + 30
@@ -1080,13 +1536,20 @@ def inner():
         raw = run([PY, '-I', '-B', str(ROOT / 'harness/clean_envelope.py'), '--host'], user=True,
                   timeout=max(1, deadline_check(admission) - 20))
         result = json.loads(raw)
-        need(fixture.complete and not observed['errors'], 'root/child local fixture incomplete')
+        need(fixture.complete and not observed['errors'], 'local fixture incomplete')
+        if bundle['version'] == 2:
+            need(result.get('scenario') == 'single_sdk_two_inert_operations'
+                 and observed.get('managed_operations') == 2
+                 and {row['intent_sha256'] for row in result['settlements']} == fixture.intents,
+                 'economic evidence differs from peer observations')
         # This observation is NOT a semantic coding DONE or accepted child handoff.
         print(canonical({'schema_version': 'herdr-clean-local-envelope-1', 'local': result,
-            'namespace_observation': namespaces, 'transport': observed, 'source_main': MAIN,
-            'core_patch': bundle['core_patch'], 'composed_runtime_manifest_sha256': MAIN_MANIFEST,
+            'namespace_observation': namespaces, 'transport': observed, 'source_main': bundle['source_main'],
+            **({'reviewed_tree': bundle['reviewed_tree']} if bundle['version'] == 2
+               else {'core_patch': bundle['core_patch']}),
+            'composed_runtime_manifest_sha256': digest(bundle['runtime']['code']['files']),
             'original_evidence': retained_evidence(),
-            'physical_local_handoff': True, 'semantic_child_acceptance': 'NOT_ESTABLISHED',
+            'physical_local_handoff': bundle['version'] == 1, 'semantic_child_acceptance': 'NOT_ESTABLISHED',
             'parent_dependency_released': False, 'quarantined_until_private_unit_teardown': True,
             'full_e2e': 'NOT_ESTABLISHED', 'usage_is_fixture_only': True, 'automatic_retry_allowed': False}).decode(), flush=True)
     finally:
@@ -1104,13 +1567,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument('--inspect', action='store_true')
+    modes.add_argument('--inspect-reviewed-source', metavar='COMMIT')
+    modes.add_argument('--prepare-managed-routing', metavar='COMMIT')
     modes.add_argument('--execute-approved-clean-envelope', action='store_true')
     modes.add_argument('--scope', choices=('root', 'child'))
     for mode in ('inner', 'prepare-user', 'host', 'recover', 'sdk'):
         modes.add_argument('--' + mode, action='store_true')
     parser.add_argument('--bundle'); parser.add_argument('--sha256')
     parser.add_argument('--source'); parser.add_argument('--harness'); parser.add_argument('--evidence')
+    parser.add_argument('--repository'); parser.add_argument('--case'); parser.add_argument('--nonce')
     args, rest = parser.parse_known_args()
+    if args.prepare_managed_routing is not None:
+        need(args.repository and args.source and args.case and args.nonce and not
+             (rest or args.bundle or args.sha256 or args.harness or args.evidence),
+             'managed proposal requires repository, source, case and nonce')
+        print(canonical(prepare_managed_route(args.repository, args.source,
+            args.prepare_managed_routing, args.case, args.nonce)).decode())
+        return
+    need(args.case is None and args.nonce is None, 'unexpected proposal argument')
+    if args.inspect_reviewed_source is not None:
+        need(args.repository and args.source and not (rest or args.bundle or args.sha256 or args.harness or args.evidence),
+             'source inspection requires only repository, source and commit')
+        print(canonical(inspect_reviewed_source(args.repository, args.source, args.inspect_reviewed_source)).decode())
+        return
+    need(args.repository is None, 'repository is only for source inspection')
     if args.inspect:
         need(not rest, 'unexpected inspection argument')
         print(canonical(validate_bundle(load_pin(args.bundle, args.sha256))).decode()); return
@@ -1122,10 +1602,8 @@ def main():
     if args.inner:
         need(not rest, 'unexpected inner argument'); inner(); return
     # These modes can exist only in the private namespace prepared by inner().
-    bundle = validate_bundle(json.loads((ROOT / 'bundle.json').read_bytes()))
-    admission = json.loads((ROOT / 'admission.json').read_bytes())
-    deadline_check(admission)
-    sys.path[:0] = [str(ROOT / 'code'), str(ROOT / 'code/agent-stack/bin')]
+    bundle, admission = read_admitted_case()
+    sys.path[:0] = [str(runtime_code(bundle)), str(runtime_code(bundle) / 'agent-stack/bin')]
     if args.sdk:
         sys.path[:0] = [SDK, SDK + '/venv/lib/python3.11/site-packages']
         sys.argv = ['hermes', *rest]

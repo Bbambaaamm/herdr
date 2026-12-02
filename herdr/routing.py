@@ -538,11 +538,13 @@ def select_route(
             ))
     exhausted = len(failed) >= max_attempts or routing_wide
     available = [] if exhausted else [item for item in result.matches if item.executor_id not in failed]
-    available.sort(key=lambda item: (-item.preference_score, item.executor_id))
+    # candidates() retains the authorized price order when alternative models are requested.
     if available and len(available) > 0:
         chosen = available[0]
         model = _model_for(registry, chosen)
-        reasons = ("preferred_provider" if chosen.preference_score else "deterministic_registry_order",)
+        reasons = ("preferred_provider" if chosen.preference_score else
+                   "lowest_known_candidate_cost" if requirement.alternative_capabilities else
+                   "deterministic_registry_order",)
         if failed:
             reasons = reasons + ("bounded_fallback",)
         return RoutingDecision(
