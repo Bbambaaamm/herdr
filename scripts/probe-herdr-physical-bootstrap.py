@@ -54,6 +54,12 @@ def finish_bootstrap(process, peer_fd):
         raise RuntimeError("bootstrap peer still running")
 
 
+def require_bootstrap_issuer(handoff):
+    from herdr.launch_plan_issuer import AutomaticLaunchPlanClient
+    if not isinstance(getattr(handoff, "automatic_issuer", None), AutomaticLaunchPlanClient):
+        raise RuntimeError("protected SDK test requires native automatic issuer")
+
+
 def protected_bootstrap():
     """Run only as the immutable entrypoint named by the isolated root issuer."""
     from herdr.credential_isolation import _process_tree, _approved_confinement
@@ -141,6 +147,7 @@ def protected_bootstrap():
              and _policy() == (issuer, policy) and ceiling.is_active(), "protected case changed or expired")
     current_case()
     factory = build_host_policy_factory()
+    require_bootstrap_issuer(factory.private_plan_handoff)
     evidence = factory.storage / ("sdk-bootstrap-" + case["nonce"])
     evidence.mkdir(mode=0o700)
     def retain(name, value):
@@ -168,6 +175,16 @@ def protected_bootstrap():
             policy=frozen_policy, root_workspace_writable=False, policy_mount=launch.mount,
             admission_root=factory.task_store_root, pinned_worktree=launch.mount.private_workspace_pin,
             private_profile_snapshot=profile, hermes_profile=profile.name))
+        from herdr.host_bootstrap import PYTHON_TARGET, PYTHON_EXECUTABLE
+        from herdr.launch_plan_issuer import HOST_ENTRYPOINT
+        from herdr.ownership_epoch import NAMESPACE_CUSTODIAN
+        python = next(row for row in policy["runtime"] if row["target"] == str(PYTHON_TARGET))
+        require_bootstrap_issuer(launch.private_plan_handoff)
+        need(launch.mount.private_fd_handoff and launch.mount.private_mount_plan is not None
+             and argv[:5] == ["/usr/bin/python3", "-I", "-S", "-c", NAMESPACE_CUSTODIAN]
+             and argv[6:11] == [str(Path(python["source"]) / PYTHON_EXECUTABLE), "-I", "-B",
+                                  str(root / HOST_ENTRYPOINT), ENTRYPOINT],
+             "expected approved native descriptor transport")
         env = dict(os.environ, **launch.environment())
         env["HERDR_DURABLE_TASK_PANE"] = marker
         require_clean_environment(env)

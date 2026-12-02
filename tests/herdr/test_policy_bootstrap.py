@@ -166,7 +166,7 @@ def test_same_process_guard_precedes_hermes_main(monkeypatch, tmp_path, profile_
                         lambda root, got, **kwargs: (
                             events.append('verified') if root == tmp_path / 'bundle' and got == identity
                             else (_ for _ in ()).throw(AssertionError('alternate authority used'))
-                        ) or types.SimpleNamespace(scope=types.SimpleNamespace(executors=(module.HERMES_EXECUTOR,))))
+                        ) or types.SimpleNamespace(scope=types.SimpleNamespace(capabilities=(), executors=(module.HERMES_EXECUTOR,))))
     original_import = module.importlib.import_module
     def import_with_profile_processing(name, *args, **kwargs):
         if name == "hermes_cli.main":
