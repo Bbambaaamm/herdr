@@ -318,7 +318,12 @@ def _dispatch_work_connection(owner, connection):
                     "closed SDK observation request required")
             observation = validate_observation(request["observation"])
             operation = "work-sdk-observation"
-            callback = getattr(owner, "work_observe", None)
+            if observation["phase"] == "sdk_profile_init":
+                from .host_reference_binding import bootstrap_only_binding
+                bootstrap_only_binding(owner.launch.grant)
+                callback = getattr(owner, "bootstrap_profile_initialized", None)
+            else:
+                callback = getattr(owner, "work_observe", None)
             require(callable(callback), "host SDK observation unavailable")
             require(callback(owner.launch.identity, owner.launch.grant.hash, observation) is True,
                     "host SDK observation denied")

@@ -197,6 +197,13 @@ def _grant(request, raw, profile):
     require(grant.is_active(), "current host grant required")
     ceiling = SecurityGrant.from_dict(raw["templates"].get(grant.identity.consumer, {}))
     require(ceiling.is_active(), "current consumer ceiling required")
+    if grant.scope.capabilities == ("sdk_bootstrap_only",):
+        from .host_reference_binding import require_bootstrap_scope
+        require_bootstrap_scope(grant)
+        require_bootstrap_scope(ceiling)
+        require(request["parent_grant"] is None and grant.identity == ceiling.identity
+                and grant.workspace_root == ceiling.workspace_root,
+                "exact operator-approved SDK bootstrap identity required")
     comparison = replace(grant, parent_grant_hash=ceiling.hash,
                          identity=replace(grant.identity, parent_agent_id=ceiling.identity.agent_id,
                                           parent_task_id=ceiling.identity.task_id),
@@ -219,7 +226,7 @@ def _grant(request, raw, profile):
     return grant
 
 
-def _argv(plan, argv, workspace, profile):
+def _argv(plan, argv, workspace, profile, *, bootstrap_only=False):
     """Closed native pane grammar; no literal host writes or arbitrary command."""
     publication._shape(plan, argv, InvocationIdentity.from_dict(plan["identity"]))
     from .credential_isolation import (SYSTEM_RUNTIME_FILES,
@@ -234,6 +241,8 @@ def _argv(plan, argv, workspace, profile):
                "--remount-ro": 1, "--setenv": 2, "--unsetenv": 1,
                "--unshare-user": 0, "--unshare-pid": 0, "--die-with-parent": 0,
                "--disable-userns": 0, "--cap-drop": 1}
+    if bootstrap_only:
+        arities["--unshare-net"] = 0
     public = {"HOME": "/home/agentops", "PATH": "/run/herdr/policy-code/agent-stack/policy-bin:/usr/bin:/bin",
               "HERDR_DURABLE_SANDBOX": "1"}
     from .launch_environment import STARTUP_CONTROLS
@@ -268,6 +277,8 @@ def _argv(plan, argv, workspace, profile):
                 ("--chdir", (workspace,)), ("--tmpfs", ("/tmp",)),
                 ("--tmpfs", ("/run",)), ("--tmpfs", ("/home/agentops",)),
                 ("--tmpfs", ("/home/agentops/.config/herdr",)), ("--tmpfs", ("/opt/agent-platform",))}
+    if bootstrap_only:
+        required.add(("--unshare-net", ()))
     runtime_mounts = [("--ro-bind", (name, name)) for name in sorted(SYSTEM_RUNTIME_FILES)]
     require(required <= set(operations) and operations[:1 + len(runtime_mounts)] == [
                 ("--tmpfs", ("/",)), *runtime_mounts]
@@ -302,7 +313,11 @@ def _argv(plan, argv, workspace, profile):
 
 def _physical(plan, argv, grant, profile, fds, raw):
     require(len(fds) == len(plan["descriptors"]), "complete held FD inventory required")
-    operations = _argv(plan, argv, grant.workspace_root, profile)
+    bootstrap_only = grant.scope.capabilities == ("sdk_bootstrap_only",)
+    operations = _argv(plan, argv, grant.workspace_root, profile,
+                       bootstrap_only=bootstrap_only)
+    if bootstrap_only:
+        require("--bind-fd" not in operations.values(), "SDK bootstrap cannot mount a writable host descriptor")
     from .owned_write_mounts import _mount_id
     workspace_fds = [fd for entry, fd in zip(plan["descriptors"], fds)
                      if entry["target"] == grant.workspace_root and entry["kind"] == "directory"]
@@ -435,7 +450,7 @@ def _physical(plan, argv, grant, profile, fds, raw):
                         Path(target) == Path(root) or Path(root) in Path(target).parents for root in rule.allowed_roots)
                         for rule in grant.tool_rules), "write mount exceeds host grant")
         require(seen == set(known) and "auth.json" in profile["files"]
-                and profiles == set(profile["files"]) - {"auth.json"} and result_count == 1
+                and profiles == set(profile["files"]) - {"auth.json"} and result_count == (0 if bootstrap_only else 1)
                 and workspace_count == 1 and resolver_count == 1 and special == {str(BUNDLE_TARGET), "/run/herdr-bootstrap",
                     "/run/herdr-policy/bootstrap-authority.sock", "/home/agentops/.local/bin/herdr"},
                 "incomplete approved launch sources")

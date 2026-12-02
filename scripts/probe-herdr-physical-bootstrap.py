@@ -54,7 +54,175 @@ def finish_bootstrap(process, peer_fd):
         raise RuntimeError("bootstrap peer still running")
 
 
+def protected_bootstrap():
+    """Run only as the immutable entrypoint named by the isolated root issuer."""
+    from herdr.credential_isolation import _process_tree, _approved_confinement
+    from herdr.host_configuration import _read_configuration, build_host_policy_factory
+    from herdr.host_reference_binding import require_bootstrap_scope
+    from herdr.launch_plan_issuer import _policy, _host_peer, _digest, protect_host_process
+    from herdr.policy_launch import verify_retained_policy_evidence
+    from herdr.security import SecurityGrant, canonical_json_bytes
+
+    def need(ok, reason):
+        if not ok:
+            raise RuntimeError(reason)
+
+    from herdr.native_fd_handoff import ENTRYPOINT
+    from herdr.launch_environment import require_clean_environment
+    protect_host_process()
+    issuer, policy = _policy()
+    _host_peer(os.getpid(), os.getuid(), os.getgid(), issuer, policy)
+    script = Path(__file__).resolve(strict=True)
+    root = Path(policy["code"]["source"])
+    need(script == root / "scripts/probe-herdr-physical-bootstrap.py"
+         and set(issuer["entrypoints"]) == {"scripts/probe-herdr-physical-bootstrap.py",
+               ENTRYPOINT},
+         "dedicated bootstrap publication and issuer required")
+    consumer = "github:Bbambaaamm/herdr"
+    need(set(policy["templates"]) == {consumer}, "isolated single-consumer test policy required")
+    ceiling = SecurityGrant.from_dict(policy["templates"][consumer])
+    require_bootstrap_scope(ceiling)
+    identity = ceiling.identity
+    case = _read_configuration(Path("/etc/herdr/sdk-bootstrap-case.json"))
+    need(set(case) == {"version", "commit", "tree", "policy_sha256", "issuer_sha256",
+                       "confinement_sha256", "case_sha256", "native_sha256", "identity",
+                       "publication_approval_sha256", "host", "nonce"}
+         and case["version"] == 1 and case["host"] == os.uname().nodename.split(".")[0] == "quantlab-staging-01"
+         and case["policy_sha256"] == _digest(policy) and case["issuer_sha256"] == _digest(issuer)
+         and case["identity"] == identity.to_json() and case["confinement_sha256"] == _digest(_approved_confinement()),
+         "protected operator case binding changed")
+    import re
+    need(re.fullmatch(r"[a-f0-9]{32}", case["nonce"]) and re.fullmatch(r"[a-f0-9]{40}", case["commit"]),
+         "invalid protected test identity")
+    publication = policy["private_launch"]["runtime_publication"]
+    need(publication["version"] == "managed-" + case["commit"] and
+         publication["approval_sha256"] == case["publication_approval_sha256"], "wrong published source")
+    # Use the same reviewed Git tree calculation and unit/fixture pins as the
+    # physical envelope. No preparation subprocess or fixture server is used.
+    spec = importlib.util.spec_from_file_location("herdr_clean_envelope", root / "tests/physical/clean_envelope.py")
+    envelope = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(envelope)
+    need(case["case_sha256"] == envelope.CASE and hashlib.sha256(
+        (root / "tests/physical/offline_case_inputs.json").read_bytes()).hexdigest() == envelope.CASE,
+        "offline case changed")
+    need(publication["trees"]["hermes"]["manifest_sha256"] == envelope.SDK_MANIFEST and
+         publication["trees"]["python"]["manifest_sha256"] == envelope.PYTHON_MANIFEST,
+         "SDK or interpreter manifest changed")
+    members = {}
+    executable = set(policy["code"]["executable_files"])
+    for name in policy["code"]["files"]:
+        data = (root / name).read_bytes()
+        blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).digest()
+        members[name] = (blob, name in executable)
+    need(envelope.reviewed_git_tree(members) == case["tree"], "reviewed Git tree changed")
+    group = "/system.slice/herdr-clean-" + case["nonce"] + ".service"
+    need(issuer["host_cgroups"] == [group], "dedicated bounded host service required")
+    envelope.verify_unit(case)
+    native = Path("/home/agentops/.local/bin/herdr")
+    need(native.stat().st_size <= 33554432 and hashlib.sha256(native.read_bytes()).hexdigest()
+         == case["native_sha256"] == "2a02fed16beb651ef006e1d43f048f652ca4dc58ad053cd2d44450563d5c54b7",
+         "native binary pin changed")
+    sys.path.insert(0, str(root / "agent-stack/bin"))
+    from agent_durable_sandbox import command, inner_pid, verify
+    factory = build_host_policy_factory()
+    evidence = factory.storage / ("sdk-bootstrap-" + case["nonce"])
+    evidence.mkdir(mode=0o700)
+    def retain(name, value):
+        with (evidence / name).open("xb") as stream:
+            stream.write(canonical_json_bytes(value)); stream.flush(); os.fsync(stream.fileno())
+        directory = os.open(evidence, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    retain("intent.json", {"case_sha256": _digest(case), "identity": identity.to_json()})
+    workspace = Path(ceiling.workspace_root)
+    launch = factory.prepare(identity=identity, workspace=workspace, tools=(), permissions=())
+    profile = launch.private_profile_snapshot
+    marker = "herdr-sdk-" + case["nonce"]
+    process = None
+    peer_fds = []
+    from threading import Event
+    observed = Event()
+    exited = False
+    try:
+        frozen_policy = root / "agent-stack/policy-bin/herdr"
+        argv = launch.prepare_private_command(lambda: command(workspace, native, writable=(),
+            policy=frozen_policy, root_workspace_writable=False, policy_mount=launch.mount,
+            admission_root=factory.task_store_root, pinned_worktree=launch.mount.private_workspace_pin,
+            private_profile_snapshot=profile, hermes_profile=profile.name))
+        env = dict(os.environ, **launch.environment())
+        env["HERDR_DURABLE_TASK_PANE"] = marker
+        require_clean_environment(env)
+        with (evidence / "stderr").open("xb") as diagnostics:
+            process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                       stderr=diagnostics, env=env)
+        until = time.monotonic() + 30
+        pid = None
+        while not pid:
+            need(process.poll() is None and time.monotonic() < until, "sandbox did not start")
+            descendants = _process_tree(process.pid)
+            rows = [{"pid": item} for item in descendants if Path(f"/proc/{item}/comm").read_text().strip() == "bash"]
+            pid = inner_pid({"foreground_processes": rows}, marker)
+            if not pid:
+                time.sleep(.05)
+        need(verify(pid, native, marker, policy=frozen_policy, pinned_worktree=launch.mount.private_workspace_pin,
+                    policy_mount=launch.mount, private_profile_snapshot=profile), "sandbox verification denied")
+        attestation = {"authority": "herdr-runtime", **identity.to_json(), "sandbox_pid": pid,
+                       "approved_profile": profile.identity, "case_sha256": _digest(case)}
+        launch.verify_private_handoff()
+        launch.seal(pid, attestation, tools=(), permissions=())
+        def continuation(proof):
+            verify_retained_policy_evidence(proof, identity=identity, pid=pid, attestation=attestation)
+            need(not peer_fds, "duplicate continuation")
+            peer_fds.append(pin_continuation_peer(launch._bootstrap_receipt))
+            retain("continuation.json", proof)
+            return True
+        def initialized(actual_identity, grant_hash, observation):
+            receipt = launch._published_bootstrap_receipt
+            need(actual_identity == identity and grant_hash == launch.grant.hash and receipt is not None
+                 and observation == {"phase": "sdk_profile_init", "outcome": "initialized"}, "SDK receipt binding changed")
+            retain("sdk-profile.json", {"identity": identity.to_json(), "grant_sha256": grant_hash,
+                   "peer_pid": receipt.peer_pid, "process_start_ticks": receipt.process_start_ticks,
+                   "observation": observation})
+            observed.set()
+            return True
+        launch.mount.bootstrap.bootstrap_profile_initialized = initialized
+        launch.set_continuation_sink(continuation)
+        launch.arm_bootstrap()
+        args = ["/run/herdr/policy-code/agent-stack/policy-bin/hermes", "--profile", profile.name, "sdk-bootstrap-only"]
+        process.stdin.write((shlex.join(args) + '; exit "$?"\n').encode())
+        process.stdin.flush()
+        process.stdin.close()
+        need(process.wait(timeout=120) == 0 and len(peer_fds) == 1 and
+             observed.is_set(), "SDK bootstrap receipt or normal exit missing")
+        finish_bootstrap(process, peer_fds[0])
+        exited = True
+        launch.verify_bootstrap()
+        retain("exit.json", {"exit": process.returncode, "peer_exited": True})
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill(); process.wait(timeout=5)
+        for fd in peer_fds:
+            os.close(fd)
+        if exited or process is None:
+            launch.cleanup_after_pane_closed()
+        else:
+            retain("unsettled.json", {"identity": identity.to_json(), "requires_reconciliation": True})
+    print(json.dumps({"status": "sdk_profile_initialized", "evidence": str(evidence)}))
+    return 0
+
+
+
+
 def main():
+    if sys.argv[1:] == ["--protected-sdk-bootstrap"]:
+        return protected_bootstrap()
     parser=argparse.ArgumentParser()
     parser.add_argument("--repo-root",default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--tamper-stdlib",action="store_true")

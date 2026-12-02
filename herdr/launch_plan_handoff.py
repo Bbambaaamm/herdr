@@ -135,8 +135,15 @@ class LaunchPlanHandoff:
         finally:
             os.close(fd)
 
-    def _live(self, launch, grant_sha256, profile):
-        require(launch.grant.hash == grant_sha256
+    def _live(self, launch, grant_sha256, profile, *, sealed=False):
+        grant = launch.grant
+        if sealed:
+            from dataclasses import replace
+            original = launch._preseal_grant
+            require(launch.sealed is not None and replace(original, runtime_assurance=grant.runtime_assurance) == grant,
+                    "sealed grant changed beyond observed assurance")
+            grant = original
+        require(grant.hash == grant_sha256
                 and launch.private_profile_snapshot.identity == profile,
                 "launch grant or profile changed while waiting")
         require(launch.grant.is_active(), "launch grant expired while waiting")
@@ -146,7 +153,10 @@ class LaunchPlanHandoff:
         launch.private_profile_snapshot.verify()
         launch.mount.require_immutable_runtime()
         launch.mount.private_workspace_pin.verify()
-        launch.mount.private_result_pin.verify_reservation()
+        if grant.scope.capabilities == ("sdk_bootstrap_only",):
+            launch.verify_private_result_reservation()
+        else:
+            launch.mount.private_result_pin.verify_reservation()
 
     def await_approval(self, launch, builder):
         deadline = time.monotonic() + self.timeout_seconds
@@ -199,12 +209,12 @@ class LaunchPlanHandoff:
                     "task_launch_plan_reconciliation_required: " + str(exc)) from exc
             raise
 
-    def verify_bound(self, launch):
+    def verify_bound(self, launch, *, sealed=False):
         require(isinstance(launch._private_handoff_state, tuple),
                 "completed live launch-plan handoff required")
         published, deadline, grant_sha256, profile = launch._private_handoff_state
         self._verify_proposal(published)
-        self._live(launch, grant_sha256, profile)
+        self._live(launch, grant_sha256, profile, sealed=sealed)
         record = json.loads(published[1])
         require(launch.mount.private_mount_request == record["plan"]
                 and launch.mount.private_mount_argv == record["argv"],
