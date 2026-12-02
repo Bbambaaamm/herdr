@@ -206,6 +206,8 @@ def test_pr274_direct_start_serializes_with_publication(tmp_path, monkeypatch):
     try:
         with ensure.pr274_admission() as admitted:
             assert admitted
+            with ensure.pr274_admission() as second_restore:
+                assert not second_restore
             with pytest.raises(BlockingIOError):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
