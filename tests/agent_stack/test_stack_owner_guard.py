@@ -1808,15 +1808,26 @@ def test_authoritative_durable_observation_is_read_only(guard, tmp_path):
     }
     assert before == after
 
-def test_copilot_watchdog_observation_has_hard_timeout(guard, monkeypatch, tmp_path):
-    def timed_out(*args, **kwargs):
-        assert "--observe-inventory" in args[0]
-        assert kwargs["timeout"] == 2
-        raise subprocess.TimeoutExpired(args[0], 2)
-    monkeypatch.setattr(guard.subprocess, "run", timed_out)
+def test_complete_owner_inventory_enforces_real_subprocess_timeout(guard, monkeypatch, tmp_path):
+    import time
+    observer = tmp_path / "observer.py"
+    observer.write_text(
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        "assert sys.argv[1] == '--observe-inventory'\n"
+        "Path(sys.argv[2], 'observer.pid').write_text(str(os.getpid()))\n"
+        "time.sleep(20)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(guard, "__file__", str(observer))
+    started = time.monotonic()
     with pytest.raises(guard.GuardObservationError) as caught:
         guard._native_attempt_hits(tmp_path, "Bbambaaamm/herdr")
     assert caught.value.reason == "durable_observation_timeout"
+    assert time.monotonic() - started < 15
+    pid = int((tmp_path / "observer.pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
 
 
 def test_copilot_snapshot_replay_never_reopens_replaced_ledger(tmp_path):
