@@ -83,6 +83,16 @@ def protected_bootstrap():
     ceiling = SecurityGrant.from_dict(policy["templates"][consumer])
     require_bootstrap_scope(ceiling)
     identity = ceiling.identity
+    private = policy["private_launch"]
+    test_members = {"auth.json": b"{}", ".env": b"",
+                    "config.yaml": canonical_json_bytes({"model": {"provider": "none", "default": "inert"},
+                                                         "fallback_providers": [], "fallback_model": []}),
+                    "herdr-sdk-policy.json": canonical_json_bytes({"schema_version": 1,
+                        "managed_scope": "none", "fallback_chain": "empty"})}
+    expected_files = {name: hashlib.sha256(data).hexdigest() for name, data in test_members.items()}
+    need(private["profile"]["files"] == expected_files and
+         private.get("self_observation") == "authenticated-root-kernel-v1",
+         "dedicated inert profile and authenticated kernel observation required")
     case = _read_configuration(Path("/etc/herdr/sdk-bootstrap-case.json"))
     need(set(case) == {"version", "commit", "tree", "policy_sha256", "issuer_sha256",
                        "confinement_sha256", "case_sha256", "native_sha256", "identity",
@@ -168,8 +178,12 @@ def protected_bootstrap():
         pid = None
         while not pid:
             need(process.poll() is None and time.monotonic() < until, "sandbox did not start")
-            descendants = _process_tree(process.pid)
-            rows = [{"pid": item} for item in descendants if Path(f"/proc/{item}/comm").read_text().strip() == "bash"]
+            try:
+                descendants = _process_tree(process.pid)
+                rows = [{"pid": item} for item in descendants if Path(f"/proc/{item}/comm").read_text().strip() == "bash"]
+            except FileNotFoundError:
+                time.sleep(.05)
+                continue
             pid = inner_pid({"foreground_processes": rows}, marker)
             if not pid:
                 time.sleep(.05)
@@ -218,7 +232,7 @@ def protected_bootstrap():
                 process.kill(); process.wait(timeout=5)
         for fd in peer_fds:
             os.close(fd)
-        if exited or process is None:
+        if exited:
             launch.cleanup_after_pane_closed()
         else:
             retain("unsettled.json", {"identity": identity.to_json(), "requires_reconciliation": True})
