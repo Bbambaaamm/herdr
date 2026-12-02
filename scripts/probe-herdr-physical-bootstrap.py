@@ -28,6 +28,32 @@ def inventory(source, *, max_bytes, max_file):
             if info.st_mode&0o111: executable.append(relative)
     return files,tuple(executable)
 
+def pin_continuation_peer(receipt):
+    """Pin the authenticated OS process while it is blocked on the host ACK."""
+    from herdr.policy_launch import process_start_ticks
+
+    fd = os.pidfd_open(receipt.peer_pid)
+    try:
+        if process_start_ticks(receipt.peer_pid) != receipt.process_start_ticks:
+            raise RuntimeError("bootstrap peer identity changed")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def finish_bootstrap(process, peer_fd):
+    """Require a normal supervisor exit and the end of the exact SDK peer."""
+    process.stdin.close()
+    if process.wait(timeout=3) != 0:
+        raise RuntimeError("bootstrap supervisor exited unsuccessfully")
+    import select
+    observer = select.poll()
+    observer.register(peer_fd, select.POLLIN)
+    if not any(events & select.POLLIN for _, events in observer.poll(3000)):
+        raise RuntimeError("bootstrap peer still running")
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--repo-root",default=str(Path(__file__).resolve().parents[1]))
@@ -131,6 +157,7 @@ def main():
              child_workspace_writable=False,pinned_worktree=pin,policy_mount=launch.mount)
         process=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,
                                  stderr=subprocess.PIPE,env=env)
+        peer_fds=[]
         try:
             pid=None
             for _ in range(150):
@@ -160,6 +187,9 @@ def main():
                 # so the independent verifier observes the actual retained process.
                 verify_retained_policy_evidence(proof,identity=identity,pid=pid,attestation=attestation)
                 if ns.deny_continuation: return False
+                if peer_fds:
+                    raise RuntimeError("duplicate bootstrap peer")
+                peer_fds.append(pin_continuation_peer(launch._bootstrap_receipt))
                 with durable.open("xb") as stream:
                     stream.write(canonical_json_bytes(proof));stream.flush();os.fsync(stream.fileno())
                 directory=os.open(host,os.O_RDONLY|os.O_DIRECTORY)
@@ -170,6 +200,8 @@ def main():
             launch.set_continuation_sink(publish);launch.arm_bootstrap()
             script=("export HERDR_POLICY_FENCING_TOKEN=2; " if ns.stale_fence else "")
             script+="mkdir -p /tmp/herdr-isolated-home; hermes --version > "+shlex.quote(str(result))+" 2>&1\n"
+            if not (ns.tamper_stdlib or ns.tamper_runtime_library or ns.deny_continuation or ns.stale_fence):
+                script = script.rstrip("\n") + '; exit "$?"\n'
             process.stdin.write(script.encode());process.stdin.flush()
             output=None
             denial=ns.tamper_stdlib or ns.tamper_runtime_library or ns.deny_continuation or ns.stale_fence
@@ -179,7 +211,7 @@ def main():
                 output=result.read_text() if result.stat().st_size else None
                 if output and ((denial and expected in output) or (not denial and observations and "0.21.5" in output)):
                     break
-                if process.poll() is not None: raise RuntimeError(process.stderr.read(8192).decode())
+                if process.poll() is not None and not output: raise RuntimeError(process.stderr.read(8192).decode())
                 time.sleep(.05)
             if denial:
                 if (output is None or expected not in output or "HERDR_CORRUPT_STDLIB_EXECUTED" in output
@@ -198,18 +230,25 @@ def main():
             receipt=launch._published_bootstrap_receipt
             if receipt is None or json.loads(durable.read_bytes())!=observations[0]:
                 raise RuntimeError("durable continuation did not precede Hermes startup")
-            print(json.dumps({"status":"PASS","physical_bootstrap":True,"socket_fd_bind":True,
+            finish_bootstrap(process, peer_fds[0])
+            exit_evidence = {"peer_pid": receipt.peer_pid, "process_start_ticks": receipt.process_start_ticks,
+                             "peer_exited": True, "supervisor_exit": process.returncode}
+            success = {"status":"PASS","termination":exit_evidence,"physical_bootstrap":True,"socket_fd_bind":True,
                 "schema_version":observations[0]["schema_version"],
                 "pre_ack_physical_verification":True,"durable_receipt":True,
                 "same_process_pinned_interpreter":True,"native_loader_controls_removed":True,
                 "poison_loader":ns.poison_loader,"live_provider_used":False,
-                "live_config_changed":False},sort_keys=True))
+                "live_config_changed":False}
         finally:
+            for peer_fd in peer_fds:
+                os.close(peer_fd)
             if process is not None:
-                process.stdin.close()
+                if not process.stdin.closed:
+                    process.stdin.close()
                 try: process.wait(timeout=3)
                 except subprocess.TimeoutExpired: process.kill();process.wait(timeout=3)
             pin.close();launch.cleanup_after_pane_closed()
+        print(json.dumps(success, sort_keys=True))
     return 0
 
 if __name__=="__main__": raise SystemExit(main())
