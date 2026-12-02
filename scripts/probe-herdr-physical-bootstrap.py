@@ -111,7 +111,9 @@ def protected_bootstrap():
     members = {}
     executable = set(policy["code"]["executable_files"])
     for name in policy["code"]["files"]:
-        data = (root / name).read_bytes()
+        path = root / name
+        data = envelope.read_pin(path, policy["code"]["files"][name], owner=0, allow_empty=True)
+        need(bool(path.lstat().st_mode & 0o111) == (name in executable), "published file mode changed")
         blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).digest()
         members[name] = (blob, name in executable)
     need(envelope.reviewed_git_tree(members) == case["tree"], "reviewed Git tree changed")
@@ -124,6 +126,10 @@ def protected_bootstrap():
          "native binary pin changed")
     sys.path.insert(0, str(root / "agent-stack/bin"))
     from agent_durable_sandbox import command, inner_pid, verify
+    def current_case():
+        need(_read_configuration(Path("/etc/herdr/sdk-bootstrap-case.json")) == case
+             and _policy() == (issuer, policy) and ceiling.is_active(), "protected case changed or expired")
+    current_case()
     factory = build_host_policy_factory()
     evidence = factory.storage / ("sdk-bootstrap-" + case["nonce"])
     evidence.mkdir(mode=0o700)
@@ -183,13 +189,16 @@ def protected_bootstrap():
             receipt = launch._published_bootstrap_receipt
             need(actual_identity == identity and grant_hash == launch.grant.hash and receipt is not None
                  and observation == {"phase": "sdk_profile_init", "outcome": "initialized"}, "SDK receipt binding changed")
+            launch.verify_bootstrap()
             retain("sdk-profile.json", {"identity": identity.to_json(), "grant_sha256": grant_hash,
                    "peer_pid": receipt.peer_pid, "process_start_ticks": receipt.process_start_ticks,
                    "observation": observation})
             observed.set()
             return True
+        launch.mount.bootstrap.case_live_guard = current_case
         launch.mount.bootstrap.bootstrap_profile_initialized = initialized
         launch.set_continuation_sink(continuation)
+        current_case()
         launch.arm_bootstrap()
         args = ["/run/herdr/policy-code/agent-stack/policy-bin/hermes", "--profile", profile.name, "sdk-bootstrap-only"]
         process.stdin.write((shlex.join(args) + '; exit "$?"\n').encode())
@@ -199,7 +208,6 @@ def protected_bootstrap():
              observed.is_set(), "SDK bootstrap receipt or normal exit missing")
         finish_bootstrap(process, peer_fds[0])
         exited = True
-        launch.verify_bootstrap()
         retain("exit.json", {"exit": process.returncode, "peer_exited": True})
     finally:
         if process is not None and process.poll() is None:

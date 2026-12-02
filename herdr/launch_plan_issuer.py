@@ -122,6 +122,14 @@ def _peer(connection, issuer, raw):
     return _host_peer(pid, uid, gid, issuer, raw)
 
 
+PHYSICAL_PROBE = "scripts/probe-herdr-physical-bootstrap.py"
+
+
+def require_probe_selector(entrypoint, arguments):
+    if entrypoint == PHYSICAL_PROBE:
+        require(arguments == ["--protected-sdk-bootstrap"], "exact protected SDK bootstrap selector required")
+
+
 def _host_peer(pid, uid, gid, issuer, raw):
     require(uid == raw["host_uid"] and pid > 0, "issuer caller is not the configured host")
     ticks = process_start_ticks(pid)
@@ -145,6 +153,7 @@ def _host_peer(pid, uid, gid, issuer, raw):
     argv = _proc_bytes(pid, "cmdline", 32768).rstrip(b"\0").decode().split("\0")
     require(len(argv) >= 5 and argv[:4] == [str(executable), "-I", "-B", str(code / HOST_ENTRYPOINT)]
             and argv[4] in issuer["entrypoints"], "exact approved host launcher required")
+    require_probe_selector(argv[4], argv[5:])
     actual, expected = Path(f"/proc/{pid}/exe").stat(), executable.stat()
     require((actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino),
             "host interpreter inode differs")

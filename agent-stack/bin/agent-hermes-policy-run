@@ -858,6 +858,8 @@ def bootstrap(hermes_args: list[str]) -> int:
         raise SystemExit(f"signed Herdr grant rejected: {exc}") from exc
 
     reference_binding = None
+    if "sdk_bootstrap_only" in grant.scope.capabilities and private_sdk_policy is None:
+        raise SystemExit("SDK bootstrap requires authenticated private SDK policy")
     if private_sdk_policy is not None:
         observation_module = importlib.import_module("herdr.credential_isolation")
         policy_launch_module = importlib.import_module("herdr.policy_launch")

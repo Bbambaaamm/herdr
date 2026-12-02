@@ -998,3 +998,11 @@ def test_new_private_issuer_binds_profile_from_root_policy_not_transport(physica
     path.write_bytes(canonical_json_bytes(proof))
     with pytest.raises(SecurityError, match="bootstrap transport proof differs"):
         issuer._physical(p.plan, p.argv, p.grant, p.profile, p.fds, p.raw)
+
+
+def test_physical_probe_host_authority_is_bound_to_exact_protected_selector():
+    from herdr.launch_plan_issuer import PHYSICAL_PROBE, require_probe_selector
+    require_probe_selector(PHYSICAL_PROBE, ["--protected-sdk-bootstrap"])
+    for args in ([], ["--repo-root", "/tmp/example"], ["--protected-sdk-bootstrap", "--repo-root", "/tmp/example"]):
+        with pytest.raises(Exception, match="exact protected SDK bootstrap selector required"):
+            require_probe_selector(PHYSICAL_PROBE, args)
