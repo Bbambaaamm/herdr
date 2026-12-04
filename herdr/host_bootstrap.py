@@ -105,8 +105,15 @@ class _DurableBootstrapAuthority(BootstrapAuthority):
         launch = self._owner.launch
         if launch.private_profile_snapshot is None:
             return b"stage2-ok\n"
-        from .host_reference_binding import derive_host_reference
-        reference = derive_host_reference(launch.grant, launch.private_profile_snapshot)
+        from .host_reference_binding import BOOTSTRAP_CAPABILITY, bootstrap_only_binding, derive_host_reference
+        if BOOTSTRAP_CAPABILITY in launch.grant.scope.capabilities:
+            if not (launch.private_plan_handoff and launch.private_plan_handoff.automatic_issuer
+                    and launch.mount.private_fd_handoff and launch.mount.private_mount_plan):
+                raise BootstrapAuthorityError("protected SDK bootstrap handoff required")
+            launch.private_plan_handoff.verify_bound(launch, sealed=True)
+            reference = bootstrap_only_binding(launch.grant)
+        else:
+            reference = derive_host_reference(launch.grant, launch.private_profile_snapshot)
         if getattr(launch, "bootstrap_self_observation", None) is not None:
             from .bootstrap_self_observation import MODE, ENVELOPE, validate_facts, MAX_RESPONSE
             if launch.bootstrap_self_observation != MODE or session is None or not session.continued:

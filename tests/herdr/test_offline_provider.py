@@ -499,3 +499,31 @@ def test_clean_case_version_change_during_read_is_denied(clean_case_file,monkeyp
         return data
     monkeypatch.setattr(m.os,'read',changing)
     with pytest.raises(RuntimeError,match='changed'):m.prepare_clean_inputs(path,sha,'a'*32)
+
+
+@pytest.mark.parametrize('bad', ['invalid_intent', 'duplicate_intent', 'duplicate_challenge', 'missing_tool_result'])
+def test_inert_peer_refuses_unbound_second_turn(bad):
+    peer = load('offline_provider.py').TwoOperationResponder({
+        'task_seed': {'workspace': '/work'}, 'workspace_files': ['input']})
+    p = payload()
+    response = peer.answer(p, intent='a'*64, challenge='b'*64)
+    tool = calls(response)[0]
+    assert tool['function']['name'] == 'read_file'
+    p['messages'] = [{'role': 'tool', 'tool_call_id': tool['id'], 'content': 'sample'}]
+    intent, challenge = 'c'*64, 'd'*64
+    if bad == 'invalid_intent':
+        intent = ''
+    elif bad == 'duplicate_intent':
+        intent = 'a'*64
+    elif bad == 'duplicate_challenge':
+        challenge = 'b'*64
+    else:
+        p['messages'] = []
+    with pytest.raises(ValueError):
+        peer.answer(p, intent=intent, challenge=challenge)
+    assert not peer.complete
+    p['messages'] = [{'role': 'tool', 'tool_call_id': tool['id'], 'content': 'sample'}]
+    assert peer.answer(p, intent='c'*64, challenge='d'*64)['choices'][0]['finish_reason'] == 'stop'
+    assert peer.complete
+    with pytest.raises(ValueError, match='allowance'):
+        peer.answer(p, intent='e'*64, challenge='f'*64)
