@@ -359,9 +359,11 @@ def physical(live, monkeypatch):
     runtime_dir = approval_dir / "runtime-files"
     runtime_dir.mkdir(mode=0o755)
     runtime_paths = {}
+    resolver_data = b"nameserver 192.0.2.53\n"
     for name in credential_isolation.SYSTEM_RUNTIME_FILES:
         path = runtime_dir / hashlib.sha256(name.encode()).hexdigest()
-        path.write_bytes(("approved-runtime:" + name).encode()); path.chmod(0o444)
+        content = resolver_data if name == "/etc/resolv.conf" else ("approved-runtime:" + name).encode()
+        path.write_bytes(content); path.chmod(0o444)
         runtime_paths[name] = path
     system_files = {name: hashlib.sha256(path.read_bytes()).hexdigest()
                     for name, path in runtime_paths.items()}
@@ -398,6 +400,9 @@ def physical(live, monkeypatch):
     monkeypatch.setattr(credential_isolation, "CONFINEMENT_APPROVAL", FixturePath(approval_file))
     monkeypatch.setattr(credential_isolation, "CONFINEMENT_SOURCE", FixturePath(source_file))
     monkeypatch.setattr(credential_isolation, "_loaded_profile_sha256", lambda: loaded_digest)
+    from herdr import resolver_namespace
+    monkeypatch.setattr(resolver_namespace, "read_host_resolver",
+                        lambda *, host_uid=None: ("/etc/resolv.conf", resolver_data))
     assert credential_isolation._approved_confinement() == record
     trees = []
     code_fixture = live.proposals.parent / "code-fixture"; code_fixture.mkdir()

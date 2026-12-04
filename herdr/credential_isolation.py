@@ -183,6 +183,20 @@ def _process_tree(pid: int) -> tuple[int, ...]:
     return tuple(sorted(seen))
 
 
+def _approved_resolver(digest: str) -> None:
+    """Validate the sealed resolver descriptor instead of root ownership.
+
+    /etc/resolv.conf is a resolver descriptor, not a generic runtime file.
+    The resolver namespace enforces the root-owned selector, the supported
+    target, resolver-service UID ownership for the target and ancestry, and
+    no group/world write.  The digest binds the approved content.
+    """
+    from . import resolver_namespace
+    _target, data = resolver_namespace.read_host_resolver()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("approved resolver data changed")
+
+
 def _approved_confinement() -> dict:
     """Read a host-owned approval, never a worker or SDK supplied digest.
 
@@ -220,6 +234,9 @@ def _approved_confinement() -> dict:
     for name, digest in record["system_files"].items():
         if type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}", digest):
             raise ValueError("system runtime digest malformed")
+        if name == "/etc/resolv.conf":
+            _approved_resolver(digest)
+            continue
         path = Path(name).resolve(strict=True)
         _verify_root_owned_ancestry(path.parent)
         info = path.lstat()
