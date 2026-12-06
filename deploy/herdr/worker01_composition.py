@@ -540,6 +540,8 @@ def release_manifest(repo_root: str | os.PathLike[str],
     files = []
     seen = set()
     for path in (root / "deploy/herdr/worker01_composition.py",
+                 root / "deploy/herdr/worker01_executor.py",
+                 root / "deploy/herdr/worker01_chain.py",
                  root / "deploy/herdr/compositions/worker01-host-acceptance.json",
                  composition):
         resolved = path.resolve()
@@ -566,17 +568,18 @@ def release_manifest(repo_root: str | os.PathLike[str],
     }
     checks = [
         f"/home/herdrsvc/execution/worker01-host-acceptance/registry exists and is owned by {WORKER01_USER}:{WORKER01_USER}",
-        "install deploy/herdr/worker01_composition.py and the composition to the target paths with the declared modes",
+        "install deploy/herdr/worker01_composition.py, worker01_executor.py, worker01_chain.py and the composition to the target paths with the declared modes",
         "run: python3 deploy/herdr/worker01_composition.py --check-release --composition <composition> --sha256 <composition-sha256>",
         "run: python3 deploy/herdr/worker01_composition.py --prepare-fixture --composition <composition> --sha256 <composition-sha256> --output <empty-fixture-dir>",
-        "run the existing ordinary-worker/protected-admission chain with the prepared fixture; the fixture itself makes no model/auth/GitHub calls",
-        "verify the result with verify_result; require task_id/project_id/worker_id/fencing_token/run_token/evidence_store binding",
+        "create or consume an existing Herdr admission record for the run token/project/task/worker/fencing/evidence store with zero model/auth/GitHub calls and a future window; the chain driver must not create admission",
+        "run: python3 deploy/herdr/worker01_chain.py --composition <composition> --fixture <fixture> --admission-json <existing-admission.json> --run-token <run-token> --sandbox podman --image <image>",
+        "verify the result with verify_result; require task_id/project_id/worker_id/fencing_token/run_token/evidence_store binding; do not create queue/credentials/authority",
     ]
     rollback = [
-        "stop the Worker01 ordinary-worker unit and any fixture process",
-        "remove only the generated fixture output and the Worker01 acceptance root; do not touch Stříbro or the Worker01 code/release",
+        "stop the Worker01 chain/executor/fixture process",
+        "remove only the generated fixture/chain/evidence output; do not touch Stříbro or the Worker01 code/release",
         "if the release was installed, restore the prior code/release paths and verify their recorded hashes before removing the new files",
-        "confirm no queue item, budget event, credential or EvidenceStore authority was created by the data-only fixture",
+        "confirm no new admission authority, queue item, budget event, credential or EvidenceStore authority was created by the data-only chain",
     ]
     return {
         "schema_version": "herdr-worker01-release-manifest-1",
@@ -593,7 +596,7 @@ def release_manifest(repo_root: str | os.PathLike[str],
         "model_calls": 0,
         "queue_written": False,
         "credentials_created": False,
-        "note": "Data-only fixture preparation and source check; not physical worker execution or agent acceptance.",
+        "note": "Data-only fixture preparation, existing-admission verification, deterministic executor execution/evidence/result; not physical worker execution or agent acceptance.",
     }
 
 
