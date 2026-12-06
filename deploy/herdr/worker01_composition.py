@@ -321,7 +321,9 @@ def _clean_case() -> dict[str, Any]:
             "arithmetic.py": "def add(left, right):\n    return left - right\n",
             "check_arithmetic.py": (
                 "from arithmetic import add\n"
-                "raise SystemExit(0 if add(2, 3) == 5 else 1)\n"
+                "ok = add(2, 3) == 5\n"
+                "print(\"PASS\" if ok else \"FAIL\")\n"
+                "raise SystemExit(0 if ok else 1)\n"
             ),
         },
         "edits": {
@@ -436,7 +438,7 @@ def prepare_fixture(composition: Worker01Host, output: str | os.PathLike[str],
 
 
 def _require_result_identity(composition: Worker01Host, result: dict[str, Any],
-                             run_token: str) -> None:
+                             run_token: str, *, allow_interrupted: bool = False) -> None:
     if not RESULT_KEYS <= set(result):
         raise CompositionError("result_schema_missing_required_fields")
     extra = set(result) - RESULT_KEYS
@@ -452,7 +454,10 @@ def _require_result_identity(composition: Worker01Host, result: dict[str, Any],
         raise CompositionError("result_fencing_token_mismatch")
     if result["run_token"] != run_token:
         raise CompositionError("result_run_token_mismatch")
-    if result["status"] not in {"completed", "passed", "PASS"}:
+    statuses = {"completed", "passed", "PASS"}
+    if allow_interrupted:
+        statuses |= {"interrupted", "interrupted_recovery_required"}
+    if result["status"] not in statuses:
         raise CompositionError("result_not_terminal_success")
     if result["evidence_store"] != str(composition.evidence_store):
         raise CompositionError("result_evidence_store_mismatch")
@@ -493,7 +498,9 @@ def recover_result(composition: Worker01Host, interrupted: dict[str, Any],
     """
     if not isinstance(interrupted, dict):
         raise CompositionError("interrupted_result_must_be_object")
-    _require_result_identity(composition, interrupted, run_token)
+    _require_result_identity(
+        composition, interrupted, run_token, allow_interrupted=True
+    )
     if interrupted["attempt_id"] <= 0:
         raise CompositionError("recovery_requires_nonzero_attempt")
     if interrupted["attempts"] < interrupted["attempt_id"]:
