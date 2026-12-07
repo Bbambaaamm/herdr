@@ -318,11 +318,102 @@ def test_build_demand_distinguishes_terminal_active_and_admission_state(tmp_path
 
 
 def test_build_demand_empty_queue_is_known_but_missing_sources_are_not(tmp_path):
-    queue = _write_json(tmp_path / "queue.json", {"tasks": []})
+    queue = _write_json(
+        tmp_path / "queue.json",
+        {"observed_at": NOW, "tasks": []},
+    )
     demand = collector._build_demand(queue, None, NOW)
     assert demand["active_tasks_known"] is True
     assert demand["reservations_known"] is False
     assert demand["unassigned_active_tasks"] == 0
+
+
+def test_build_demand_prefers_task_status_over_scheduler_state(tmp_path):
+    queue = _write_json(
+        tmp_path / "queue.json",
+        {
+            "observed_at": NOW,
+            "tasks": [
+                {
+                    "task_id": "done",
+                    "status": "done",
+                    "scheduler_state": "cooldown",
+                },
+                {
+                    "task_id": "running",
+                    "status": "running",
+                    "scheduler_state": "cooldown",
+                },
+            ],
+        },
+    )
+    demand = collector._build_demand(queue, None, NOW)
+    assert demand["queue"]["active_count"] == 1
+    assert demand["known_active_task_ids"] == ["running"]
+    assert demand["active_tasks_known"] is False
+    assert demand["unassigned_active_tasks"] == 1
+
+
+def test_build_demand_rejects_stale_or_missing_queue_observation(tmp_path):
+    stale = _write_json(
+        tmp_path / "stale.json",
+        {
+            "observed_at": NOW - 301,
+            "tasks": [{"task_id": "running", "status": "running"}],
+        },
+    )
+    demand = collector._build_demand(stale, None, NOW)
+    assert demand["queue"]["fresh"] is False
+    assert demand["source"]["queue_observation_error"] == "queue_observation_stale"
+    assert demand["active_tasks_known"] is False
+    assert demand["unassigned_active_tasks"] == 1
+
+    missing = _write_json(tmp_path / "missing.json", {"tasks": []})
+    demand = collector._build_demand(missing, None, NOW)
+    assert demand["queue"]["fresh"] is False
+    assert (
+        demand["source"]["queue_observation_error"]
+        == "queue_observed_at_missing_or_invalid"
+    )
+    assert demand["active_tasks_known"] is False
+    assert demand["unassigned_active_tasks"] == 0
+
+
+def test_collector_write_atomic_uses_unique_temp_files(tmp_path, monkeypatch):
+    seen: list[str] = []
+    real = collector.tempfile.mkstemp
+
+    def spy(*args, **kwargs):
+        descriptor, path = real(*args, **kwargs)
+        seen.append(path)
+        return descriptor, path
+
+    monkeypatch.setattr(collector.tempfile, "mkstemp", spy)
+    output = tmp_path / "bundle.json"
+    collector._write_atomic(output, {"a": 1}, force=True)
+    collector._write_atomic(output, {"b": 2}, force=True)
+    assert len(seen) == 2
+    assert seen[0] != seen[1]
+    assert json.loads(output.read_text()) == {"b": 2}
+
+
+def test_plan_write_atomic_uses_unique_temp_files(tmp_path, monkeypatch):
+    seen: list[str] = []
+    real = plan_placement.tempfile.mkstemp
+
+    def spy(*args, **kwargs):
+        descriptor, path = real(*args, **kwargs)
+        seen.append(path)
+        return descriptor, path
+
+    monkeypatch.setattr(plan_placement.tempfile, "mkstemp", spy)
+    output = tmp_path / "plan.json"
+    plan_placement._write_atomic(output, {"a": 1})
+    plan_placement._write_atomic(output, {"b": 2})
+    assert len(seen) == 2
+    assert seen[0] != seen[1]
+    assert json.loads(output.read_text()) == {"b": 2}
+
 
 
 def test_build_demand_rejects_nonobject_queue_and_admission_roots(tmp_path):
@@ -486,7 +577,10 @@ def test_collect_then_plan_end_to_end_uses_collected_bundle(tmp_path, monkeypatc
     policy_path = write_policy(tmp_path)
     bundle_path = tmp_path / "bundle.json"
     plan_path = tmp_path / "plan.json"
-    queue_path = _write_json(tmp_path / "queue.json", {"tasks": []})
+    queue_path = _write_json(
+        tmp_path / "queue.json",
+        {"observed_at": NOW, "tasks": []},
+    )
     admission_path = _write_json(tmp_path / "admission.json", {"entries": []})
     monkeypatch.setattr(
         collector,

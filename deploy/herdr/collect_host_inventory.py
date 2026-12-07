@@ -19,7 +19,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +45,8 @@ from herdr.host_inventory import (  # noqa: E402
 
 BUNDLE_SCHEMA = "herdr-distributed-inventory-bundle-1"
 COLLECTOR_VERSION = "1"
+QUEUE_MAX_AGE_SECONDS = 300
+QUEUE_SKEW_SECONDS = 30
 TERMINAL_STATES = {
     "blocked",
     "cancelled",
@@ -178,6 +182,27 @@ def _reservation_int(entry: dict[str, Any], key: str) -> int:
     return value
 
 
+def _queue_observed_epoch(queue: dict[str, Any]) -> int | None:
+    """Return the queue observation epoch, or None when it is unverifiable."""
+    raw = queue.get("observed_at")
+    if raw is None:
+        raw = queue.get("observed_at_epoch")
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return None
+        return int(parsed.timestamp())
+    return None
+
+
 def _build_demand(
     queue_path: Path | None,
     admission_path: Path | None,
@@ -215,14 +240,33 @@ def _build_demand(
                         if not isinstance(task, dict):
                             active.append({})
                             continue
+                        # status is the task's actual queue state; scheduler_state
+                        # is issue-level intake metadata and can be "cooldown"
+                        # after a terminal task.  Prefer the task status when present.
                         state = str(
-                            task.get("scheduler_state") or task.get("status") or ""
-                        ).lower()
+                            task.get("status") or task.get("scheduler_state") or ""
+                        ).strip().lower()
                         if state not in TERMINAL_STATES:
                             active.append(task)
+                    observed_at_epoch = _queue_observed_epoch(queue)
+                    queue_fresh = (
+                        observed_at_epoch is not None
+                        and now_epoch - observed_at_epoch <= QUEUE_MAX_AGE_SECONDS
+                        and observed_at_epoch - now_epoch <= QUEUE_SKEW_SECONDS
+                    )
+                    if queue_fresh:
+                        demand["source"].pop("queue_observation_error", None)
+                    else:
+                        demand["source"]["queue_observation_error"] = (
+                            "queue_observed_at_missing_or_invalid"
+                            if observed_at_epoch is None
+                            else "queue_observation_stale"
+                        )
                     demand["queue"] = {
                         "path": str(queue_path),
                         "observed_at": queue.get("observed_at"),
+                        "observed_at_epoch": observed_at_epoch,
+                        "fresh": queue_fresh,
                         "task_count": len(tasks),
                         "active_count": len(active),
                     }
@@ -231,7 +275,11 @@ def _build_demand(
                         for task in active
                         if isinstance(task, dict) and task.get("task_id")
                     ]
-                    if active:
+                    if not queue_fresh:
+                        # A stale or unverifiable queue must not authorize dispatch.
+                        demand["active_tasks_known"] = False
+                        demand["unassigned_active_tasks"] = len(active)
+                    elif active:
                         # The queue is a scheduler input, not a resource ledger.
                         # Without per-host requirements, assuming zero active work
                         # would be an untrusted declaration.
@@ -239,6 +287,7 @@ def _build_demand(
                         demand["unassigned_active_tasks"] = len(active)
                     else:
                         demand["active_tasks_known"] = True
+                        demand["unassigned_active_tasks"] = 0
     demand["source"]["queue"] = str(queue_path) if queue_path is not None else None
 
     if admission_path is not None:
@@ -398,15 +447,27 @@ def _write_atomic(path: Path, payload: dict[str, Any], *, force: bool) -> None:
     if path.exists() and not force:
         raise FileExistsError(str(path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
     body = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
     try:
-        os.write(descriptor, body)
-        os.fsync(descriptor)
+        os.fchmod(descriptor, 0o644)
+        with os.fdopen(descriptor, "wb") as handle:
+            descriptor = -1
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        temporary = None
     finally:
-        os.close(descriptor)
-    os.replace(temporary, path)
+        if descriptor != -1:
+            os.close(descriptor)
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:
