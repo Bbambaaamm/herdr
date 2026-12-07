@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Dry-run capacity placement over a collected inventory bundle.
+
+The planner is advisory.  It never dispatches, reserves in a real ledger, cleans,
+moves or admits work.  Every decision carries ``admission_required: true`` and
+``recheck_before_reservation: true``; a selected host still needs the existing
+host-owned admission and reservation path.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from herdr.distributed_policy import load_distributed_policy  # noqa: E402
+from herdr.host_inventory import inventory_from_mapping  # noqa: E402
+from herdr.placement import (  # noqa: E402
+    DryRunReservationLedger,
+    PlacementRequest,
+    PlacementStatus,
+)
+
+BUNDLE_SCHEMA = "herdr-distributed-inventory-bundle-1"
+DRY_RUN_SCHEMA = "herdr-placement-dry-run-1"
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_bytes())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid_json:{path}:{error}") from error
+    if not isinstance(value, dict):
+        raise ValueError(f"json_root_must_be_object:{path}")
+    return value
+
+
+def _load_bundle(
+    path: Path,
+    policy,
+    max_age_seconds: int,
+    now_epoch: int,
+    expected_policy_sha256: str,
+) -> tuple[dict, list]:
+    bundle = _load_json(path)
+    if bundle.get("schema_version") != BUNDLE_SCHEMA:
+        raise ValueError("bundle_schema_version_denied")
+    collected_at = int(bundle.get("collected_at_epoch", 0))
+    age = now_epoch - collected_at
+    if age > max_age_seconds or age < -30:
+        raise ValueError("bundle_stale")
+    if bundle.get("policy_sha256") != expected_policy_sha256:
+        raise ValueError("bundle_policy_sha256_mismatch")
+    errors = bundle.get("collection_errors")
+    if not isinstance(errors, list) or errors:
+        raise ValueError("bundle_has_collection_errors")
+    hosts = bundle.get("hosts")
+    if not isinstance(hosts, list) or not hosts:
+        raise ValueError("bundle_has_no_hosts")
+    for host in hosts:
+        if not isinstance(host, dict):
+            raise ValueError("bundle_host_must_be_object")
+    host_ids = [str(host.get("host_id")) for host in hosts]
+    if len(host_ids) != len(set(host_ids)):
+        raise ValueError("bundle_has_duplicate_host_ids")
+    if set(host_ids) != set(policy.hosts):
+        raise ValueError("bundle_host_set_does_not_match_policy")
+    inventories = [inventory_from_mapping(host) for host in hosts]
+    for host in inventories:
+        config = policy.hosts[host.host_id]
+        if host.hostname != config.hostname:
+            raise ValueError("bundle_hostname_mismatch")
+        if set(host.roles) != set(config.roles) or set(
+            host.allowed_task_kinds
+        ) != set(config.allowed_task_kinds):
+            raise ValueError("bundle_host_policy_mismatch")
+        if host.planning_reserve_bytes != config.planning_reserve_bytes:
+            raise ValueError("bundle_planning_reserve_mismatch")
+    return bundle, inventories
+
+
+def _task_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
+    if args.request:
+        try:
+            return [json.loads(args.request)]
+        except json.JSONDecodeError as error:
+            raise ValueError(f"invalid_request_json:{error}") from error
+    if not args.tasks_file:
+        raise ValueError("tasks_file_or_request_required")
+    try:
+        raw = json.loads(args.tasks_file.read_bytes())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid_tasks_json:{error}") from error
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("tasks_file_must_be_a_nonempty_list")
+    specs: list[dict[str, Any]] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"task_{index}_must_be_object")
+        spec = dict(item)
+        spec.setdefault("task_id", f"dry-run-{index}")
+        specs.append(spec)
+    return specs
+
+
+def _write_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    body = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    try:
+        os.write(descriptor, body)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.replace(temporary, path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inventory", type=Path, required=True)
+    parser.add_argument("--policy", type=Path, required=True)
+    parser.add_argument("--tasks-file", type=Path)
+    parser.add_argument("--request", help="single JSON PlacementRequest object")
+    parser.add_argument("--now-epoch", type=int)
+    parser.add_argument("--max-age-seconds", type=int, default=300)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args(argv)
+    if args.out:
+        output = args.out.resolve()
+        protected = {args.inventory.resolve(), args.policy.resolve(), Path(__file__).resolve()}
+        if output in protected:
+            print(
+                json.dumps(
+                    {"error": f"output_refuses_to_overwrite:{args.out}"},
+                    sort_keys=True,
+                )
+            )
+            return 2
+
+    try:
+        if args.max_age_seconds < 0:
+            raise ValueError("max_age_seconds_must_be_nonnegative")
+        policy_bytes = args.policy.read_bytes()
+        policy = load_distributed_policy(args.policy)
+        now_epoch = int(args.now_epoch if args.now_epoch is not None else time.time())
+        bundle, hosts = _load_bundle(
+            args.inventory,
+            policy,
+            args.max_age_seconds,
+            now_epoch,
+            hashlib.sha256(policy_bytes).hexdigest(),
+        )
+        specs = _task_specs(args)
+        requests = [PlacementRequest(**spec) for spec in specs]
+        inventory_bytes = args.inventory.read_bytes()
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(json.dumps({"error": str(error)}, sort_keys=True))
+        return 2
+
+    ledger = DryRunReservationLedger()
+    decisions = []
+    for request in requests:
+        decision = ledger.try_place(
+            hosts,
+            request,
+            policy,
+            now_epoch,
+            args.max_age_seconds,
+        )
+        record = dataclasses.asdict(decision)
+        reservation_id = None
+        if decision.status is PlacementStatus.SELECTED:
+            reservation = ledger.last_reservation()
+            if reservation is not None:
+                reservation_id = reservation.reservation_id
+        record["reservation_id"] = reservation_id
+        decisions.append(record)
+
+    selected = sum(1 for item in decisions if item["status"] == PlacementStatus.SELECTED.value)
+    blocked = len(decisions) - selected
+    output = {
+        "schema_version": DRY_RUN_SCHEMA,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch)),
+        "generated_at_epoch": now_epoch,
+        "inventory": str(args.inventory),
+        "inventory_sha256": hashlib.sha256(inventory_bytes).hexdigest(),
+        "policy": str(args.policy),
+        "policy_sha256": hashlib.sha256(policy_bytes).hexdigest(),
+        "max_age_seconds": args.max_age_seconds,
+        "summary": {
+            "requested": len(decisions),
+            "selected": selected,
+            "blocked": blocked,
+            "dry_run": True,
+            "admission_required": True,
+            "recheck_before_reservation": True,
+        },
+        "decisions": decisions,
+    }
+    if args.out:
+        if args.out.exists() and not args.force:
+            print(json.dumps({"error": f"output_exists:{args.out}"}, sort_keys=True))
+            return 2
+        try:
+            _write_atomic(args.out, output)
+        except OSError as error:
+            print(json.dumps({"error": f"output_write_failed:{error}"}, sort_keys=True))
+            return 2
+    print(json.dumps(output, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
