@@ -32,7 +32,7 @@ from herdr.distributed_policy import (  # noqa: E402
     HostRoleConfig,
     DistributedPolicy,
     PolicyError,
-    load_distributed_policy,
+    load_distributed_policy_bytes,
 )
 from herdr.host_inventory import (  # noqa: E402
     ActiveTask,
@@ -60,8 +60,13 @@ def _b64_paths(paths: list[str]) -> str:
     ).decode("ascii")
 
 
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def _load_policy(path: Path) -> tuple[DistributedPolicy, str]:
+    """Read, validate and hash the policy from one immutable byte buffer."""
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise PolicyError(f"policy_unreadable:{path}") from error
+    return load_distributed_policy_bytes(raw), hashlib.sha256(raw).hexdigest()
 
 
 def _parse_ssh_spec(spec: str) -> dict[str, Any]:
@@ -442,7 +447,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     try:
-        policy = load_distributed_policy(policy_path)
+        policy, policy_sha256 = _load_policy(policy_path)
     except PolicyError as error:
         print(json.dumps({"error": str(error)}, sort_keys=True))
         return 2
@@ -512,7 +517,7 @@ def main(argv: list[str] | None = None) -> int:
         "collected_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch)),
         "collected_at_epoch": now_epoch,
         "policy_file": str(policy_path),
-        "policy_sha256": _sha256(policy_path),
+        "policy_sha256": policy_sha256,
         "queue": str(args.queue) if args.queue else None,
         "admission_registry": str(args.admission_registry) if args.admission_registry else None,
         "targets": targets,

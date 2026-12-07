@@ -1166,3 +1166,89 @@ def test_planner_protects_tasks_file_even_with_force(tmp_path):
     ])
     assert rc == 2
     assert tasks_path.read_bytes() == original
+
+
+def _host_policy(hostname: str, paths: list[str]) -> dict:
+    return {
+        "hostname": hostname,
+        "roles": ["execution"],
+        "allowed_task_kinds": ["test"],
+        "planning_reserve_bytes": 0,
+        "writable_probe_paths": paths,
+        "data_cost_microusd_per_gib": 0,
+    }
+
+
+def test_collect_host_probe_paths_are_scoped_per_host(tmp_path, monkeypatch):
+    policy_data = _policy()
+    policy_data["hosts"] = {
+        "worker-a": _host_policy("worker-a-01", ["/data"]),
+        "worker-b": _host_policy("worker-b-01", ["/scratch"]),
+    }
+    policy_path = write_policy(tmp_path, policy_data)
+    seen: set[tuple[str, ...]] = set()
+
+    def fake_collect(_probe_path, probe_paths_b64, timeout=60):
+        paths = tuple(json.loads(base64.b64decode(probe_paths_b64)))
+        seen.add(paths)
+        if paths == ("/scratch",):
+            raw = _raw_probe(hostname="worker-b-01")
+            raw["writable"] = [{"path": "/scratch", "writable": True}]
+            raw["disks"] = [_disk(mount="/scratch")]
+            raw["measurement_id"] = host_probe.compute_measurement_id(raw)
+        else:
+            raw = _raw_probe(hostname="worker-a-01")
+        return {"ok": True, "raw": raw}
+
+    monkeypatch.setattr(collector, "_collect_local", fake_collect)
+    output = tmp_path / "bundle.json"
+    rc = collector.main([
+        "--policy-file", str(policy_path), "--output", str(output),
+        "--local", "worker-a", "--local", "worker-b", "--now-epoch", str(NOW),
+    ])
+    assert rc == 0
+    assert seen == {("/data",), ("/scratch",)}
+    bundle = json.loads(output.read_text())
+    assert [host["host_id"] for host in bundle["hosts"]] == ["worker-a", "worker-b"]
+    by_host = {host["host_id"]: host for host in bundle["hosts"]}
+    assert [path["path"] for path in by_host["worker-a"]["writable"]] == ["/data"]
+    assert [path["path"] for path in by_host["worker-b"]["writable"]] == ["/scratch"]
+
+
+def test_collect_policy_sha256_comes_from_the_validated_bytes(tmp_path, monkeypatch):
+    policy_path = write_policy(tmp_path)
+    validated_bytes = policy_path.read_bytes()
+    rotated_path = tmp_path / "policy_rotated.json"
+    rotated_path.write_text(
+        json.dumps({**_policy(), "inode_reserve": 5000}, sort_keys=True),
+        encoding="utf-8",
+    )
+    rotated_bytes = rotated_path.read_bytes()
+    assert rotated_bytes != validated_bytes
+
+    policy_reads: list[Path] = []
+    real_read_bytes = Path.read_bytes
+
+    def read_bytes(path: Path):
+        if path == policy_path.resolve():
+            policy_reads.append(path)
+            if len(policy_reads) == 1:
+                return validated_bytes
+            return rotated_bytes
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(
+        collector, "_collect_local",
+        lambda *args, **kwargs: {"ok": True, "raw": _raw_probe(hostname="worker-01")},
+    )
+    output = tmp_path / "bundle.json"
+    rc = collector.main([
+        "--policy-file", str(policy_path), "--output", str(output),
+        "--local", "worker", "--now-epoch", str(NOW),
+    ])
+    assert rc == 0
+    assert len(policy_reads) == 1
+    bundle = json.loads(output.read_text())
+    assert bundle["policy_sha256"] == hashlib.sha256(validated_bytes).hexdigest()
+    assert bundle["policy_sha256"] != hashlib.sha256(rotated_bytes).hexdigest()
