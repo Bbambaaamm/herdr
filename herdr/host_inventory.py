@@ -578,12 +578,12 @@ def inventory_from_mapping(value: Mapping[str, Any]) -> HostInventory:
     for task in active_tasks:
         if task.host_id != host_id:
             raise InventoryError("active_task_host_mismatch")
-        if (task.disk_bytes or task.inodes) and task.disk_mount not in disk_mounts:
+        if (task.disk_bytes or task.inodes) and task.mount not in disk_mounts:
             raise InventoryError("active_task_disk_mount_unknown")
     for reservation in reservations:
         if reservation.host_id != host_id:
             raise InventoryError("reservation_host_mismatch")
-        if (reservation.disk_bytes or reservation.inodes) and reservation.disk_mount not in disk_mounts:
+        if (reservation.disk_bytes or reservation.inodes) and reservation.mount not in disk_mounts:
             raise InventoryError("reservation_disk_mount_unknown")
     network_known = _boolean(data["network_known"], "network_known")
     active_tasks_known = _boolean(data["active_tasks_known"], "active_tasks_known")

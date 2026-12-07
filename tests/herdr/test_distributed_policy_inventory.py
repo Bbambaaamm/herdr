@@ -578,3 +578,22 @@ def test_inventory_rejects_invalid_task_reservation_shapes():
         inventory_from_mapping(_inventory(ipv4=["not-an-address"]))
     with pytest.raises(InventoryError, match="ipv4_must_contain_ipv4_only"):
         inventory_from_mapping(_inventory(ipv4=["::1"]))
+
+def test_reservation_mount_spelling_is_canonicalized_before_accounting():
+    host = inventory_from_mapping(_inventory(
+        reservations=[_reservation(mount="/data/", disk_bytes=4096, inodes=2)],
+    ))
+    assert host.reservations[0].mount == "/data"
+    assert host.disk_occupied("/data") == 4096
+    assert host.inodes_occupied("/data") == 2
+
+
+def test_nonzero_demand_on_unknown_mount_is_rejected():
+    with pytest.raises(InventoryError, match="active_task_disk_mount_unknown"):
+        inventory_from_mapping(_inventory(
+            active_tasks=[_active_task(mount="/unknown", disk_bytes=1)],
+        ))
+    with pytest.raises(InventoryError, match="reservation_disk_mount_unknown"):
+        inventory_from_mapping(_inventory(
+            reservations=[_reservation(mount="/unknown", inodes=1)],
+        ))
