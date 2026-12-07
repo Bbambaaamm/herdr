@@ -27,7 +27,7 @@ from typing import Any
 
 import worker01_composition as comp
 
-CASE_SCHEMA = "herdr-worker01-clean-case-1"
+CASE_SCHEMA = "herdr-offline-clean-case-1"
 CASE_ID = "arithmetic-v1"
 CONSUMER = "github:Bbambaaamm/herdr"
 EXPECTED_FILES = {"arithmetic.py", "check_arithmetic.py"}
@@ -90,7 +90,7 @@ def _validate_case(case: dict[str, Any]) -> None:
         raise ExecutorError("case_schema_mismatch")
     if case["schema_version"] != CASE_SCHEMA or case["case_id"] != CASE_ID:
         raise ExecutorError("case_identity_mismatch")
-    if case["consumer"] != CONSUMER or case["source_main"] != comp.BASE_COMMIT:
+    if case["consumer"] != CONSUMER or case["source_main"] != comp.CLEAN_CASE_SOURCE_COMMIT:
         raise ExecutorError("case_source_mismatch")
     if set(case["files"]) != EXPECTED_FILES or set(case["edits"]) != EXPECTED_EDITS:
         raise ExecutorError("case_files_mismatch")
