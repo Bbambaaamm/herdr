@@ -82,7 +82,8 @@ def _require_admission(
         raise ChainError("admission_project_mismatch")
     if admission["worker_id"] != composition.worker_id:
         raise ChainError("admission_worker_mismatch")
-    if int(admission["fencing_token"]) != composition.fencing_token:
+    if (type(admission["fencing_token"]) is not int
+            or admission["fencing_token"] != composition.fencing_token):
         raise ChainError("admission_fencing_mismatch")
     if admission["run_token"] != run_token:
         raise ChainError("admission_run_token_mismatch")
@@ -181,12 +182,39 @@ def run_chain(
         if str(error) == "duplicate_execution" and not recover:
             result = _read_existing_result(composition, run_token)
             comp.verify_result(composition, result, run_token)
+            _, fixture, case = ex.load_fixture(composition_path, fixture_path, run_token)
+            evidence_path = composition.evidence_store / run_token / "evidence.json"
+            try:
+                evidence_bytes = evidence_path.read_bytes()
+                evidence = json.loads(evidence_bytes, object_pairs_hook=comp._no_duplicates,
+                                      parse_constant=comp._reject_constant)
+            except (OSError, ValueError) as error:
+                raise ChainError("existing_evidence_unreadable") from error
+            if (not isinstance(evidence, dict)
+                    or result.get("status") != "completed"
+                    or not isinstance(evidence.get("baseline"), dict)
+                    or not isinstance(evidence.get("pass"), dict)
+                    or ex._sha256(evidence_bytes) != result["result_sha256"]
+                    or evidence.get("schema_version") != "herdr-worker01-execution-evidence-1"
+                    or evidence.get("run_token") != run_token
+                    or evidence.get("case_sha256") != fixture["case_sha256"]
+                    or evidence.get("baseline", {}).get("exit_code") != 1
+                    or evidence.get("baseline", {}).get("stdout") != case["check"]["expected_baseline_stdout"]
+                    or evidence.get("pass", {}).get("exit_code") != 0
+                    or evidence.get("pass", {}).get("stdout") != case["check"]["expected_pass_stdout"]
+                    or any(evidence.get(key) is not False for key in
+                           ("authority_created", "queue_written", "credentials_created"))
+                    or evidence.get("model_calls") != 0):
+                raise ChainError("existing_evidence_mismatch")
             return _receipt(
                 admission, result, status="completed_duplicate", duplicate_verified=True
             )
         raise
 
-    comp.verify_result(composition, result, run_token)
+    if status == "completed":
+        comp.verify_result(composition, result, run_token)
+    elif status != "interrupted_recovery_required":
+        raise ChainError("unexpected_executor_status")
     return _receipt(admission, result, status=status, duplicate_verified=False)
 
 

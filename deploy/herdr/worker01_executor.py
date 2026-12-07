@@ -102,10 +102,14 @@ def _validate_case(case: dict[str, Any]) -> None:
         raise ExecutorError("case_check_schema_mismatch")
     if check["id"] != "arithmetic" or check["script"] != "check_arithmetic.py":
         raise ExecutorError("case_check_mismatch")
-    if type(check["expected_baseline_exit"]) is not int:
-        raise ExecutorError("case_baseline_exit_must_be_integer")
-    if type(check["expected_pass_stdout"]) is not str:
-        raise ExecutorError("case_pass_stdout_must_be_string")
+    if type(check["expected_baseline_exit"]) is not int or check["expected_baseline_exit"] != 1:
+        raise ExecutorError("case_baseline_exit_must_be_one")
+    baseline = check["expected_baseline_stdout"]
+    passed = check["expected_pass_stdout"]
+    if (type(baseline) is not str or type(passed) is not str
+            or not 0 < len(baseline) <= 1024 or not 0 < len(passed) <= 1024
+            or baseline == passed):
+        raise ExecutorError("case_check_output_invalid")
     if case["limits"] != LIMITS:
         raise ExecutorError("case_limits_must_match_zero_external_bound")
 
@@ -309,11 +313,10 @@ def execute(
     interrupted_path = run_dir / "interrupted.json"
     if result_path.exists():
         raise ExecutorError("duplicate_execution")
-    if interrupted_path.exists() and not simulate_interruption:
+    if interrupted_path.exists():
         interrupted = _read_json(interrupted_path, "interrupted")
         _require_result_binding(composition, interrupted, run_token)
-        if not interrupted.get("recovery", {}).get("recovered"):
-            raise ExecutorError("interrupted_execution_requires_recovery")
+        raise ExecutorError("interrupted_execution_requires_recovery")
     evidence_store.mkdir(parents=True, mode=0o700, exist_ok=True)
     os.chmod(evidence_store, 0o700)
     run_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -326,11 +329,20 @@ def execute(
         )
         _write(interrupted_path, _canonical(interrupted) + b"\n")
         return {"simulated": True}, {"status": "interrupted"}, "interrupted"
+    # Record the attempt before any subprocess starts. A crash or timeout leaves
+    # a durable, nonterminal record; it cannot be retried as a fresh attempt.
+    started = _base_result(
+        composition, run_token, _sha256(b"worker01-attempt-started"),
+        attempt_id=1, attempts=1, status="interrupted",
+        completed_at="",
+    )
+    _write(interrupted_path, _canonical(started) + b"\n")
     python = python or sys.executable
     evidence, result, status = _run_case(
         composition, fixture, case, sandbox=sandbox, image=image, python=python,
         run_dir=run_dir,
     )
+    interrupted_path.unlink()
     return evidence, result, status
 
 
@@ -357,25 +369,9 @@ def recover(
     if interrupted["attempt_id"] <= 0 or interrupted["attempts"] < interrupted["attempt_id"]:
         raise ExecutorError("interrupted_attempt_identity_invalid")
     recovered = comp.recover_result(composition, interrupted, run_token)
-    recovered["recovery"]["recovered"] = True
-    recovered["status"] = "completed"
-    evidence = {
-        "schema_version": "herdr-worker01-recovery-evidence-1",
-        "run_token": run_token,
-        "case_sha256": fixture["case_sha256"],
-        "interrupted": interrupted,
-        "recovered": True,
-        "authority_created": False,
-        "queue_written": False,
-        "credentials_created": False,
-        "model_calls": 0,
-    }
-    evidence_bytes = _canonical(evidence) + b"\n"
-    _write(run_dir / "evidence.json", evidence_bytes, 0o600)
-    recovered["result_sha256"] = _sha256(evidence_bytes)
-    comp.verify_result(composition, recovered, run_token)
-    _write(result_path, _canonical(recovered) + b"\n", 0o600)
-    return evidence, recovered, "completed"
+    # No arithmetic evidence was produced by the interrupted attempt. Preserve
+    # the original record and return a nonterminal reconciliation result.
+    return {"status": "unsettled"}, recovered, "interrupted_recovery_required"
 
 
 def _require_result_binding(composition: comp.Worker01Host,

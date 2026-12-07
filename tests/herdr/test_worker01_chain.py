@@ -149,14 +149,32 @@ class Worker01ChainTests(unittest.TestCase):
                 run_token=comp.RUN_TOKEN,
                 recover=True,
             )
-            self.assertEqual(receipt["status"], "completed")
+            self.assertEqual(receipt["status"], "interrupted_recovery_required")
             result = receipt["result"]
             self.assertEqual(result["attempt_id"], 1)
             self.assertEqual(result["attempts"], 1)
-            self.assertTrue(result["recovery"]["recovered"])
+            self.assertFalse(result["recovery"]["recovered"])
             self.assertEqual(result["recovery"]["original_task_id"], host.task_id)
             self.assertEqual(result["run_token"], comp.RUN_TOKEN)
-            comp.verify_result(host, result, comp.RUN_TOKEN)
+            self.assertFalse((run_dir / "result.json").exists())
+
+    def test_duplicate_requires_intact_evidence(self) -> None:
+        for mode in ("missing", "corrupt", "wrong_case"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                composition_path, fixture, admission_path, host = _setup(tmp)
+                chain.run_chain(composition_path, fixture, admission_path)
+                path = host.evidence_store / comp.RUN_TOKEN / "evidence.json"
+                if mode == "missing":
+                    path.unlink()
+                elif mode == "corrupt":
+                    path.write_text("invalid", encoding="utf-8")
+                else:
+                    evidence = json.loads(path.read_text(encoding="utf-8"))
+                    evidence["case_sha256"] = "0" * 64
+                    _write_json(path, evidence)
+                with self.assertRaises(chain.ChainError):
+                    chain.run_chain(composition_path, fixture, admission_path)
 
     def test_chain_missing_admission_rejected_before_execution(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -181,6 +199,7 @@ class Worker01ChainTests(unittest.TestCase):
             "wrong_task": {"task_id": "wrong-task"},
             "wrong_worker": {"worker_id": "wrong-worker"},
             "wrong_fencing": {"fencing_token": 2},
+            "fractional_fencing": {"fencing_token": 1.9},
             "wrong_evidence": {"evidence_store": "/tmp/wrong-evidence"},
             "not_performed": {"admission_performed": False},
             "created_by_driver": {"admission_created_by_driver": True},

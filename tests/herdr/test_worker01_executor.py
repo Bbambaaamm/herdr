@@ -128,20 +128,21 @@ class Worker01ExecutorTests(unittest.TestCase):
             _, recovered, status = ex.recover(
                 composition_path, fixture, run_token=comp.RUN_TOKEN
             )
-            self.assertEqual(status, "completed")
+            self.assertEqual(status, "interrupted_recovery_required")
             self.assertEqual(recovered["attempt_id"], 1)
             self.assertEqual(recovered["attempts"], 1)
-            self.assertTrue(recovered["recovery"]["recovered"])
+            self.assertFalse(recovered["recovery"]["recovered"])
             self.assertEqual(
                 recovered["recovery"]["original_task_id"], composition.task_id
             )
             self.assertEqual(recovered["run_token"], comp.RUN_TOKEN)
-            self.assertEqual(
-                recovered["result_sha256"],
-                hashlib.sha256((run_dir / "evidence.json").read_bytes()).hexdigest(),
-            )
-            comp.verify_result(composition, recovered, comp.RUN_TOKEN)
+            with self.assertRaises(comp.CompositionError):
+                comp.verify_result(composition, recovered, comp.RUN_TOKEN)
             self.assertTrue(interrupted_path.is_file())
+            self.assertFalse((run_dir / "result.json").exists())
+            self.assertFalse((run_dir / "evidence.json").exists())
+            with self.assertRaises(ex.ExecutorError):
+                ex.execute(composition_path, fixture, run_token=comp.RUN_TOKEN)
 
     def test_rejects_tampered_binding_or_authority(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -189,6 +190,32 @@ class Worker01ExecutorTests(unittest.TestCase):
             self.assertEqual(
                 str(context.exception), "case_limits_must_match_zero_external_bound"
             )
+
+    def test_real_execution_failure_keeps_attempt_unsettled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            composition_path, fixture = self._setup(tmp)
+            with self.assertRaises(FileNotFoundError):
+                ex.execute(composition_path, fixture, run_token=comp.RUN_TOKEN,
+                           python="/missing-worker01-python")
+            run_dir = _run_dir(composition_path)
+            self.assertTrue((run_dir / "interrupted.json").is_file())
+            self.assertFalse((run_dir / "result.json").exists())
+            with self.assertRaises(ex.ExecutorError) as context:
+                ex.execute(composition_path, fixture, run_token=comp.RUN_TOKEN)
+            self.assertEqual(str(context.exception), "interrupted_execution_requires_recovery")
+
+    def test_rejects_case_without_failing_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            composition_path, fixture = self._setup(tmp)
+            case_path = fixture / "case.json"
+            case = json.loads(case_path.read_text(encoding="utf-8"))
+            case["check"]["expected_baseline_exit"] = 0
+            _write_json(case_path, case)
+            with self.assertRaises(ex.ExecutorError) as context:
+                ex.execute(composition_path, fixture, run_token=comp.RUN_TOKEN)
+            self.assertEqual(str(context.exception), "case_baseline_exit_must_be_one")
 
     def test_podman_command_is_network_none_and_model_free(self) -> None:
         with tempfile.TemporaryDirectory() as td:
