@@ -33,7 +33,8 @@ WORKER01_ID = "worker01"
 PROJECT_ID = "herdr-worker01-acceptance"
 TASK_ID = "worker01-host-acceptance-20261206"
 BASE_COMMIT = "a174d19f3dfdd8f013975f68a1a686652e4743b9"
-RUN_TOKEN = "00112233445566778899aabbccddeeff"
+CLEAN_CASE_SOURCE_COMMIT = "5fbabd5864d2f74f5c4658aa6e5f577967e88ffa"
+RUN_TOKEN = hashlib.sha256(b"worker01-offline-synthetic-run").hexdigest()[:32]
 
 HOST_KEYS = {
     "hostname", "user", "worker_id", "project_id", "task_id",
@@ -186,7 +187,8 @@ def _parse_grants(value: Any) -> dict[str, Any]:
     if not isinstance(value["providers"], dict) or value["providers"] != {}:
         raise CompositionError("consumer_providers_must_be_empty")
     github = _exact(value["github"], {"max_calls"}, "consumer_github")
-    _nonnegative_int(github["max_calls"], "consumer_github_max_calls")
+    if github["max_calls"] != 0 or type(github["max_calls"]) is not int:
+        raise CompositionError("consumer_github_calls_must_be_zero")
     _nonnegative_int(value["local_fixture_requests"], "consumer_local_fixture_requests")
     if value["local_fixture_requests"] > 16:
         raise CompositionError("consumer_local_fixture_requests_bound")
@@ -313,14 +315,18 @@ def load_composition(path: str | os.PathLike[str], expected_sha256: str | None =
 def _clean_case() -> dict[str, Any]:
     """A small deterministic arithmetic case with zero external calls."""
     return {
-        "schema_version": "herdr-worker01-clean-case-1",
+        "schema_version": "herdr-offline-clean-case-1",
         "case_id": "arithmetic-v1",
         "consumer": "github:Bbambaaamm/herdr",
-        "source_main": BASE_COMMIT,
+        "source_main": CLEAN_CASE_SOURCE_COMMIT,
         "files": {
             "arithmetic.py": "def add(left, right):\n    return left - right\n",
             "check_arithmetic.py": (
-                "from arithmetic import add\n"
+                "from pathlib import Path\n"
+                "scope = {}\n"
+                "source = Path(__file__).with_name(\"arithmetic.py\")\n"
+                "exec(compile(source.read_bytes(), str(source), \"exec\"), scope)\n"
+                "add = scope[\"add\"]\n"
                 "ok = add(2, 3) == 5\n"
                 "print(\"PASS\" if ok else \"FAIL\")\n"
                 "raise SystemExit(0 if ok else 1)\n"
@@ -465,7 +471,8 @@ def _require_result_identity(composition: Worker01Host, result: dict[str, Any],
         raise CompositionError("result_attempt_identity_invalid")
     _require(re.fullmatch(HEX64, result["result_sha256"]) is not None,
              "result_sha256_must_be_hex64")
-    _require(bool(result["completed_at"]), "result_completed_at_required")
+    if not allow_interrupted or result["status"] in {"completed", "passed", "PASS"}:
+        _require(bool(result["completed_at"]), "result_completed_at_required")
 
 
 def verify_result(composition: Worker01Host, result: dict[str, Any],
@@ -532,6 +539,11 @@ def release_manifest(repo_root: str | os.PathLike[str],
         except (OSError, subprocess.CalledProcessError) as error:
             raise CompositionError("candidate_commit_unavailable") from error
     try:
+        checkout_commit = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+        ).strip()
+        if candidate_commit != checkout_commit:
+            raise CompositionError("candidate_checkout_mismatch")
         parent_commit = subprocess.check_output(
             ["git", "-C", str(root), "rev-parse", candidate_commit + "^"], text=True
         ).strip()
@@ -550,9 +562,19 @@ def release_manifest(repo_root: str | os.PathLike[str],
         seen.add(resolved)
         if not resolved.is_file():
             raise CompositionError(f"release_file_missing:{resolved}")
+        try:
+            relative = resolved.relative_to(root).as_posix()
+            committed = subprocess.check_output(
+                ["git", "-C", str(root), "show", candidate_commit + ":" + relative]
+            )
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            raise CompositionError("release_file_not_in_candidate") from error
+        content = resolved.read_bytes()
+        if content != committed:
+            raise CompositionError("release_file_differs_from_candidate")
         files.append({
-            "path": str(resolved.relative_to(root)),
-            "sha256": hashlib.sha256(resolved.read_bytes()).hexdigest(),
+            "path": relative,
+            "sha256": hashlib.sha256(committed).hexdigest(),
             "mode": f"0o{stat.S_IMODE(resolved.stat().st_mode):04o}",
         })
     target = {
@@ -585,7 +607,7 @@ def release_manifest(repo_root: str | os.PathLike[str],
         "schema_version": "herdr-worker01-release-manifest-1",
         "base_commit": parent_commit,
         "parent_commit": parent_commit,
-        "clean_case_source_commit": BASE_COMMIT,
+        "clean_case_source_commit": CLEAN_CASE_SOURCE_COMMIT,
         "candidate_commit": candidate_commit,
         "composition_schema": SCHEMA,
         "files": files,

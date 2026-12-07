@@ -140,9 +140,9 @@ class Worker01CompositionTest(unittest.TestCase):
             self.assertTrue((output / "case.sha256").is_file())
             self.assertTrue((output / "run.token").is_file())
             case = json.loads((output / "case.json").read_bytes())
-            self.assertEqual(case["schema_version"], "herdr-worker01-clean-case-1")
+            self.assertEqual(case["schema_version"], "herdr-offline-clean-case-1")
             self.assertEqual(case["case_id"], "arithmetic-v1")
-            self.assertEqual(case["source_main"], w.BASE_COMMIT)
+            self.assertEqual(case["source_main"], w.CLEAN_CASE_SOURCE_COMMIT)
             self.assertEqual(case["limits"]["max_external_model_calls"], 0)
             self.assertEqual(case["limits"]["max_external_auth_calls"], 0)
             self.assertEqual(case["limits"]["max_external_github_calls"], 0)
@@ -220,7 +220,7 @@ class Worker01CompositionTest(unittest.TestCase):
         self.assertEqual(manifest["schema_version"], "herdr-worker01-release-manifest-1")
         self.assertEqual(manifest["base_commit"], subprocess.check_output(
             ["git", "-C", str(ROOT), "rev-parse", "HEAD^"], text=True).strip())
-        self.assertEqual(manifest["clean_case_source_commit"], w.BASE_COMMIT)
+        self.assertEqual(manifest["clean_case_source_commit"], w.CLEAN_CASE_SOURCE_COMMIT)
         self.assertEqual(manifest["candidate_commit"], subprocess.check_output(
             ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip())
         paths = [row["path"] for row in manifest["files"]]
@@ -241,6 +241,46 @@ class Worker01CompositionTest(unittest.TestCase):
         self.assertFalse(manifest["credentials_created"])
         self.assertTrue(manifest["checks"])
         self.assertTrue(manifest["rollback"])
+
+
+    def test_clean_case_is_accepted_by_existing_reader_and_isolated_oracle(self) -> None:
+        from runpy import run_path
+        reader = run_path(str(ROOT / "tests/physical/offline_pilot.py"))["read_clean_case"]
+        case = w._clean_case()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            case_path = directory / "case.json"
+            case_path.write_bytes(json.dumps(case, sort_keys=True).encode())
+            self.assertEqual(reader(case_path, hashlib.sha256(case_path.read_bytes()).hexdigest()), case)
+            for name, body in case["files"].items():
+                (directory / name).write_text(body)
+            check = [sys.executable, "-I", "-B", str(directory / case["check"]["script"])]
+            baseline = subprocess.run(check, cwd=directory, capture_output=True, timeout=20)
+            self.assertEqual((baseline.returncode, baseline.stdout), (1, b"FAIL\n"))
+            for name, body in case["edits"].items():
+                (directory / name).write_text(body)
+            fixed = subprocess.run(check, cwd=directory, capture_output=True, timeout=20)
+            self.assertEqual((fixed.returncode, fixed.stdout), (0, b"PASS\n"))
+
+    def test_nonzero_github_grant_and_unfinished_recovery(self) -> None:
+        data = json.loads(composition_bytes())
+        data["host"]["consumer_grants"]["github"]["max_calls"] = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "composition.json"
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(w.CompositionError, "consumer_github_calls_must_be_zero"):
+                w.load_composition(path)
+        interrupted = result(status="interrupted", completed_at="", attempt_id=1, attempts=1)
+        recovered = w.recover_result(load(), interrupted)
+        self.assertEqual(recovered["status"], "interrupted_recovery_required")
+        self.assertFalse(recovered["recovery"]["recovered"])
+
+    def test_release_manifest_rejects_different_commit(self) -> None:
+        parent = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD^"], text=True
+        ).strip()
+        with self.assertRaisesRegex(w.CompositionError, "candidate_checkout_mismatch"):
+            w.release_manifest(ROOT, COMPOSITION, candidate_commit=parent)
 
 
 if __name__ == "__main__":
