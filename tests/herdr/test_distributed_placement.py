@@ -467,9 +467,13 @@ def test_disk_choice_prefers_largest_headroom_and_respects_data_mount(tmp_path):
             "inode_known": True,
         },
     )
-    host = _inventory(disks=disks)
+    host = _inventory(disks=disks, writable_paths=("/data", "/scratch"))
     decision = _select(tmp_path, [host])
     assert decision.selected_disk == "/scratch"
+
+    unprobed = _inventory(disks=disks)
+    decision = _select(tmp_path, [unprobed])
+    assert decision.selected_disk == "/data"
 
     decision = _select(tmp_path, [host], _request(data_mount="/data"))
     assert decision.selected_disk == "/data"

@@ -21,7 +21,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from herdr.distributed_policy import load_distributed_policy  # noqa: E402
+from herdr.distributed_policy import load_distributed_policy_bytes  # noqa: E402
 from herdr.host_inventory import inventory_from_mapping  # noqa: E402
 from herdr.placement import (  # noqa: E402
     DryRunReservationLedger,
@@ -33,9 +33,16 @@ BUNDLE_SCHEMA = "herdr-distributed-inventory-bundle-1"
 DRY_RUN_SCHEMA = "herdr-placement-dry-run-1"
 
 
-def _load_json(path: Path) -> dict[str, Any]:
+def _read_json_bytes(path: Path) -> bytes:
     try:
-        value = json.loads(path.read_bytes())
+        return path.read_bytes()
+    except OSError as error:
+        raise ValueError(f"invalid_json:{path}:{error}") from error
+
+
+def _load_json(raw: bytes, path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(raw)
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"invalid_json:{path}:{error}") from error
     if not isinstance(value, dict):
@@ -44,13 +51,14 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _load_bundle(
+    raw: bytes,
     path: Path,
     policy,
     max_age_seconds: int,
     now_epoch: int,
     expected_policy_sha256: str,
 ) -> tuple[dict, list]:
-    bundle = _load_json(path)
+    bundle = _load_json(raw, path)
     if bundle.get("schema_version") != BUNDLE_SCHEMA:
         raise ValueError("bundle_schema_version_denied")
     collected_at = int(bundle.get("collected_at_epoch", 0))
@@ -138,6 +146,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         output = args.out.resolve()
         protected = {args.inventory.resolve(), args.policy.resolve(), Path(__file__).resolve()}
+        if args.tasks_file is not None:
+            protected.add(args.tasks_file.resolve())
         if output in protected:
             print(
                 json.dumps(
@@ -151,9 +161,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.max_age_seconds < 0:
             raise ValueError("max_age_seconds_must_be_nonnegative")
         policy_bytes = args.policy.read_bytes()
-        policy = load_distributed_policy(args.policy)
+        policy = load_distributed_policy_bytes(policy_bytes)
+        inventory_bytes = _read_json_bytes(args.inventory)
         now_epoch = int(args.now_epoch if args.now_epoch is not None else time.time())
         bundle, hosts = _load_bundle(
+            inventory_bytes,
             args.inventory,
             policy,
             args.max_age_seconds,
@@ -162,7 +174,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         specs = _task_specs(args)
         requests = [PlacementRequest(**spec) for spec in specs]
-        inventory_bytes = args.inventory.read_bytes()
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(json.dumps({"error": str(error)}, sort_keys=True))
         return 2

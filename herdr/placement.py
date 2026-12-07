@@ -191,8 +191,22 @@ def _disk_choice(
             return None, None, None, "insufficient_inodes"
         return disk.mount, headroom, inode_headroom, None
 
+    # A filesystem is eligible only when an approved path on it was probed
+    # writable.  A large unprobed mount is not usable capacity.
+    writable_mounts = {
+        max(
+            (disk.mount for disk in host.disks
+             if path.path == disk.mount or path.path.startswith(disk.mount.rstrip("/") + "/")),
+            key=len,
+            default=None,
+        )
+        for path in host.writable if path.writable
+    }
+    eligible_disks = tuple(disk for disk in host.disks if disk.mount in writable_mounts)
+    if not eligible_disks:
+        return None, None, None, "no_writable_disk"
     best: tuple[tuple[int, str], str, int, int] | None = None
-    for disk in host.disks:
+    for disk in eligible_disks:
         headroom = host.disk_headroom(disk.mount)
         if headroom is None:
             continue
@@ -213,7 +227,7 @@ def _disk_choice(
     if all(
         (headroom := host.disk_headroom(disk.mount)) is None
         or headroom < request.required_disk_bytes
-        for disk in host.disks
+        for disk in eligible_disks
     ):
         return None, None, None, "insufficient_disk"
     return None, None, None, "insufficient_inodes"

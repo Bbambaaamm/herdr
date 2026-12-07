@@ -198,7 +198,18 @@ def load_distributed_policy(
     expected_sha256: str | None = None,
 ) -> DistributedPolicy:
     """Load and validate the operator-reviewed distributed policy."""
-    _raw, value = _load(path, expected_sha256)
+    raw, _value = _load(path, expected_sha256)
+    return load_distributed_policy_bytes(raw)
+
+
+def load_distributed_policy_bytes(raw: bytes) -> DistributedPolicy:
+    """Validate the exact policy bytes already read by a caller."""
+    try:
+        value = json.loads(raw, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PolicyError("policy_json_invalid") from error
+    if not isinstance(value, dict):
+        raise PolicyError("policy_root_must_be_object")
     if set(value) != {
         "schema_version",
         "control_plane_role",

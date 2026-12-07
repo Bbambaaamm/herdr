@@ -125,7 +125,7 @@ def _mount(value: Any, label: str) -> str:
     result = _text(value, label)
     if not result.startswith("/") or ".." in Path(result).parts:
         raise InventoryError(f"{label}_must_be_absolute_without_dotdot")
-    return result
+    return os.path.normpath(result)
 
 
 def _ipv4(value: Any, label: str) -> tuple[str, ...]:
@@ -578,9 +578,13 @@ def inventory_from_mapping(value: Mapping[str, Any]) -> HostInventory:
     for task in active_tasks:
         if task.host_id != host_id:
             raise InventoryError("active_task_host_mismatch")
+        if (task.disk_bytes or task.inodes) and task.disk_mount not in disk_mounts:
+            raise InventoryError("active_task_disk_mount_unknown")
     for reservation in reservations:
         if reservation.host_id != host_id:
             raise InventoryError("reservation_host_mismatch")
+        if (reservation.disk_bytes or reservation.inodes) and reservation.disk_mount not in disk_mounts:
+            raise InventoryError("reservation_disk_mount_unknown")
     network_known = _boolean(data["network_known"], "network_known")
     active_tasks_known = _boolean(data["active_tasks_known"], "active_tasks_known")
     reservations_known = _boolean(data["reservations_known"], "reservations_known")

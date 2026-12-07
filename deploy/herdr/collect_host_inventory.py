@@ -446,10 +446,6 @@ def main(argv: list[str] | None = None) -> int:
     except PolicyError as error:
         print(json.dumps({"error": str(error)}, sort_keys=True))
         return 2
-    all_paths = sorted(
-        {path for host in policy.hosts.values() for path in host.writable_probe_paths}
-    )
-    probe_paths_b64 = _b64_paths(all_paths)
     try:
         probe_source = probe_path.read_text(encoding="utf-8")
     except OSError as error:
@@ -471,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
     hosts: list[HostInventory] = []
     for host_id in sorted(policy.hosts):
         host = policy.hosts[host_id]
+        probe_paths_b64 = _b64_paths(sorted(set(host.writable_probe_paths)))
         target = targets.get(host_id)
         if target is None:
             errors.append({"host_id": host_id, "error": "missing_target"})
@@ -488,7 +485,10 @@ def main(argv: list[str] | None = None) -> int:
         if not result.get("ok"):
             errors.append({"host_id": host_id, "error": str(result.get("error", "collection_failed"))})
             continue
-        raw = result["raw"]
+        raw = result.get("raw")
+        if not isinstance(raw, dict):
+            errors.append({"host_id": host_id, "error": "probe_root_must_be_object"})
+            continue
         if raw.get("hostname") != host.hostname:
             errors.append(
                 {

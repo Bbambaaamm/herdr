@@ -1134,3 +1134,35 @@ def _request() -> dict:
         "required_disk_bytes": 1024,
         "required_inodes": 1,
     }
+
+def test_collector_rejects_non_object_probe_without_crashing(tmp_path, monkeypatch):
+    policy_path = write_policy(tmp_path)
+    output = tmp_path / "bundle.json"
+    monkeypatch.setattr(
+        collector, "_collect_local",
+        lambda *args, **kwargs: {"ok": True, "raw": []},
+    )
+    rc = collector.main([
+        "--policy-file", str(policy_path), "--output", str(output),
+        "--local", "worker", "--now-epoch", str(NOW),
+    ])
+    assert rc == 2
+    bundle = json.loads(output.read_text())
+    assert bundle["collection_errors"] == [
+        {"host_id": "worker", "error": "probe_root_must_be_object"}
+    ]
+
+
+def test_planner_protects_tasks_file_even_with_force(tmp_path):
+    policy_path = write_policy(tmp_path)
+    inventory = _inventory_from_raw(_raw_probe())
+    bundle_path = _write_json(tmp_path / "bundle.json", _bundle(policy_path, [inventory]))
+    tasks_path = _write_json(tmp_path / "tasks.json", [_request()])
+    original = tasks_path.read_bytes()
+    rc = plan_placement.main([
+        "--inventory", str(bundle_path), "--policy", str(policy_path),
+        "--tasks-file", str(tasks_path), "--now-epoch", str(NOW),
+        "--out", str(tasks_path), "--force",
+    ])
+    assert rc == 2
+    assert tasks_path.read_bytes() == original
