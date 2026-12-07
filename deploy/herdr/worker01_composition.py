@@ -544,9 +544,16 @@ def release_manifest(repo_root: str | os.PathLike[str],
         ).strip()
         if candidate_commit != checkout_commit:
             raise CompositionError("candidate_checkout_mismatch")
-        parent_commit = subprocess.check_output(
-            ["git", "-C", str(root), "rev-parse", candidate_commit + "^"], text=True
-        ).strip()
+        commit_header = subprocess.check_output(
+            ["git", "-C", str(root), "cat-file", "-p", candidate_commit],
+            text=True,
+        ).split("\n\n", 1)[0]
+        parents = [line[7:] for line in commit_header.splitlines()
+                   if line.startswith("parent ")]
+        if not parents or any(not re.fullmatch(r"[0-9a-f]{40}", parent)
+                              for parent in parents):
+            raise CompositionError("parent_commit_unavailable")
+        parent_commit = parents[0]
     except (OSError, subprocess.CalledProcessError) as error:
         raise CompositionError("parent_commit_unavailable") from error
     files = []

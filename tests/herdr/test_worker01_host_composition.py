@@ -218,8 +218,12 @@ class Worker01CompositionTest(unittest.TestCase):
     def test_release_manifest_has_exact_candidate_and_target(self) -> None:
         manifest = w.release_manifest(ROOT, COMPOSITION)
         self.assertEqual(manifest["schema_version"], "herdr-worker01-release-manifest-1")
-        self.assertEqual(manifest["base_commit"], subprocess.check_output(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD^"], text=True).strip())
+        header = subprocess.check_output(
+            ["git", "-C", str(ROOT), "cat-file", "-p", "HEAD"], text=True
+        ).split("\n\n", 1)[0]
+        parent = next(line[7:] for line in header.splitlines()
+                      if line.startswith("parent "))
+        self.assertEqual(manifest["base_commit"], parent)
         self.assertEqual(manifest["clean_case_source_commit"], w.CLEAN_CASE_SOURCE_COMMIT)
         self.assertEqual(manifest["candidate_commit"], subprocess.check_output(
             ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip())
@@ -276,11 +280,8 @@ class Worker01CompositionTest(unittest.TestCase):
         self.assertFalse(recovered["recovery"]["recovered"])
 
     def test_release_manifest_rejects_different_commit(self) -> None:
-        parent = subprocess.check_output(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD^"], text=True
-        ).strip()
         with self.assertRaisesRegex(w.CompositionError, "candidate_checkout_mismatch"):
-            w.release_manifest(ROOT, COMPOSITION, candidate_commit=parent)
+            w.release_manifest(ROOT, COMPOSITION, candidate_commit="0" * 40)
 
 
 if __name__ == "__main__":
