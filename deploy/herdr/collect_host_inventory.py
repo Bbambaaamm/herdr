@@ -177,7 +177,9 @@ def _collect_ssh(
 
 
 def _reservation_int(entry: dict[str, Any], key: str) -> int:
-    value = entry.get(key, 0)
+    if key not in entry or entry[key] is None:
+        raise ValueError(f"{key}_missing")
+    value = entry[key]
     if type(value) is not int or value < 0:
         raise ValueError(f"{key}_must_be_a_nonnegative_integer")
     return value

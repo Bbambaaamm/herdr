@@ -549,6 +549,56 @@ def test_build_demand_rejects_noninteger_admission_values(tmp_path):
     assert demand["reservations_known"] is False
 
 
+def test_build_demand_rejects_missing_reservation_counters(tmp_path):
+    admission = _write_json(
+        tmp_path / "admission.json",
+        {
+            "entries": [
+                {
+                    "reservation_id": "r1",
+                    "host_id": "worker",
+                    "mount": "/data",
+                }
+            ]
+        },
+    )
+    demand = collector._build_demand(
+        None,
+        admission,
+        NOW,
+        policy=load_distributed_policy(write_policy(tmp_path)),
+    )
+    assert demand["source"]["admission_error"] == "admission_entries_invalid"
+    assert demand["reservations_known"] is False
+
+
+def test_build_demand_accepts_explicit_zero_reservation_counters(tmp_path):
+    admission = _write_json(
+        tmp_path / "admission.json",
+        {
+            "entries": [
+                {
+                    "reservation_id": "r1",
+                    "host_id": "worker",
+                    "mount": "/data",
+                    "cpu_cores": 0,
+                    "memory_bytes": 0,
+                    "disk_bytes": 0,
+                    "inodes": 0,
+                }
+            ]
+        },
+    )
+    demand = collector._build_demand(
+        None,
+        admission,
+        NOW,
+        policy=load_distributed_policy(write_policy(tmp_path)),
+    )
+    assert demand["source"].get("admission_error") is None
+    assert demand["reservations_known"] is True
+
+
 def test_host_probe_rejects_empty_probe_paths(capsys):
     encoded = base64.b64encode(b"[]").decode("ascii")
     assert host_probe.main(["--probe-paths", encoded]) == 2
