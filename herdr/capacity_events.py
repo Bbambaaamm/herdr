@@ -121,6 +121,7 @@ def _sample(policy, raw, receipt, *, now, build=None, attestation=None):
     raw_hash = hashlib.sha256(raw).hexdigest()
     facts = dict(row.facts)
     refs = row.evidence_sha256
+    attestor = _attestor_policy(policy)
     if receipt is not None:
         fields = {"schema_version", "method", "filesystem", "server", "consumer", "project",
                   "event_at", "source_sha256", "available_bytes", "required_bytes"}
@@ -132,6 +133,12 @@ def _sample(policy, raw, receipt, *, now, build=None, attestation=None):
             "available_bytes": facts["available_bytes"],
             "required_bytes": facts["required_bytes"],
         } and type(data["event_at"]) is int, "capacity receipt identity or digest mismatch")
+        # A receipt is evidence of the exact threshold under which it was
+        # issued.  Replay/record boundaries may apply a stricter host policy;
+        # a receipt issued under the old threshold must not be trusted under
+        # the new one.
+        require(int(data["required_bytes"]) == attestor.floor + attestor.start_guard,
+                "capacity receipt threshold mismatch")
         receipt = canonical(data)
         refs = (*refs, digest(data))
     if attestation is not None:

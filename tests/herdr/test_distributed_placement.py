@@ -994,3 +994,26 @@ def test_placement_engine_rejects_direct_policy_hash_mismatch(tmp_path: Path) ->
     )
     assert ledger_decision.status is PlacementStatus.BLOCKED
     assert "host_policy_hash_mismatch" in ledger_decision.blocked_hosts[0].reasons
+
+
+def test_placement_engine_enforces_configured_host_roles_without_policy_hash(tmp_path: Path) -> None:
+    # The inventory is an unpinned snapshot (policy_sha256=None).  It must not
+    # authorize execution/test work that the configured host policy rejects.
+    host = _inventory("worker", roles=("execution",), allowed_task_kinds=("test",))
+    decision = _select(
+        tmp_path,
+        [host],
+        policy_hosts={
+            "worker": _host_config(
+                "worker",
+                roles=("orchestration",),
+                allowed_task_kinds=("control_plane",),
+            )
+        },
+    )
+    assert decision.status is PlacementStatus.BLOCKED
+    reasons = decision.blocked_hosts[0].reasons
+    assert "host_policy_role_mismatch" in reasons
+    assert "host_policy_task_kind_mismatch" in reasons
+    assert "task_kind_not_allowed" in reasons
+    assert "role_not_allowed" in reasons

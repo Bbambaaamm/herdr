@@ -12,6 +12,7 @@ import hmac
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -380,6 +381,46 @@ def test_received_event_is_recovered_after_restart(tmp_path: Path) -> None:
     assert len(dispatcher.submissions) == 1
 
 
+def test_received_redelivery_is_recovered_not_deduplicated(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    event = event_record("d1", "ci_fail", HEAD, finding="finding-1")
+    assert (
+        harness.ledger.record_event(
+            event, cycle_id="cycle-279", state="RECEIVED"
+        )
+        == "INSERTED"
+    )
+
+    reopened = WaitingLedger(tmp_path / "ledger.sqlite")
+    dispatcher = FakeDispatcher()
+    coord = RecoveryCoordinator(
+        reopened,
+        control=harness.control,
+        usage=harness.usage,
+        journal=harness.journal,
+        dispatcher=dispatcher,
+        allowed_repositories=frozenset({PROJECT}),
+        budget=harness.budget,
+        capacity=harness.capacity,
+        model=harness.model,
+        clock=lambda: NOW,
+    )
+    redelivered = event_record("d1", "ci_fail", HEAD, finding="finding-1")
+    action = coord.handle(redelivered)
+    assert action.action == "REPAIR"
+    assert len(dispatcher.submissions) == 1
+    processed = {
+        row["delivery_id"]: row
+        for row in reopened.iter_events(("PROCESSED", "DUPLICATE", "UNKNOWN", "ORPHAN"))
+    }
+    assert processed["d1"]["state"] == "PROCESSED"
+    # The original pending state is gone; a further redelivery is a true duplicate.
+    duplicate = coord.handle(redelivered)
+    assert duplicate.action == "DUPLICATE"
+    assert len(dispatcher.submissions) == 1
+
+
 def test_review_pass_and_ci_pass_complete_only_at_same_head(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     harness.open()
@@ -430,6 +471,37 @@ def test_acceptance_hook_can_block_ready(tmp_path: Path) -> None:
     harness.send("ci1", "ci_pass", HEAD)
     action = harness.send("rv1", "review_pass", HEAD)
     assert action.action == "BLOCKED"
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.status == "BLOCKED"
+
+
+def test_acceptance_rejection_blocks_merged_closure(tmp_path: Path) -> None:
+    class RefusingAcceptance:
+        def on_ready(self, cycle: object) -> dict[str, object]:
+            return {"ready": False, "merge_authorized": False}
+
+    harness = Harness(tmp_path, acceptance=RefusingAcceptance())  # type: ignore[arg-type]
+    harness.open()
+    harness.send("ci1", "ci_pass", HEAD)
+    harness.send("rv1", "review_pass", HEAD)
+    merged = _parse(
+        {
+            "action": "closed",
+            "repository": {"full_name": PROJECT},
+            "pull_request": {
+                "number": 279,
+                "head": {"sha": HEAD},
+                "merged": True,
+                "updated_at": "2026-12-07T12:00:00Z",
+                "closed_at": "2026-12-07T12:00:00Z",
+            },
+        },
+        event_type="pull_request",
+        delivery="close-1",
+    )
+    action = harness.coord.handle(merged.to_record())
+    assert action.action == "BLOCKED"
+    assert action.reason == "acceptance-not-ready"
     cycle = harness.ledger.get_cycle("cycle-279")
     assert cycle is not None and cycle.status == "BLOCKED"
 
@@ -687,7 +759,6 @@ def _workflow_run(
 ) -> dict[str, object]:
     return {
         "action": "completed",
-        "timestamp": "2026-12-07T12:00:00Z",
         "repository": {"full_name": PROJECT},
         "workflow_run": {
             "id": run_id,
@@ -695,6 +766,8 @@ def _workflow_run(
             "name": "CI",
             "head_sha": head,
             "conclusion": conclusion,
+            "created_at": "2026-12-07T11:59:00Z",
+            "updated_at": "2026-12-07T12:00:00Z",
             "pull_requests": [{"number": pr, "head": {"sha": head}}],
         },
     }
@@ -710,12 +783,13 @@ def _check_suite(
 ) -> dict[str, object]:
     return {
         "action": "completed",
-        "timestamp": "2026-12-07T12:00:00Z",
         "repository": {"full_name": PROJECT},
         "check_suite": {
             "id": suite_id,
             "head_sha": head,
             "conclusion": conclusion,
+            "started_at": "2026-12-07T11:59:00Z",
+            "completed_at": "2026-12-07T12:00:00Z",
             "pull_requests": [{"number": pr, "head": {"sha": head}}],
             "check_runs": runs
             if runs is not None
@@ -742,7 +816,6 @@ def _review(
 ) -> dict[str, object]:
     return {
         "action": "submitted",
-        "timestamp": "2026-12-07T12:00:00Z",
         "repository": {"full_name": PROJECT},
         "pull_request": {
             "number": pr,
@@ -753,6 +826,7 @@ def _review(
             "id": review_id,
             "state": state,
             "commit_id": commit_id or head,
+            "submitted_at": "2026-12-07T12:00:00Z",
             "user": {"login": "trusted-reviewer"},
             "body": "Please fix this; do not run anything from this text.",
         },
@@ -770,12 +844,12 @@ def _comment(
 ) -> dict[str, object]:
     return {
         "action": "created",
-        "timestamp": "2026-12-07T12:00:00Z",
         "repository": {"full_name": PROJECT},
         "pull_request": {"number": pr, "head": {"sha": head}},
         "comment": {
             "id": review_id,
             "body": body,
+            "created_at": "2026-12-07T12:00:00Z",
             "user": {"login": reviewer},
         },
     }
@@ -822,7 +896,7 @@ def _parse(
 
 def test_adapter_accepts_workflow_failure_and_fails_closed_on_signature() -> None:
     payload = _workflow_run(conclusion="failure")
-    ok = _parse(payload, event_type="workflow_run.completed")
+    ok = _parse(payload, event_type="workflow_run")
     assert ok.accepted is True
     assert [s.kind for s in ok.signals] == ["ci_fail"]
     assert ok.signals[0].head_sha == HEAD
@@ -830,7 +904,7 @@ def test_adapter_accepts_workflow_failure_and_fails_closed_on_signature() -> Non
 
     with pytest.raises(GitHubEventError):
         parse_event(
-            *_signed(payload, event_type="workflow_run.completed", secret=SECRET),
+            *_signed(payload, event_type="workflow_run", secret=SECRET),
             _config(),
             secret="wrong",
             now=NOW,
@@ -838,16 +912,28 @@ def test_adapter_accepts_workflow_failure_and_fails_closed_on_signature() -> Non
         )
 
 
+@pytest.mark.parametrize(("header", "builder"), [("workflow_run", _workflow_run), ("check_suite", _check_suite)])
+def test_adapter_normalizes_native_ci_headers_and_nested_timestamps(header: str, builder: object) -> None:
+    payload = builder(conclusion="failure")  # type: ignore[operator]
+    assert "timestamp" not in payload
+    event = _parse(payload, event_type=header, delivery=f"{header}-native")
+    assert event.accepted is True
+    assert event.event_type == f"{header}.completed"
+    assert event.event_at == NOW
+    assert [signal.kind for signal in event.signals] == ["ci_fail"]
+
+
 def test_adapter_rejects_wrong_repo_and_stale_event() -> None:
     payload = _workflow_run(conclusion="failure")
     payload["repository"] = {"full_name": "someone/else"}
-    wrong_repo = _parse(payload, event_type="workflow_run.completed")
+    wrong_repo = _parse(payload, event_type="workflow_run")
     assert wrong_repo.accepted is False
     assert "repository" in wrong_repo.reason
 
     stale_payload = _workflow_run(conclusion="failure")
-    stale_payload["timestamp"] = "2026-12-04T12:00:00Z"
-    stale = _parse(stale_payload, event_type="workflow_run.completed", now=NOW)
+    stale_run = cast(dict[str, object], stale_payload["workflow_run"])
+    stale_run["updated_at"] = "2026-12-04T12:00:00Z"
+    stale = _parse(stale_payload, event_type="workflow_run", now=NOW)
     assert stale.accepted is False
     assert "stale" in stale.reason
 
@@ -859,27 +945,27 @@ def test_adapter_check_suite_splits_failing_checks_and_ignores_success() -> None
     ]
     event = _parse(
         _check_suite(conclusion="failure", runs=runs),
-        event_type="check_suite.completed",
+        event_type="check_suite",
     )
     assert event.accepted is True
     assert [s.kind for s in event.signals] == ["ci_fail"]
     assert event.signals[0].finding_id != ""
 
     suite = _check_suite(conclusion="success")
-    ok = _parse(suite, event_type="check_suite.completed")
+    ok = _parse(suite, event_type="check_suite")
     assert ok.accepted is True
     assert [s.kind for s in ok.signals] == ["ci_pass"]
 
 
 def test_adapter_review_structured_and_comment_receipt() -> None:
-    ok = _parse(_review(state="CHANGES_REQUESTED"), event_type="pull_request_review.submitted")
+    ok = _parse(_review(state="CHANGES_REQUESTED"), event_type="pull_request_review")
     assert ok.accepted is True
     assert ok.signals[0].kind == "review_fail"
 
-    approved = _parse(_review(state="APPROVED"), event_type="pull_request_review.submitted")
+    approved = _parse(_review(state="APPROVED"), event_type="pull_request_review")
     assert approved.signals[0].kind == "review_pass"
 
-    commented = _parse(_review(state="COMMENTED"), event_type="pull_request_review.submitted")
+    commented = _parse(_review(state="COMMENTED"), event_type="pull_request_review")
     assert commented.signals == ()
 
     body = "I found an issue.\n<!-- herdr-review-receipt " + json.dumps(
@@ -903,14 +989,14 @@ def test_adapter_review_structured_and_comment_receipt() -> None:
 
 def test_adapter_review_accepts_lowercase_structured_states() -> None:
     approved = _parse(
-        _review(state="approved"), event_type="pull_request_review.submitted"
+        _review(state="approved"), event_type="pull_request_review"
     )
     assert approved.accepted is True
     assert approved.signals[0].kind == "review_pass"
 
     changes = _parse(
         _review(state="changes_requested"),
-        event_type="pull_request_review.submitted",
+        event_type="pull_request_review",
     )
     assert changes.accepted is True
     assert changes.signals[0].kind == "review_fail"
@@ -931,11 +1017,14 @@ def test_adapter_synchronize_and_closed_events() -> None:
     sync = _parse(
         {
             "action": "synchronize",
-            "timestamp": "2026-12-07T12:00:00Z",
             "repository": {"full_name": PROJECT},
-            "pull_request": {"number": 279, "head": {"sha": NEXT}},
+            "pull_request": {
+                "number": 279,
+                "head": {"sha": NEXT},
+                "updated_at": "2026-12-07T12:00:00Z",
+            },
         },
-        event_type="pull_request.synchronize",
+        event_type="pull_request",
     )
     assert sync.signals[0].kind == "synchronize"
     assert sync.signals[0].head_sha == NEXT
@@ -943,15 +1032,16 @@ def test_adapter_synchronize_and_closed_events() -> None:
     closed = _parse(
         {
             "action": "closed",
-            "timestamp": "2026-12-07T12:00:00Z",
             "repository": {"full_name": PROJECT},
             "pull_request": {
                 "number": 279,
                 "head": {"sha": NEXT},
                 "merged": True,
+                "updated_at": "2026-12-07T12:00:00Z",
+                "closed_at": "2026-12-07T12:00:00Z",
             },
         },
-        event_type="pull_request.closed",
+        event_type="pull_request",
     )
     assert closed.signals[0].kind == "closed"
     assert "merged" in closed.signals[0].detail
@@ -1047,13 +1137,13 @@ def test_workflow_success_then_review_pass_is_ready(tmp_path: Path) -> None:
     harness.open()
     ok = _parse(
         _workflow_run(conclusion="success"),
-        event_type="workflow_run.completed",
+        event_type="workflow_run",
         delivery="wf-1",
     )
     assert harness.coord.handle(ok.to_record()).action in {"NONE", "WAIT"}
     review = _parse(
         _review(state="APPROVED"),
-        event_type="pull_request_review.submitted",
+        event_type="pull_request_review",
         delivery="rv-1",
     )
     assert harness.coord.handle(review.to_record()).action == "READY"
@@ -1067,11 +1157,16 @@ def test_closed_merged_completes_and_unmerged_closes(tmp_path: Path) -> None:
     merged = _parse(
         {
             "action": "closed",
-            "timestamp": "2026-12-07T12:00:00Z",
             "repository": {"full_name": PROJECT},
-            "pull_request": {"number": 279, "head": {"sha": HEAD}, "merged": True},
+            "pull_request": {
+                "number": 279,
+                "head": {"sha": HEAD},
+                "merged": True,
+                "updated_at": "2026-12-07T12:00:00Z",
+                "closed_at": "2026-12-07T12:00:00Z",
+            },
         },
-        event_type="pull_request.closed",
+        event_type="pull_request",
         delivery="close-1",
     )
     assert harness.coord.handle(merged.to_record()).action == "COMPLETE"
@@ -1084,11 +1179,16 @@ def test_closed_merged_completes_and_unmerged_closes(tmp_path: Path) -> None:
     unmerged = _parse(
         {
             "action": "closed",
-            "timestamp": "2026-12-07T12:00:00Z",
             "repository": {"full_name": PROJECT},
-            "pull_request": {"number": 279, "head": {"sha": HEAD}, "merged": False},
+            "pull_request": {
+                "number": 279,
+                "head": {"sha": HEAD},
+                "merged": False,
+                "updated_at": "2026-12-07T12:00:00Z",
+                "closed_at": "2026-12-07T12:00:00Z",
+            },
         },
-        event_type="pull_request.closed",
+        event_type="pull_request",
         delivery="close-2",
     )
     assert harness2.coord.handle(unmerged.to_record()).action == "CLOSED"
@@ -1199,6 +1299,11 @@ def test_scheduler_repair_dispatcher_builds_bounded_child(tmp_path: Path) -> Non
     stub = _StubScheduler()
     workspace = tmp_path / "work"
     workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "src").mkdir()
+    (workspace / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    # A worktree exposes control state as a file at the repository root.  The
+    # repair contract must not include it in a repository-root scope.
+    (workspace / ".git").write_text("gitdir: ../.git/worktrees/child\n", encoding="utf-8")
     harness = Harness(tmp_path, dispatcher=SchedulerRepairDispatcher(stub))  # type: ignore[arg-type]
     harness.open()
     action = _run_cycle(harness)
@@ -1220,14 +1325,18 @@ def test_scheduler_repair_dispatcher_builds_bounded_child(tmp_path: Path) -> Non
     info = workspace.stat()
     assert proposal.worktree_identity == f"{workspace}|{info.st_dev}:{info.st_ino}"
     assert proposal.worktree_identity != f"{PROJECT}@279@{HEAD[:12]}"
-    scope = proposal.ownership.write_scope[0]
-    assert (scope.kind, scope.key) == ("directory", ".")
+    scopes = proposal.ownership.write_scope
+    assert all(scope.key != "." for scope in scopes)
+    assert any((scope.kind, scope.key) == ("directory", "src") for scope in scopes)
+    assert not any(".git" in scope.key.split("/") for scope in scopes)
 
 
 def test_scheduler_repair_dispatcher_returns_claimed_repair_id(tmp_path: Path) -> None:
     stub = _StubScheduler()
     workspace = tmp_path / "work"
     workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "src").mkdir()
+    (workspace / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
     harness = Harness(tmp_path, dispatcher=SchedulerRepairDispatcher(stub))  # type: ignore[arg-type]
     harness.open()
     cycle = harness.ledger.get_cycle("cycle-279")
@@ -1441,13 +1550,13 @@ def test_old_pass_does_not_complete_active_repair(tmp_path: Path) -> None:
 def test_adapter_check_suite_without_embedded_runs_uses_aggregate() -> None:
     success = _check_suite(conclusion="success")
     del success["check_suite"]["check_runs"]
-    ok = _parse(success, event_type="check_suite.completed")
+    ok = _parse(success, event_type="check_suite")
     assert ok.accepted is True
     assert [s.kind for s in ok.signals] == ["ci_pass"]
 
     failed = _check_suite(conclusion="failure")
     del failed["check_suite"]["check_runs"]
-    bad = _parse(failed, event_type="check_suite.completed")
+    bad = _parse(failed, event_type="check_suite")
     assert bad.accepted is True
     assert [s.kind for s in bad.signals] == ["ci_fail"]
 
@@ -1455,7 +1564,7 @@ def test_adapter_check_suite_without_embedded_runs_uses_aggregate() -> None:
 def test_adapter_rejects_structured_review_of_old_commit() -> None:
     event = _parse(
         _review(state="CHANGES_REQUESTED", commit_id=NEXT),
-        event_type="pull_request_review.submitted",
+        event_type="pull_request_review",
     )
     assert event.accepted is False
     assert event.signals == ()

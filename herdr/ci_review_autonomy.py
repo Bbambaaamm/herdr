@@ -307,6 +307,40 @@ class _DefaultModel:
         return True, "ok"
 
 
+def repair_write_scopes(workspace: str) -> tuple[WriteScope, ...]:
+    """Declare finite, deterministic repair scopes excluding control paths.
+
+    The launch validator rejects a repository-root scope because it would
+    require mounting ``.git``/herdr control state.  Listing the workspace's
+    top-level regular files/directories (excluding control paths) keeps the
+    repair writable while leaving every control path outside the ownership
+    contract.
+    """
+    root = Path(workspace)
+    try:
+        entries = sorted(root.iterdir(), key=lambda path: path.name)
+    except OSError as exc:
+        raise RepairSubmitError("worktree-unavailable") from exc
+    scopes: list[WriteScope] = []
+    for entry in entries:
+        if entry.name in {".git", ".herdr"} or entry.name.startswith(".herdr-"):
+            continue
+        if entry.is_symlink():
+            continue
+        if entry.is_dir():
+            kind = "directory"
+        elif entry.is_file():
+            kind = "file"
+        else:
+            continue
+        scopes.append(WriteScope(kind, entry.name))
+    if not scopes:
+        raise RepairSubmitError("no-repair-scopes")
+    if len(scopes) > 64:
+        raise RepairSubmitError("repair-scope-bound")
+    return tuple(scopes)
+
+
 class SchedulerRepairDispatcher:
     """Submit a bounded repair child on the existing scheduler path.
 
@@ -368,7 +402,7 @@ class SchedulerRepairDispatcher:
         if not child_permissions:
             raise RepairSubmitError("no-permitted-repair-permissions")
         ownership = ChildOwnership(
-            write_scope=(WriteScope("directory", "."),),
+            write_scope=repair_write_scopes(str(cycle.workspace)),
             decision_scope=(),
             hard_dependencies=(),
             shared_dependencies=(),
@@ -1222,6 +1256,26 @@ class RecoveryCoordinator:
                 )
                 return CycleAction(cycle_id="", action="ORPHAN", reason="no-cycle-for-pr")
             if self.ledger._event_seen(delivery):  # type: ignore[attr-defined]
+                # Preserve an original pending state. A redelivery must not turn a
+                # RECEIVED event into DUPLICATE before its stored payload has been
+                # replayed; recovery must go through the authoritative path.
+                pending = next(
+                    (
+                        row
+                        for row in self.ledger.iter_events(("RECEIVED",))
+                        if row["delivery_id"] == delivery
+                    ),
+                    None,
+                )
+                if pending is not None:
+                    actions = self._replay_received_events()
+                    action = next(
+                        (item for item in actions if item.cycle_id == str(pending["cycle_id"])),
+                        actions[-1]
+                        if actions
+                        else CycleAction(cycle.cycle_id, "WAIT", "recovered", cycle=cycle),
+                    )
+                    return action
                 self.ledger.finalize_event(delivery, "DUPLICATE", "already-processed")
                 return CycleAction(cycle.cycle_id, "DUPLICATE", "delivery-id-already-seen", cycle=cycle)
             inserted = self.ledger.record_event(
@@ -1362,12 +1416,18 @@ class RecoveryCoordinator:
                         cycle=cycle,
                     )
                 if self._is_ready(cycle):
+                    ok, accepted, reason = self._acceptance(cycle)
+                    if not ok:
+                        self.ledger.mark_blocked(cycle.cycle_id, reason)
+                        return CycleAction(cycle.cycle_id, "BLOCKED", reason, cycle=cycle)
+                    payload = self._ready_payload(cycle)
+                    payload.update(accepted or {})
                     self.ledger.set_status(cycle.cycle_id, "COMPLETE", reason="merged-ready")
                     self.ledger.mark_handoff(
                         cycle.cycle_id,
                         "READY",
                         cycle.head_sha,
-                        self._ready_payload(cycle),
+                        payload,
                     )
                     return CycleAction(cycle.cycle_id, "COMPLETE", "merged-ready", cycle=cycle)
             if merged:
@@ -1624,28 +1684,28 @@ class RecoveryCoordinator:
             event_revision=signal.event_revision,
         )
 
+    def _acceptance(self, cycle: Cycle) -> tuple[bool, dict[str, object] | None, str]:
+        """Return the authoritative AcceptanceHook decision for the current cycle."""
+        try:
+            accepted = self.acceptance.on_ready(cycle)
+        except Exception as exc:  # noqa: BLE001 - acceptance must fail closed
+            return False, None, f"acceptance-failed:{type(exc).__name__}"
+        if not isinstance(accepted, Mapping) or accepted.get("ready") is False:
+            return False, None, "acceptance-not-ready"
+        return True, dict(accepted), ""
+
     def _evaluate(self, cycle: Cycle) -> CycleAction:
         if cycle.status in _TERM:
             return CycleAction(cycle.cycle_id, "NOOP", "terminal", cycle=cycle)
         if cycle.active_repair_id is not None:
             return CycleAction(cycle.cycle_id, "REPAIRING", "active-repair", cycle=cycle)
         if cycle.ci_state == "PASSED" and cycle.review_state == "PASSED" and cycle.ci_head == cycle.review_head == cycle.head_sha:
-            try:
-                accepted = self.acceptance.on_ready(cycle)
-            except Exception as exc:  # noqa: BLE001 - acceptance must fail closed
-                self.ledger.mark_blocked(
-                    cycle.cycle_id, f"acceptance-failed:{type(exc).__name__}"
-                )
-                return CycleAction(
-                    cycle.cycle_id, "BLOCKED", "acceptance-failed", cycle=cycle
-                )
-            if not isinstance(accepted, Mapping) or accepted.get("ready") is False:
-                self.ledger.mark_blocked(cycle.cycle_id, "acceptance-not-ready")
-                return CycleAction(
-                    cycle.cycle_id, "BLOCKED", "acceptance-not-ready", cycle=cycle
-                )
+            ok, accepted, reason = self._acceptance(cycle)
+            if not ok:
+                self.ledger.mark_blocked(cycle.cycle_id, reason)
+                return CycleAction(cycle.cycle_id, "BLOCKED", reason, cycle=cycle)
             payload = self._ready_payload(cycle)
-            payload.update(dict(accepted))
+            payload.update(accepted or {})
             self.ledger.set_status(cycle.cycle_id, "READY", reason="ci-and-review-passed")
             self.ledger.mark_handoff(
                 cycle.cycle_id,

@@ -157,6 +157,28 @@ def test_fold_usability_capped_at_canonical_attestation_age():
     assert result["task_proposal"] is None
 
 
+def test_replay_rejects_receipt_issued_under_old_capacity_floor() -> None:
+    # A receipt is valid only under the exact threshold it was issued under.
+    # Replay with a stricter host policy must fail closed instead of reusing
+    # the old required_bytes as the new admission threshold.
+    raw = report(available=FLOOR - 1)
+    old_receipt = receipt(raw)
+    high_policy = bridge.CapacityPolicy(
+        POLICY.server,
+        POLICY.scope,
+        attestor=capacity_attestor.AttestorPolicy(
+            POLICY.server,
+            POLICY.scope,
+            expected_device=DEVICE,
+            expected_inode=INODE,
+            floor=FLOOR + 1024,
+            start_guard=GUARD,
+        ),
+    )
+    with pytest.raises((EvidenceError, ValueError), match="threshold"):
+        bridge._sample(high_policy, raw, old_receipt, now=NOW)
+
+
 def test_record_host_observation_capped_at_canonical_attestation_age(tmp_path, monkeypatch):
     store = EvidenceStore(tmp_path)
     at = NOW - capacity_attestor.MAX_ATTESTATION_AGE - 1

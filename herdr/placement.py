@@ -263,17 +263,38 @@ def _host_blockers(
         for item in host.active_tasks + host.reservations
     ):
         reasons.append("filesystem_identity_unknown")
-    if policy.host(host.host_id) is None:
+    host_config = policy.host(host.host_id)
+    if host_config is None:
         reasons.append("host_policy_missing")
-    if request.task_kind not in host.allowed_task_kinds:
-        reasons.append("task_kind_not_allowed")
-    if not set(task_kind.allowed_roles) & set(host.roles):
-        reasons.append("role_not_allowed")
-    if (
-        not policy.allow_control_plane_execution
-        and policy.control_plane_role in host.roles
-    ):
-        reasons.append("control_plane_not_for_execution")
+        if request.task_kind not in host.allowed_task_kinds:
+            reasons.append("task_kind_not_allowed")
+        if not set(task_kind.allowed_roles) & set(host.roles):
+            reasons.append("role_not_allowed")
+        if (
+            not policy.allow_control_plane_execution
+            and policy.control_plane_role in host.roles
+        ):
+            reasons.append("control_plane_not_for_execution")
+    else:
+        # The inventory is a separate snapshot.  When it does not carry a
+        # binding policy hash, the engine still must not let inventory roles,
+        # allowed task kinds, or planning reserve authorize work that the
+        # configured host policy does not allow.
+        if set(host.roles) != set(host_config.roles):
+            reasons.append("host_policy_role_mismatch")
+        if set(host.allowed_task_kinds) != set(host_config.allowed_task_kinds):
+            reasons.append("host_policy_task_kind_mismatch")
+        if host.planning_reserve_bytes != host_config.planning_reserve_bytes:
+            reasons.append("host_policy_planning_reserve_mismatch")
+        if request.task_kind not in host_config.allowed_task_kinds:
+            reasons.append("task_kind_not_allowed")
+        if not set(task_kind.allowed_roles) & set(host_config.roles):
+            reasons.append("role_not_allowed")
+        if (
+            not policy.allow_control_plane_execution
+            and policy.control_plane_role in host_config.roles
+        ):
+            reasons.append("control_plane_not_for_execution")
     for path in task_kind.required_writable_paths:
         if not host.is_writable(path):
             reasons.append(f"writable_storage_unavailable:{path}")

@@ -214,21 +214,37 @@ def _iso_to_epoch(value: Any) -> int | None:
 
 
 def _event_at(payload: Mapping[str, Any], event_type: str) -> int | None:
-    candidates: list[Any] = [payload.get("timestamp")]
-    if event_type == "pull_request_review.submitted":
-        candidates.append((payload.get("review") or {}).get("submitted_at"))
+    """Read the authoritative nested event/observation/completion timestamp.
+
+    GitHub webhooks do not carry a top-level ``timestamp``; the CI events put
+    their completion/observation time in the nested object.  Reading that
+    nested value keeps real webhook payloads and the freshness gate aligned,
+    even when a caller supplies a stale or synthetic top-level field.
+    """
+    candidates: list[Any] = []
+    if event_type == "workflow_run.completed":
+        run = payload.get("workflow_run")
+        if isinstance(run, Mapping):
+            candidates.append(run.get("updated_at"))
+            candidates.append(run.get("created_at"))
+    elif event_type == "check_suite.completed":
+        suite = payload.get("check_suite")
+        if isinstance(suite, Mapping):
+            candidates.append(suite.get("completed_at"))
+            candidates.append(suite.get("started_at"))
+    elif event_type == "pull_request_review.submitted":
+        review = payload.get("review")
+        if isinstance(review, Mapping):
+            candidates.append(review.get("submitted_at"))
     elif event_type in {"pull_request_review_comment", "issue_comment"}:
-        candidates.append((payload.get("comment") or {}).get("created_at"))
+        comment = payload.get("comment")
+        if isinstance(comment, Mapping):
+            candidates.append(comment.get("created_at"))
     elif event_type in {"pull_request.synchronize", "pull_request.closed"}:
-        candidates.append((payload.get("pull_request") or {}).get("updated_at"))
-        candidates.append((payload.get("pull_request") or {}).get("closed_at"))
-    else:
-        for key in ("created_at", "updated_at", "head_commit", "committed_at"):
-            value = payload.get(key)
-            if type(value) is dict:
-                candidates.append(value.get("date"))
-            else:
-                candidates.append(value)
+        pull_request = payload.get("pull_request")
+        if isinstance(pull_request, Mapping):
+            candidates.append(pull_request.get("updated_at"))
+            candidates.append(pull_request.get("closed_at"))
     for candidate in candidates:
         parsed = _iso_to_epoch(candidate)
         if parsed is not None:
@@ -444,6 +460,27 @@ def _comment_signals(payload: Mapping[str, Any], *, event_type: str, repo: str,
     ),)
 
 
+_NATIVE_EVENT_ACTIONS = {
+    ("workflow_run", "completed"): "workflow_run.completed",
+    ("check_suite", "completed"): "check_suite.completed",
+    ("pull_request_review", "submitted"): "pull_request_review.submitted",
+    ("pull_request", "synchronize"): "pull_request.synchronize",
+    ("pull_request", "closed"): "pull_request.closed",
+}
+
+
+def _normalize_event(event_type: str, action: str) -> str | None:
+    """Normalize a native GitHub event/action pair before support checks.
+
+    GitHub sends the activity name and action separately.  The integration's
+    durable event vocabulary is the dotted internal form; native headers must
+    be mapped before dispatch, not treated as opaque unknown names.
+    """
+    if event_type in _SUPPORTED:
+        return event_type
+    return _NATIVE_EVENT_ACTIONS.get((event_type, action))
+
+
 def parse_event(
     raw: bytes,
     headers: Mapping[str, str],
@@ -466,14 +503,6 @@ def parse_event(
     event_type = headers.get("X-GitHub-Event")
     if delivery_id is not None and _DELIVERY.fullmatch(delivery_id) is None:
         raise GitHubEventError("invalid delivery id")
-    if event_type is not None and event_type not in _SUPPORTED:
-        # Still a valid transport event, but not this integration's business.
-        return GitHubEvent(
-            delivery_id=delivery_id or "", event_type=event_type or "",
-            action="", repository="", pr=None, head_sha=None, event_at=now,
-            received_at=received_at if received_at is not None else now,
-            accepted=False, reason="unsupported_event", payload={},
-        )
     if type(delivery_id) is not str or delivery_id == "":
         raise GitHubEventError("missing delivery id")
     if type(event_type) is not str:
@@ -487,6 +516,23 @@ def parse_event(
 
     raw_action = payload.get("action")
     action = raw_action if type(raw_action) is str else ""
+    normalized_event_type = _normalize_event(event_type, action)
+    if normalized_event_type is None:
+        # A well-formed transport event, but not this integration's business.
+        return GitHubEvent(
+            delivery_id=delivery_id,
+            event_type=event_type,
+            action=action,
+            repository="",
+            pr=None,
+            head_sha=None,
+            event_at=now,
+            received_at=received_at if received_at is not None else now,
+            accepted=False,
+            reason="unsupported_event",
+            payload=payload,
+        )
+    event_type = normalized_event_type
 
     repository_obj = payload.get("repository")
     repository = repository_obj.get("full_name") if isinstance(repository_obj, Mapping) else None
