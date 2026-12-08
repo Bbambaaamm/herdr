@@ -171,6 +171,23 @@ def test_filesystem_mount_mismatch_blocked(feed, measured, policy):
         attestor.verify(replace(policy, expected_mount="/mnt/other"), now=NOW)
 
 
+def test_partial_inode_pin_enforced_without_device(feed, measured, policy):
+    """Partial filesystem pins must not be silently skipped."""
+    install(feed, 10 ** 11)
+    measured["available"] = 10 ** 11
+    partial = replace(policy, expected_device=None, expected_inode=3)
+    with pytest.raises(attestor.AttestationError, match="inode mismatch"):
+        attestor.verify(partial, now=NOW)
+
+
+def test_partial_mount_pin_enforced_without_device(feed, measured, policy):
+    install(feed, 10 ** 11)
+    measured["available"] = 10 ** 11
+    partial = replace(policy, expected_device=None, expected_mount="/mnt/other")
+    with pytest.raises(attestor.AttestationError, match="mount mismatch"):
+        attestor.verify(partial, now=NOW)
+
+
 def test_namespace_mount_mismatch_blocked(feed, measured, policy):
     """A namespace-local mount point must not satisfy the host-root pin."""
     install(feed, 10 ** 11)

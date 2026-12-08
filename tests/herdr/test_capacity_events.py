@@ -254,7 +254,26 @@ def test_replay_recovery_and_conflict(host, tmp_path):
     assert len(list(tmp_path.glob("capacity-observation-*.json"))) == 3
 
 
-def test_publisher_observed_evidence_cannot_authorize_a_proposal(host, tmp_path):
+def test_replay_honors_stricter_attestor_freshness(host, tmp_path):
+    """Replay must not extend a stricter host attestor freshness limit."""
+    store = EvidenceStore(tmp_path)
+    initial = report(NOW - 1, available=FLOOR - 1)
+    host[:] = [initial, receipt(initial, NOW - 1)]
+    policy = bridge.CapacityPolicy(
+        "quantlab-staging-01", SCOPE, max_age=600,
+        attestor=capacity_attestor.AttestorPolicy(
+            "quantlab-staging-01", SCOPE,
+            expected_device=DEVICE, expected_inode=INODE, max_age=5))
+    bridge.record_host_observation(store, policy, now=NOW)
+    # The record is below the floor and the receipt is older than the 5-second
+    # attestor limit at NOW+11; replay must be blocked, as canary() already is.
+    result = bridge.replay_recorded(store, policy, now=NOW + 11)
+    assert result["status"] == bridge.BLOCKED
+    assert result["task_proposal"] is None
+    assert bridge.canary(policy, now=NOW + 11)["status"] == bridge.BLOCKED
+
+
+def test_publisher_observed_evidence_cannot_authorize_proposal(host, tmp_path):
     """A later host-owned attestation cannot promote stored publisher-observed
     evidence: the recorded trust is fixed at publication time."""
     store = EvidenceStore(tmp_path)

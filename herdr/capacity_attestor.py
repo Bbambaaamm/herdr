@@ -264,8 +264,8 @@ def _require_filesystem_identity(policy, measurement):
     if policy.expected_device is None:
         _closed(policy.measure_path == MEASURE_PATH and measurement.mount == MEASURE_PATH,
                 "unpinned capacity measurement must be the host root filesystem")
-        return
-    _closed(measurement.device == policy.expected_device, "capacity filesystem device mismatch")
+    else:
+        _closed(measurement.device == policy.expected_device, "capacity filesystem device mismatch")
     if policy.expected_inode is not None:
         _closed(measurement.inode == policy.expected_inode, "capacity filesystem inode mismatch")
     if policy.expected_mount is not None:

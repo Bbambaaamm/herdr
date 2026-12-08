@@ -186,8 +186,10 @@ def _fold(policy, samples, *, now):
         return _blocked()
     latest = slots[max(slots)]
     current = latest.row
+    attestor_policy = _attestor_policy(policy)
     usable = (latest.receipt is not None
               and epoch(now) - current.event_at <= min(policy.max_age,
+                                                       attestor_policy.max_age,
                                                        capacity_attestor.MAX_ATTESTATION_AGE))
     history = [item.row for _, item in sorted(slots.items()) if item.receipt is not None
                and item.row.event_at < current.event_at]
