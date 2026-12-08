@@ -381,6 +381,35 @@ def test_build_demand_prefers_task_status_over_scheduler_state(tmp_path):
     assert demand["unassigned_active_tasks"] == 1
 
 
+def test_build_demand_recognizes_scheduler_state_fallback(tmp_path):
+    queue = _write_json(
+        tmp_path / "queue.json",
+        {
+            "observed_at": NOW,
+            "tasks": [
+                {"task_id": "done", "state": "done"},
+                {"task_id": "running", "state": "running"},
+            ],
+        },
+    )
+    demand = collector._build_demand(queue, None, NOW)
+    assert demand["queue"]["active_count"] == 1
+    assert demand["known_active_task_ids"] == ["running"]
+    assert demand["active_tasks_known"] is False
+    assert demand["unassigned_active_tasks"] == 1
+
+
+def test_build_demand_done_only_scheduler_export_is_known(tmp_path):
+    queue = _write_json(
+        tmp_path / "queue.json",
+        {"observed_at": NOW, "tasks": [{"task_id": "done", "state": "done"}]},
+    )
+    demand = collector._build_demand(queue, None, NOW)
+    assert demand["queue"]["active_count"] == 0
+    assert demand["active_tasks_known"] is True
+    assert demand["unassigned_active_tasks"] == 0
+
+
 def test_build_demand_rejects_stale_or_missing_queue_observation(tmp_path):
     stale = _write_json(
         tmp_path / "stale.json",

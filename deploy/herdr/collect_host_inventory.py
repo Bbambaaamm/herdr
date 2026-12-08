@@ -255,9 +255,14 @@ def _build_demand(
                             continue
                         # status is the task's actual queue state; scheduler_state
                         # is issue-level intake metadata and can be "cooldown"
-                        # after a terminal task.  Prefer the task status when present.
+                        # after a terminal task. Scheduler.snapshot() exposes the
+                        # lifecycle value under "state"; use it only as a fallback
+                        # when neither queue field is present.
                         state = str(
-                            task.get("status") or task.get("scheduler_state") or ""
+                            task.get("status")
+                            or task.get("scheduler_state")
+                            or task.get("state")
+                            or ""
                         ).strip().lower()
                         if state not in TERMINAL_STATES:
                             active.append(task)
