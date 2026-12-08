@@ -16,7 +16,7 @@
   "panels": [
     {
       "id": 1,
-      "title": "Tokens",
+      "title": "herdr_snapshot_input_tokens",
       "type": "timeseries",
       "gridPos": {
         "x": 0,
@@ -31,13 +31,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by(provider)(rate(herdr_tokens_total[5m]))"
+          "expr": "herdr_snapshot_input_tokens"
         }
       ]
     },
     {
       "id": 2,
-      "title": "Cost",
+      "title": "herdr_snapshot_output_tokens",
       "type": "timeseries",
       "gridPos": {
         "x": 12,
@@ -52,7 +52,28 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by(provider)(increase(herdr_cost_usd_total[1h]))"
+          "expr": "herdr_snapshot_output_tokens"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "herdr_snapshot_cost_usd",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "herdr_snapshot_cost_usd"
         }
       ]
     }

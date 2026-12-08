@@ -16,7 +16,7 @@
   "panels": [
     {
       "id": 1,
-      "title": "Quota remaining",
+      "title": "herdr_provider_quota_remaining_ratio",
       "type": "timeseries",
       "gridPos": {
         "x": 0,
@@ -37,7 +37,7 @@
     },
     {
       "id": 2,
-      "title": "Requests",
+      "title": "herdr_snapshot_requests",
       "type": "timeseries",
       "gridPos": {
         "x": 12,
@@ -52,7 +52,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by(provider)(rate(herdr_provider_requests_total[5m]))"
+          "expr": "herdr_snapshot_requests"
         }
       ]
     }

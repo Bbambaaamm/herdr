@@ -1,8 +1,7 @@
 """Offline textfile projection; no listener, no runtime calls, no credentials."""
 import collections
 import json
-import time
-from agent_platform_dashboard.production_contract import decode, project, PROFILES
+from agent_platform_dashboard.production_contract import decode, project
 
 def label(value):
     return json.dumps(str(value), ensure_ascii=False)
@@ -15,11 +14,33 @@ def render(raw, profiles, now):
     data = project(snapshot, tuple(profiles), now)
     lines = ['# TYPE herdr_snapshot_age_seconds gauge', f'herdr_snapshot_age_seconds {age}', '# TYPE herdr_source_available gauge']
     tasks = []
+    metrics = collections.defaultdict(list)
     for s in data['sources']:
         tags = f'project={label(s["profile"])},source={label(s["kind"])}'
         lines.append(f'herdr_source_available{{{tags}}} {int(s["status"] == "available")}')
-        if s['kind'] == 'queue' and s['status'] == 'available':
+        if s['status'] != 'available':
+            continue
+        if s['kind'] == 'herdr':
+            for r in s['rows']:
+                metrics['herdr_agent_observed_state'].append((f'project={label(s["profile"])},agent={label(r["agent"])},state={label(r["status"])}', 1))
+        if s['kind'] == 'codex':
+            for r in s['rows']:
+                if r['used_percent'] is not None and r['window_minutes'] is not None:
+                    metrics['herdr_provider_quota_remaining_ratio'].append((f'project={label(s["profile"])},provider="codex",window_minutes={label(r["window_minutes"])}', 1-r['used_percent']/100))
+        if s['kind'] == 'router':
+            groups = collections.defaultdict(list)
+            for r in s['rows']:
+                groups[r['provider']].append(r)
+            for provider, rows in sorted(groups.items()):
+                tags = f'project={label(s["profile"])},provider={label(provider)}'
+                for field, name, scale in [('input_tokens','herdr_snapshot_input_tokens',1),('output_tokens','herdr_snapshot_output_tokens',1),('cost_microusd','herdr_snapshot_cost_usd',1000000),('requests','herdr_snapshot_requests',1)]:
+                    if all(r[field] is not None for r in rows):
+                        metrics[name].append((tags, sum(r[field] for r in rows)/scale))
+        if s['kind'] == 'queue'  and s['status'] == 'available':
             counts = collections.Counter(r['status'] for r in s['rows'])
             for status, count in sorted(counts.items()):
                 tasks.append(f'herdr_snapshot_queue_records{{project={label(s["profile"])},status={label(status)}}} {count}')
+    for name, samples in sorted(metrics.items()):
+        lines.append(f'# TYPE {name} gauge')
+        lines.extend(f'{name}{{{tags}}} {value}' for tags, value in samples)
     return '\n'.join(lines + ['# TYPE herdr_snapshot_queue_records gauge'] + tasks) + '\n'

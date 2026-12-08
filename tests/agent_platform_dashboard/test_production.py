@@ -1531,3 +1531,13 @@ def test_monitoring_projection_scope_and_stale():
     assert 'herdr_snapshot_queue_records{' not in result
     with pytest.raises(ValueError):
         render(raw, ('majak',), 191)
+
+def test_monitoring_router_gauges_and_unknown_cost():
+    from monitoring.snapshot_exporter import render
+    value = c.unavailable(100)
+    source = next(s for s in value['sources'] if s['profile']=='majak' and s['kind']=='router')
+    source.update(status='available', reason='ok', data_at=99, rows=[dict(task_id=None,actual_model='model',provider='provider',requests=2,input_tokens=12,output_tokens=3,cost_microusd=None,fallback_count=0,successful_requests=2,duration_ms=10,last_used_at=99)])
+    result=render(c.encode(value),('majak',),101)
+    assert 'herdr_snapshot_input_tokens{project="majak",provider="provider"} 12.0' in result
+    assert 'herdr_snapshot_cost_usd{' not in result
+    assert 'counter' not in result
