@@ -465,20 +465,34 @@ class SchedulerRepairDispatcher:
 
 
 def _is_newer_ci_execution(
-    existing_run: str, existing_observed: int, new_run: str, new_observed: int
+    existing_run: str,
+    existing_attempt: int,
+    existing_observed: int,
+    new_run: str,
+    new_attempt: int,
+    new_observed: int,
 ) -> bool:
-    """Return True when a CI execution should replace a stored result.
+    """Return True when a newer CI execution should replace a stored result.
 
-    GitHub check/workflow execution IDs are monotonic per workflow/check.
-    When both sides have IDs, the higher ID wins.  When only one side has an
-    ID, a strictly later observation is required before replacing.  When
-    neither has an ID (legacy/synthetic delivery), preserve the old
-    delivery-order behavior; the live CI adapter always supplies an ID.
+    GitHub workflow reruns keep the run ID and increment ``run_attempt``, so
+    the execution key is ``(run_id, run_attempt)``.  A migrated row with no
+    execution ID and no observation is bootstrapped by the first
+    post-migration event instead of being permanently nonreplaceable.
+    Missing IDs fall back to observation time where available; events
+    without any identity keep the legacy delivery-order path.
     """
+    if not existing_run and not existing_observed:
+        return True
     if existing_run and new_run:
         if existing_run.isdigit() and new_run.isdigit():
-            return int(new_run) > int(existing_run)
-        return new_run > existing_run
+            old = (int(existing_run), existing_attempt)
+            new = (int(new_run), new_attempt)
+            if new == old:
+                return False
+            return new > old
+        if (existing_run, existing_attempt) == (new_run, new_attempt):
+            return False
+        return (new_run, new_attempt) > (existing_run, existing_attempt)
     if existing_run or new_run:
         if existing_observed and new_observed:
             return new_observed > existing_observed
@@ -570,6 +584,7 @@ class WaitingLedger:
                     updated_at INTEGER NOT NULL,
                     check_run_id TEXT NOT NULL DEFAULT '',
                     observed_at INTEGER NOT NULL DEFAULT 0,
+                    run_attempt INTEGER NOT NULL DEFAULT 1,
                     PRIMARY KEY (cycle_id, head_sha, finding_id)
                 );
                 CREATE TABLE IF NOT EXISTS ready_decisions (
@@ -638,6 +653,10 @@ class WaitingLedger:
             if "observed_at" not in ci_columns:
                 self._conn.execute(
                     "ALTER TABLE ci_checks ADD COLUMN observed_at INTEGER NOT NULL DEFAULT 0"
+                )
+            if "run_attempt" not in ci_columns:
+                self._conn.execute(
+                    "ALTER TABLE ci_checks ADD COLUMN run_attempt INTEGER NOT NULL DEFAULT 1"
                 )
             # Durable replay needs the original event, not only its digest.
             # Older ledgers predate the payload column; new rows are always
@@ -1006,37 +1025,43 @@ class WaitingLedger:
         evidence_sha256: str = "",
         check_run_id: str = "",
         observed_at: int = 0,
-    ) -> None:
+        run_attempt: int = 1,
+    ) -> bool:
         """Durable per-workflow/check result for the current HEAD.
 
-        A newer execution (higher check_run_id) may replace an older result.
-        An older execution arriving late must not overwrite a newer failure,
-        because that could publish READY for a HEAD whose newest CI still
-        failed.  Events without an execution ID keep the legacy
-        delivery-order path (the live CI adapter always supplies it).
+        A newer execution (higher ``(check_run_id, run_attempt)``) may
+        replace an older result.  An older execution arriving late must not
+        overwrite a newer failure, because that could publish READY for a
+        HEAD whose newest CI still failed.  A migrated row with no
+        execution ID/observation is bootstrapped by the first post-
+        migration event.  Events without an execution ID keep the legacy
+        delivery-order path (the live CI adapter always supplies one).
         """
         now = self._clock()
         with self._lock, self._conn:
             existing = self._conn.execute(
-                "SELECT check_run_id, observed_at FROM ci_checks "
+                "SELECT check_run_id, observed_at, run_attempt FROM ci_checks "
                 "WHERE cycle_id=? AND head_sha=? AND finding_id=?",
                 (cycle_id, head_sha, finding_id),
             ).fetchone()
             if existing is not None and not _is_newer_ci_execution(
                 str(existing["check_run_id"] or ""),
+                int(existing["run_attempt"] or 1),
                 int(existing["observed_at"] or 0),
                 check_run_id,
+                max(1, run_attempt),
                 observed_at,
             ):
-                return
+                return False
             self._conn.execute(
                 "INSERT INTO ci_checks (cycle_id, head_sha, finding_id, state, "
-                "evidence_sha256, updated_at, check_run_id, observed_at) "
-                "VALUES (?,?,?,?,?,?,?,?) "
+                "evidence_sha256, updated_at, check_run_id, observed_at, run_attempt) "
+                "VALUES (?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(cycle_id, head_sha, finding_id) DO UPDATE SET "
                 "state=excluded.state, evidence_sha256=excluded.evidence_sha256, "
                 "updated_at=excluded.updated_at, "
-                "check_run_id=excluded.check_run_id, observed_at=excluded.observed_at",
+                "check_run_id=excluded.check_run_id, observed_at=excluded.observed_at, "
+                "run_attempt=excluded.run_attempt",
                 (
                     cycle_id,
                     head_sha,
@@ -1046,6 +1071,7 @@ class WaitingLedger:
                     now,
                     check_run_id,
                     observed_at,
+                    max(1, run_attempt),
                 ),
             )
             failed = self._conn.execute(
@@ -1062,6 +1088,7 @@ class WaitingLedger:
                 "WHERE cycle_id=? AND head_sha=?",
                 (aggregate, head_sha, now, cycle_id, head_sha),
             )
+            return True
 
     def commit_ready(
         self,
@@ -1795,7 +1822,10 @@ class RecoveryCoordinator:
             if signal.head_sha != cycle.head_sha:
                 self.ledger.mark_wait(cycle.cycle_id, "CI", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
                 return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=self.ledger.get_cycle(cycle.cycle_id))
-            self._record_ci_check(cycle, signal, "FAILED")
+            if not self._record_ci_check(cycle, signal, "FAILED"):
+                return CycleAction(
+                    cycle.cycle_id, "NOOP", "superseded-ci-execution", cycle=cycle
+                )
             self.ledger.mark_wait(cycle.cycle_id, "CI", cycle.head_sha, "FAILED", event_id=event_id, evidence_sha256="".join(evidence))
             return self._ensure_repair(cycle, signal, "CI")
 
@@ -1810,7 +1840,10 @@ class RecoveryCoordinator:
             if signal.head_sha != cycle.head_sha:
                 self.ledger.mark_wait(cycle.cycle_id, "CI", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
                 return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=cycle)
-            self._record_ci_check(cycle, signal, "PASSED")
+            if not self._record_ci_check(cycle, signal, "PASSED"):
+                return CycleAction(
+                    cycle.cycle_id, "NOOP", "superseded-ci-execution", cycle=cycle
+                )
             self.ledger.mark_wait(cycle.cycle_id, "CI", cycle.head_sha, "PASSED", event_id=event_id, evidence_sha256="".join(evidence))
             fresh = self.ledger.get_cycle(cycle.cycle_id) or cycle
             return self._evaluate(fresh)
@@ -1830,8 +1863,8 @@ class RecoveryCoordinator:
         cycle: Cycle,
         signal: _Signal,
         state: str,
-    ) -> None:
-        self.ledger.record_ci_check(
+    ) -> bool:
+        return self.ledger.record_ci_check(
             cycle.cycle_id,
             head_sha=cycle.head_sha,
             finding_id=signal.finding_id,
@@ -1839,6 +1872,7 @@ class RecoveryCoordinator:
             evidence_sha256="".join(signal.evidence_sha256),
             check_run_id=signal.check_run_id,
             observed_at=signal.observed_at,
+            run_attempt=signal.run_attempt,
         )
 
     def _ensure_repair(
@@ -2172,6 +2206,7 @@ class _Signal:
     workflow: str = ""
     check_run_id: str = ""
     observed_at: int = 0
+    run_attempt: int = 1
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, object]) -> _Signal | None:
@@ -2191,6 +2226,7 @@ class _Signal:
                 workflow=str(value.get("workflow", "") or ""),
                 check_run_id=str(value.get("check_run_id", "") or ""),
                 observed_at=_as_int(value.get("observed_at", 0), 0),
+                run_attempt=max(1, _as_int(value.get("run_attempt", 1), 1)),
             )
         except (KeyError, TypeError, ValueError):
             return None

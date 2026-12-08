@@ -63,6 +63,7 @@ def event_record(
     pr: int = 279,
     detail: str = "CI failure",
     check_run_id: str = "",
+    run_attempt: int = 1,
 ) -> dict[str, object]:
     return {
         "delivery_id": delivery,
@@ -87,6 +88,7 @@ def event_record(
                 "event_revision": delivery,
                 "check_run_id": check_run_id,
                 "observed_at": NOW,
+                "run_attempt": run_attempt,
             }
         ],
     }
@@ -238,6 +240,7 @@ class Harness:
         source: str = "CI",
         pr: int = 279,
         check_run_id: str = "",
+        run_attempt: int = 1,
     ) -> CycleAction:
         return self.coord.handle(
             event_record(
@@ -248,6 +251,7 @@ class Harness:
                 source=source,
                 pr=pr,
                 check_run_id=check_run_id,
+                run_attempt=run_attempt,
             )
         )
 
@@ -767,6 +771,7 @@ def _workflow_run(
     run_id: int = 100,
     pr: int = 279,
     workflow_id: int = 55,
+    run_attempt: int = 1,
 ) -> dict[str, object]:
     return {
         "action": "completed",
@@ -777,6 +782,7 @@ def _workflow_run(
             "name": "CI",
             "head_sha": head,
             "conclusion": conclusion,
+            "run_attempt": run_attempt,
             "created_at": "2026-12-07T11:59:00Z",
             "updated_at": "2026-12-07T12:00:00Z",
             "pull_requests": [{"number": pr, "head": {"sha": head}}],
@@ -925,6 +931,19 @@ def test_adapter_accepts_workflow_failure_and_fails_closed_on_signature() -> Non
             now=NOW,
             received_at=NOW,
         )
+
+
+def test_adapter_carries_workflow_run_attempt() -> None:
+    event = _parse(
+        _workflow_run(conclusion="success", run_id=200, run_attempt=2),
+        event_type="workflow_run",
+        delivery="delivery-200-a2",
+    )
+    assert event.accepted is True
+    assert [signal.kind for signal in event.signals] == ["ci_pass"]
+    signal = event.signals[0]
+    assert signal.check_run_id == "200"
+    assert signal.run_attempt == 2
 
 
 @pytest.mark.parametrize(("header", "builder"), [("workflow_run", _workflow_run), ("check_suite", _check_suite)])
@@ -1594,6 +1613,83 @@ def test_newer_ci_success_replaces_older_failure(tmp_path: Path) -> None:
     checks = {str(c["finding_id"]): c for c in cycle.ci_checks}
     assert checks["finding-1"]["state"] == "PASSED"
     assert checks["finding-1"]["check_run_id"] == "200"
+
+
+def test_workflow_attempt_2_failure_replaces_attempt_1_success(
+    tmp_path: Path,
+) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    harness.send(
+        "d200a1", "ci_pass", HEAD, finding="finding-1",
+        check_run_id="200", run_attempt=1,
+    )
+    # GitHub rerun keeps the run ID and increments the attempt.  The
+    # later attempt-2 failure must replace attempt-1 success, not be
+    # rejected by the run ID alone.
+    harness.send(
+        "d200a2", "ci_fail", HEAD, finding="finding-1",
+        check_run_id="200", run_attempt=2,
+    )
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    checks = {str(c["finding_id"]): c for c in cycle.ci_checks}
+    assert checks["finding-1"]["state"] == "FAILED"
+    assert checks["finding-1"]["check_run_id"] == "200"
+    assert checks["finding-1"]["run_attempt"] == 2
+    assert cycle.ci_state == "FAILED"
+    assert len(harness.dispatcher.submissions) >= 1
+
+
+def test_migrated_legacy_ci_row_is_reconciled(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    # A row created before the fencing migration has no execution ID and
+    # no observation.  The first post-migration event must bootstrap it
+    # instead of permanently rejecting every later delivery.
+    harness.ledger._conn.execute(
+        "INSERT INTO ci_checks (cycle_id, head_sha, finding_id, state, "
+        "evidence_sha256, updated_at) "
+        "VALUES ('cycle-279', ?, 'finding-1', 'FAILED', 'legacy', 0)",
+        (HEAD,),
+    )
+    harness.ledger._conn.commit()
+    harness.send(
+        "d100", "ci_pass", HEAD, finding="finding-1",
+        check_run_id="200", run_attempt=1,
+    )
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    checks = {str(c["finding_id"]): c for c in cycle.ci_checks}
+    assert checks["finding-1"]["state"] == "PASSED"
+    assert checks["finding-1"]["check_run_id"] == "200"
+    assert checks["finding-1"]["run_attempt"] == 1
+
+
+def test_superseded_failure_does_not_submit_repair(
+    tmp_path: Path,
+) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    harness.send(
+        "d200", "ci_pass", HEAD, finding="finding-1",
+        check_run_id="200", run_attempt=1,
+    )
+    # An older failure arriving after the newer success must be fenced
+    # before any wait/repair side effect.
+    action = harness.send(
+        "d100", "ci_fail", HEAD, finding="finding-1",
+        check_run_id="100", run_attempt=1,
+    )
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    checks = {str(c["finding_id"]): c for c in cycle.ci_checks}
+    assert checks["finding-1"]["state"] == "PASSED"
+    assert checks["finding-1"]["check_run_id"] == "200"
+    assert cycle.ci_state == "PASSED"
+    assert action.action == "NOOP"
+    assert action.reason == "superseded-ci-execution"
+    assert len(harness.dispatcher.submissions) == 0
 
 
 def test_adapter_check_suite_without_embedded_runs_uses_aggregate() -> None:

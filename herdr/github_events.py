@@ -101,6 +101,7 @@ class NormalizedSignal:
     actor: str = ""
     workflow: str = ""
     check_run_id: str = ""
+    run_attempt: int = 1
 
     def __post_init__(self) -> None:
         if self.kind not in {
@@ -116,6 +117,8 @@ class NormalizedSignal:
             raise ValueError("invalid signal evidence")
         if type(self.event_revision) is not str or not self.event_revision:
             raise ValueError("invalid signal revision")
+        if type(self.run_attempt) is not int or self.run_attempt < 1:
+            raise ValueError("invalid signal run attempt")
         if self.finding_id is not None and (
                 type(self.finding_id) is not str
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z", self.finding_id)):
@@ -135,6 +138,7 @@ class NormalizedSignal:
             "actor": self.actor,
             "workflow": self.workflow,
             "check_run_id": self.check_run_id,
+            "run_attempt": self.run_attempt,
         }
 
 
@@ -347,13 +351,16 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
         run_id = str(run.get("id") or "")
         if not run_id:
             return ()
+        attempt = run.get("run_attempt", 1)
+        if type(attempt) is not int or attempt < 1:
+            attempt = 1
         evidence = _evidence("workflow_run", run_id, head, conclusion, definition)
         kind = "ci_pass" if conclusion in _CI_PASSES else "ci_fail"
         return (NormalizedSignal(
             kind=kind, pr=pr, head_sha=head, finding_id=definition,
             evidence_sha256=evidence, detail=str(conclusion), source="workflow_run",
             event_revision=run_id, observed_at=now, actor="",
-            workflow=definition, check_run_id=run_id,
+            workflow=definition, check_run_id=run_id, run_attempt=attempt,
         ),)
 
     suite = payload["check_suite"]
