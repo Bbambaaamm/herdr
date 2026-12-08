@@ -1,0 +1,15 @@
+[Unit]
+Description=Herdr Antigravity quota collection
+[Service]
+Type=oneshot
+User=agentops
+Group=herdr-quota-read
+WorkingDirectory=/opt/herdr-metrics/current
+Environment=HOME=/home/agentops
+ExecStart=/usr/bin/python3 -m monitoring.service
+TimeoutStartSec=25
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ReadWritePaths=/var/lib/herdr-quota
+MemoryMax=256M
