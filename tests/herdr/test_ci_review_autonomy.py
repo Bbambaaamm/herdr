@@ -1692,6 +1692,101 @@ def test_superseded_failure_does_not_submit_repair(
     assert len(harness.dispatcher.submissions) == 0
 
 
+def test_superseded_review_pass_does_not_override_newer_review_fail(
+    tmp_path: Path,
+) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    harness.send(
+        "rv200fail", "review_fail", HEAD, finding="finding-review-1",
+        check_run_id="200", run_attempt=1,
+    )
+    # A delayed older approval must not overwrite the newer rejection or
+    # clear its repair side effects.
+    action = harness.send(
+        "rv100pass", "review_pass", HEAD, finding="finding-review-1",
+        check_run_id="100", run_attempt=1,
+    )
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    assert cycle.review_state == "FAILED"
+    assert cycle.active_repair_id is not None
+    assert action.action == "NOOP"
+    assert action.reason == "superseded-review-execution"
+    assert len(harness.dispatcher.submissions) == 1
+
+
+def test_superseded_review_fail_does_not_submit_repair(
+    tmp_path: Path,
+) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    harness.send(
+        "rv200pass", "review_pass", HEAD, finding="finding-review-1",
+        check_run_id="200", run_attempt=1,
+    )
+    action = harness.send(
+        "rv100fail", "review_fail", HEAD, finding="finding-review-1",
+        check_run_id="100", run_attempt=1,
+    )
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    assert cycle.review_state == "PASSED"
+    assert action.action == "NOOP"
+    assert action.reason == "superseded-review-execution"
+    assert len(harness.dispatcher.submissions) == 0
+
+
+def test_commit_ready_rejects_active_repair_and_new_failure(
+    tmp_path: Path,
+) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    ledger = harness.ledger
+    assert ledger.record_ci_check(
+        "cycle-279", head_sha=HEAD, finding_id="check-a", state="PASSED",
+        evidence_sha256="e", check_run_id="100", run_attempt=1,
+    )
+    assert ledger.record_review_check(
+        "cycle-279", head_sha=HEAD, finding_id="finding-review-1",
+        state="PASSED", evidence_sha256="e", check_run_id="200", run_attempt=1,
+    )
+    # A newer failure and a repair claim arrive after the acceptance check.
+    assert ledger.record_ci_check(
+        "cycle-279", head_sha=HEAD, finding_id="check-b", state="FAILED",
+        evidence_sha256="e2", check_run_id="101", run_attempt=1,
+    )
+    repair = ledger.claim_repair(
+        "cycle-279", fingerprint="fp", head_sha=HEAD, attempt=1,
+        evidence_sha256="e2",
+    )
+    assert repair is not None
+    fresh = ledger.commit_ready("cycle-279", HEAD, "ACCEPTED", "{}", "handoff-1")
+    assert fresh.status != "READY"
+    assert fresh.active_repair_id == repair.repair_id
+    assert ledger.get_ready_decision("cycle-279", HEAD) is None
+    assert ledger.handoffs("cycle-279") == []
+
+
+def test_commit_ready_commits_when_current_states_pass(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    ledger = harness.ledger
+    assert ledger.record_ci_check(
+        "cycle-279", head_sha=HEAD, finding_id="check-a", state="PASSED",
+        evidence_sha256="e", check_run_id="100", run_attempt=1,
+    )
+    assert ledger.record_review_check(
+        "cycle-279", head_sha=HEAD, finding_id="finding-review-1",
+        state="PASSED", evidence_sha256="e", check_run_id="200", run_attempt=1,
+    )
+    fresh = ledger.commit_ready("cycle-279", HEAD, "ACCEPTED", "{}", "handoff-1")
+    assert fresh.status == "READY"
+    assert fresh.active_repair_id is None
+    assert ledger.get_ready_decision("cycle-279", HEAD) is not None
+    assert len(ledger.handoffs("cycle-279")) == 1
+
+
 def test_adapter_check_suite_without_embedded_runs_uses_aggregate() -> None:
     success = _check_suite(conclusion="success")
     del success["check_suite"]["check_runs"]
@@ -1704,6 +1799,27 @@ def test_adapter_check_suite_without_embedded_runs_uses_aggregate() -> None:
     bad = _parse(failed, event_type="check_suite")
     assert bad.accepted is True
     assert [s.kind for s in bad.signals] == ["ci_fail"]
+
+
+def test_adapter_check_suite_success_uses_per_check_identities() -> None:
+    runs = [
+        {"id": 101, "name": "lint", "head_sha": HEAD, "conclusion": "failure", "app": {"slug": "gha"}},
+        {"id": 102, "name": "test", "head_sha": HEAD, "conclusion": "failure", "app": {"slug": "gha"}},
+    ]
+    bad = _parse(_check_suite(conclusion="failure", runs=runs), event_type="check_suite")
+    assert [s.kind for s in bad.signals] == ["ci_fail", "ci_fail"]
+    bad_ids = [s.finding_id for s in bad.signals]
+
+    good_runs = [
+        {"id": 201, "name": "lint", "head_sha": HEAD, "conclusion": "success", "app": {"slug": "gha"}},
+        {"id": 202, "name": "test", "head_sha": HEAD, "conclusion": "success", "app": {"slug": "gha"}},
+    ]
+    good = _parse(_check_suite(conclusion="success", runs=good_runs), event_type="check_suite")
+    assert [s.kind for s in good.signals] == ["ci_pass", "ci_pass"]
+    # A successful suite must reuse the per-check definition identities so
+    # it can replace the failed rows instead of adding a suite-level row.
+    assert [s.finding_id for s in good.signals] == bad_ids
+    assert [s.check_run_id for s in good.signals] == ["201", "202"]
 
 
 def test_adapter_rejects_structured_review_of_old_commit() -> None:

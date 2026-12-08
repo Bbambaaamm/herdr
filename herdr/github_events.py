@@ -335,6 +335,35 @@ def _stable_definition(repo: str, *parts: Any) -> str:
     return str(value or 1)
 
 
+def _check_run_signal(
+    repo: str,
+    pr: int,
+    head: str,
+    now: int,
+    run: Mapping[str, Any],
+    *,
+    kind: str,
+    detail: str,
+    source: str,
+) -> NormalizedSignal | None:
+    """Build a per-check signal with a stable check definition identity."""
+    run_id = str(run.get("id") or "")
+    name = run.get("name")
+    if not run_id or type(name) is not str or not name:
+        return None
+    definition = _stable_definition(
+        repo, "check", name,
+        run.get("app", {}).get("slug") if isinstance(run.get("app"), Mapping) else None,
+    )
+    evidence = _evidence("check_run", run_id, head, run.get("conclusion"), definition, name)
+    return NormalizedSignal(
+        kind=kind, pr=pr, head_sha=head, finding_id=definition,
+        evidence_sha256=evidence, detail=detail, source=source,
+        event_revision=run_id, observed_at=now, workflow=definition,
+        check_run_id=run_id,
+    )
+
+
 def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: int,
                head: str, now: int) -> tuple[NormalizedSignal, ...]:
     if event_type == "workflow_run.completed":
@@ -375,10 +404,22 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
     if conclusion in _CI_PASSES and all(
             isinstance(r, Mapping) and r.get("conclusion") in _CI_PASSES | {"skipped", "neutral"}
             for r in runs):
-        definition = _stable_definition(repo, "check-suite", suite.get("id"), suite.get("name") or "")
         suite_id = str(suite.get("id") or "")
         if not suite_id:
             return ()
+        signals: list[NormalizedSignal] = []
+        for run in runs[:MAX_SIGNALS]:
+            if not isinstance(run, Mapping):
+                continue
+            signal = _check_run_signal(
+                repo, pr, head, now, run, kind="ci_pass", detail="success",
+                source="check_run",
+            )
+            if signal is not None:
+                signals.append(signal)
+        if signals:
+            return tuple(signals)
+        definition = _stable_definition(repo, "check-suite", suite.get("id"), suite.get("name") or "")
         evidence = _evidence("check_suite", suite_id, head, "success")
         return (NormalizedSignal(
             kind="ci_pass", pr=pr, head_sha=head, finding_id=definition,
@@ -405,20 +446,12 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
         return ()
     signals: list[NormalizedSignal] = []
     for run in failed[:MAX_SIGNALS]:
-        run_id = str(run.get("id") or "")
-        name = run.get("name")
-        if not run_id or type(name) is not str or not name:
-            continue
-        definition = _stable_definition(repo, "check", name,
-                                        run.get("app", {}).get("slug") if isinstance(run.get("app"), Mapping) else None)
-        evidence = _evidence("check_run", run_id, head, run.get("conclusion"),
-                             definition, name)
-        signals.append(NormalizedSignal(
-            kind="ci_fail", pr=pr, head_sha=head, finding_id=definition,
-            evidence_sha256=evidence, detail=str(run.get("conclusion")),
-            source="check_run", event_revision=run_id, observed_at=now,
-            workflow=definition, check_run_id=run_id,
-        ))
+        signal = _check_run_signal(
+            repo, pr, head, now, run, kind="ci_fail",
+            detail=str(run.get("conclusion")), source="check_run",
+        )
+        if signal is not None:
+            signals.append(signal)
     return tuple(signals)
 
 
