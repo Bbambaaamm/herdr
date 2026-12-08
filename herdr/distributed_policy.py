@@ -116,6 +116,7 @@ class DistributedPolicy:
     max_data_transfer_bytes: int
     allow_control_plane_execution: bool
     control_plane_role: str
+    sha256: str
 
     def host(self, host_id: str) -> HostRoleConfig | None:
         return self.hosts.get(host_id)
@@ -261,4 +262,5 @@ def load_distributed_policy_bytes(raw: bytes) -> DistributedPolicy:
             value["allow_control_plane_execution"], "allow_control_plane_execution"
         ),
         control_plane_role=_text(value["control_plane_role"], "control_plane_role"),
+        sha256=hashlib.sha256(raw).hexdigest(),
     )

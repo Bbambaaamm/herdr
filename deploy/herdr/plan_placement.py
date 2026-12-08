@@ -86,7 +86,26 @@ def _load_bundle(
         raise ValueError("bundle_has_duplicate_host_ids")
     if set(host_ids) != set(policy.hosts):
         raise ValueError("bundle_host_set_does_not_match_policy")
-    inventories = [inventory_from_mapping(host) for host in hosts]
+    bundle_policy_sha256 = str(bundle["policy_sha256"])
+    clean_hosts: list[dict[str, object]] = []
+    for host in hosts:
+        host_policy_sha256 = host.get("policy_sha256")
+        if host_policy_sha256 is not None and str(host_policy_sha256) != bundle_policy_sha256:
+            raise ValueError("bundle_policy_sha256_mismatch")
+        clean_hosts.append(
+            {
+                key: value
+                for key, value in host.items()
+                if key != "policy_sha256"
+            }
+        )
+    inventories = [
+        dataclasses.replace(
+            inventory_from_mapping(host),
+            policy_sha256=bundle_policy_sha256,
+        )
+        for host in clean_hosts
+    ]
     for host in inventories:
         config = policy.hosts[host.host_id]
         if host.hostname != config.hostname:

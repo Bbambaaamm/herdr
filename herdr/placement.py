@@ -256,6 +256,13 @@ def _host_blockers(
         reasons.append("demand_unknown")
     if host.unassigned_active_tasks > 0:
         reasons.append("unassigned_active_demand")
+    if host.policy_sha256 is not None and host.policy_sha256 != policy.sha256:
+        reasons.append("host_policy_hash_mismatch")
+    if any(disk.device is None or disk.fsid is None for disk in host.disks) or any(
+        item.mount is not None and host.filesystem_key(item.mount) is None
+        for item in host.active_tasks + host.reservations
+    ):
+        reasons.append("filesystem_identity_unknown")
     if policy.host(host.host_id) is None:
         reasons.append("host_policy_missing")
     if request.task_kind not in host.allowed_task_kinds:

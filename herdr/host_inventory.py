@@ -200,6 +200,10 @@ def _memory(value: Any) -> "Memory":
 
 
 def _disk(value: Any) -> "Disk":
+    if not isinstance(value, dict):
+        raise InventoryError("disk is not an object")
+    if "device" not in value or "fsid" not in value:
+        value = {**value, "device": value.get("device"), "fsid": value.get("fsid")}
     data = _exact(
         value,
         {
@@ -213,6 +217,8 @@ def _disk(value: Any) -> "Disk":
             "inodes_used",
             "inodes_free",
             "inode_known",
+            "device",
+            "fsid",
         },
         "disk",
     )
@@ -229,6 +235,16 @@ def _disk(value: Any) -> "Disk":
     available_bytes = _int(data["available_bytes"], "disk_available_bytes")
     if used_bytes > total_bytes or available_bytes > total_bytes:
         raise InventoryError("disk_components_exceed_total")
+    device = (
+        _int(data["device"], "disk_device", minimum=0)
+        if data["device"] is not None
+        else None
+    )
+    fsid = (
+        _int(data["fsid"], "disk_fsid", minimum=0)
+        if data["fsid"] is not None
+        else None
+    )
     return Disk(
         mount=_mount(data["mount"], "disk_mount"),
         source=_text(data["source"], "disk_source"),
@@ -240,6 +256,8 @@ def _disk(value: Any) -> "Disk":
         inodes_used=inodes_used,
         inodes_free=inodes_free,
         inode_known=inode_known,
+        device=device,
+        fsid=fsid,
     )
 
 
@@ -345,6 +363,8 @@ class Disk:
     inodes_used: int
     inodes_free: int
     inode_known: bool
+    device: int | None = None
+    fsid: int | None = None
 
 
 @dataclass(frozen=True)
@@ -404,6 +424,7 @@ class HostInventory:
     planning_reserve_bytes: int
     errors: tuple[str, ...]
     warnings: tuple[str, ...] = ()
+    policy_sha256: str | None = None
 
     def is_fresh(
         self,
@@ -455,27 +476,31 @@ class HostInventory:
             + sum(reservation.memory_bytes for reservation in self.reservations)
         )
 
-    def disk_occupied(self, mount: str) -> int:
+    def filesystem_key(self, mount: str) -> tuple[int, int] | None:
+        disk = self.disk(mount)
+        if disk is None or disk.device is None or disk.fsid is None:
+            return None
+        return (disk.device, disk.fsid)
+
+    def _occupied_by_filesystem(self, mount: str, attribute: str) -> int:
+        key = self.filesystem_key(mount)
+        if key is None:
+            return sum(
+                getattr(item, attribute)
+                for item in self.active_tasks + self.reservations
+                if item.mount == mount
+            )
         return sum(
-            item.disk_bytes
-            for item in self.active_tasks
-            if item.mount == mount
-        ) + sum(
-            item.disk_bytes
-            for item in self.reservations
-            if item.mount == mount
+            getattr(item, attribute)
+            for item in self.active_tasks + self.reservations
+            if item.mount is not None and self.filesystem_key(item.mount) == key
         )
 
+    def disk_occupied(self, mount: str) -> int:
+        return self._occupied_by_filesystem(mount, "disk_bytes")
+
     def inodes_occupied(self, mount: str) -> int:
-        return sum(
-            item.inodes
-            for item in self.active_tasks
-            if item.mount == mount
-        ) + sum(
-            item.inodes
-            for item in self.reservations
-            if item.mount == mount
-        )
+        return self._occupied_by_filesystem(mount, "inodes")
 
     def cpu_available(self) -> int:
         return self.cpu.logical_cores - self.cpu_occupied()

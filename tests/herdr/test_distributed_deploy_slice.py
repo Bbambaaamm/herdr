@@ -72,6 +72,8 @@ def _disk(**overrides):
         "inodes_used": 100_000,
         "inodes_free": 900_000,
         "inode_known": True,
+        "device": 4242,
+        "fsid": 4242,
     }
     value.update(overrides)
     return value

@@ -209,6 +209,15 @@ def compute_measurement_id(payload: dict[str, Any]) -> str:
     return hashlib.sha256(_canonical(body)).hexdigest()
 
 
+def _filesystem_identity(path: str) -> tuple[int | None, int | None]:
+    try:
+        stat = os.stat(path)
+        filesystem = os.statvfs(path)
+        return stat.st_dev, getattr(filesystem, "f_fsid", None)
+    except OSError:
+        return None, None
+
+
 def probe(probe_paths: list[str]) -> dict[str, Any]:
     started = time.time()
     errors: list[str] = []
@@ -247,6 +256,7 @@ def probe(probe_paths: list[str]) -> dict[str, Any]:
     disks: list[dict[str, Any]] = []
     for row in disks_raw:
         inode = inodes.get(row["mount"])
+        device, fsid = _filesystem_identity(row["mount"])
         disks.append(
             {
                 "mount": row["mount"],
@@ -259,6 +269,8 @@ def probe(probe_paths: list[str]) -> dict[str, Any]:
                 "inodes_used": inode["inodes_used"] if inode else 0,
                 "inodes_free": inode["inodes_free"] if inode else 0,
                 "inode_known": inode is not None,
+                "device": device,
+                "fsid": fsid,
             }
         )
     if not disks:

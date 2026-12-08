@@ -174,6 +174,9 @@ def _inventory(
         "errors": [],
         "warnings": [],
     }
+    for index, disk in enumerate(data["disks"]):
+        disk.setdefault("device", 9000 + index)
+        disk.setdefault("fsid", 8000 + index)
     return inventory_from_mapping(data)
 
 
@@ -887,3 +890,107 @@ def test_placement_request_rejects_invalid_values():
             required_inodes=1,
             data_mount=123,  # type: ignore[arg-type]
         )
+
+def test_mount_alias_reservations_share_one_filesystem(tmp_path: Path) -> None:
+    aliases = (
+        {
+            "mount": "/data",
+            "source": "/dev/sda1",
+            "fstype": "ext4",
+            "total_bytes": 20 * GIB,
+            "used_bytes": 10 * GIB,
+            "available_bytes": 10 * GIB,
+            "inodes_total": 100_000,
+            "inodes_used": 10_000,
+            "inodes_free": 90_000,
+            "inode_known": True,
+            "device": 42,
+            "fsid": 42,
+        },
+        {
+            "mount": "/scratch",
+            "source": "/dev/sda1",
+            "fstype": "ext4",
+            "total_bytes": 20 * GIB,
+            "used_bytes": 10 * GIB,
+            "available_bytes": 10 * GIB,
+            "inodes_total": 100_000,
+            "inodes_used": 10_000,
+            "inodes_free": 90_000,
+            "inode_known": True,
+            "device": 42,
+            "fsid": 42,
+        },
+    )
+    host = _inventory(
+        "alias",
+        disks=aliases,
+        writable_paths=("/data", "/scratch"),
+    )
+    policy = load_distributed_policy(
+        _write_policy(
+            tmp_path,
+            _policy(
+                hosts={
+                    "alias": _host_config(
+                        "alias",
+                        roles=("execution",),
+                        allowed_task_kinds=("test",),
+                    )
+                }
+            ),
+        )
+    )
+    ledger = DryRunReservationLedger()
+    request = _request(required_disk_bytes=6 * GIB)
+    first = ledger.try_place([host], request, policy, now_epoch=NOW, max_age_seconds=300)
+    assert first.status is PlacementStatus.SELECTED
+    assert first.selected_disk in {"/data", "/scratch"}
+    second = ledger.try_place([host], request, policy, now_epoch=NOW, max_age_seconds=300)
+    assert second.status is PlacementStatus.BLOCKED
+    assert "insufficient_disk" in second.blocked_hosts[0].reasons
+
+
+def test_placement_engine_rejects_direct_policy_hash_mismatch(tmp_path: Path) -> None:
+    host = replace(
+        _inventory(
+            "policy-host",
+            roles=("execution",),
+            allowed_task_kinds=("test",),
+        ),
+        policy_sha256="0" * 64,
+    )
+    policy = load_distributed_policy(
+        _write_policy(
+            tmp_path,
+            _policy(
+                hosts={
+                    "policy-host": _host_config(
+                        "policy-host",
+                        roles=("execution",),
+                        allowed_task_kinds=("test",),
+                    )
+                }
+            ),
+        )
+    )
+    decision = select_host(
+        [host],
+        _request(),
+        policy,
+        now_epoch=NOW,
+        max_age_seconds=300,
+    )
+    assert decision.status is PlacementStatus.BLOCKED
+    assert "host_policy_hash_mismatch" in decision.blocked_hosts[0].reasons
+
+    ledger = DryRunReservationLedger()
+    ledger_decision = ledger.try_place(
+        [host],
+        _request(),
+        policy,
+        now_epoch=NOW,
+        max_age_seconds=300,
+    )
+    assert ledger_decision.status is PlacementStatus.BLOCKED
+    assert "host_policy_hash_mismatch" in ledger_decision.blocked_hosts[0].reasons
