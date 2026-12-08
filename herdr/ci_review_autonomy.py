@@ -199,6 +199,8 @@ class Cycle:
     parent_permissions: tuple[str, ...] = ()
     waits: tuple[Wait, ...] = ()
     active_repair: RepairRecord | None = None
+    ci_checks: tuple[Mapping[str, object], ...] = ()
+    ready_handoff_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -537,6 +539,23 @@ class WaitingLedger:
                     updated_at INTEGER NOT NULL,
                     UNIQUE(cycle_id, kind, head_sha)
                 );
+                CREATE TABLE IF NOT EXISTS ci_checks (
+                    cycle_id TEXT NOT NULL REFERENCES cycles(cycle_id) ON DELETE CASCADE,
+                    head_sha TEXT NOT NULL,
+                    finding_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    evidence_sha256 TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (cycle_id, head_sha, finding_id)
+                );
+                CREATE TABLE IF NOT EXISTS ready_decisions (
+                    cycle_id TEXT PRIMARY KEY,
+                    head_sha TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    acceptance_json TEXT NOT NULL,
+                    handoff_id TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS repairs (
                     repair_id TEXT PRIMARY KEY,
                     cycle_id TEXT NOT NULL REFERENCES cycles(cycle_id) ON DELETE CASCADE,
@@ -610,6 +629,11 @@ class WaitingLedger:
             if row is not None:
                 cycle = self._cycle_from_row(row)
                 if cycle.head_sha == binding.head_sha:
+                    return cycle
+                # A09: a terminal cycle is not reopened/reset by a late or
+                # newer head binding.  The caller must create a new cycle; a
+                # terminal COMPLETE/CLOSED/BLOCKED cycle keeps its evidence.
+                if cycle.status in _TERM:
                     return cycle
                 self._reset_locked(cycle, binding.head_sha, now)
                 row = self._conn.execute(
@@ -725,12 +749,25 @@ class WaitingLedger:
                 "SELECT 1 FROM repairs WHERE repair_id=?",
                 (data["active_repair_id"],),
             ).fetchone() else None
+        checks = tuple(
+            dict(row)
+            for row in self._conn.execute(
+                "SELECT * FROM ci_checks WHERE cycle_id=? ORDER BY head_sha, finding_id",
+                (data["cycle_id"],),
+            )
+        )
+        ready = self._conn.execute(
+            "SELECT * FROM ready_decisions WHERE cycle_id=?", (data["cycle_id"],)
+        ).fetchone()
+        ready_handoff_id = str(ready["handoff_id"]) if ready is not None else ""
         return Cycle(
             **data,
             parent_tools=parent_tools,
             parent_permissions=parent_permissions,
             waits=waits,
             active_repair=active,
+            ci_checks=checks,
+            ready_handoff_id=ready_handoff_id,
         )
 
     def _reset_locked(self, cycle: Cycle, new_head: str, now: int) -> None:
@@ -750,6 +787,14 @@ class WaitingLedger:
             "UPDATE waits SET state='STALE', updated_at=? WHERE cycle_id=? AND head_sha<>?",
             (now, cycle.cycle_id, new_head),
         )
+        self._conn.execute(
+            "DELETE FROM ci_checks WHERE cycle_id=? AND head_sha<>?",
+            (cycle.cycle_id, new_head),
+        )
+        self._conn.execute(
+            "DELETE FROM ready_decisions WHERE cycle_id=? AND head_sha<>?",
+            (cycle.cycle_id, new_head),
+        )
         for kind in ("CI", "REVIEW"):
             self._conn.execute(
                 "INSERT OR IGNORE INTO waits (wait_id, cycle_id, kind, head_sha, state, updated_at) "
@@ -766,7 +811,12 @@ class WaitingLedger:
             ).fetchone()
             if row is None:
                 raise KeyError(cycle_id)
-            self._reset_locked(self._cycle_from_row(row), new_head, now)
+            cycle = self._cycle_from_row(row)
+            # A09: terminal cycles are terminal; a late synchronize/open for
+            # a different head must not overwrite the terminal evidence.
+            if cycle.status in _TERM:
+                return
+            self._reset_locked(cycle, new_head, now)
 
     def _event_seen(self, delivery_id: str) -> bool:
         with self._lock:
@@ -885,10 +935,19 @@ class WaitingLedger:
             )
             apply_current = current_head == head_sha
             if kind == "CI" and apply_current:
+                failed = self._conn.execute(
+                    "SELECT 1 FROM ci_checks WHERE cycle_id=? AND head_sha=? AND state='FAILED' LIMIT 1",
+                    (cycle_id, head_sha),
+                ).fetchone()
+                passed = self._conn.execute(
+                    "SELECT 1 FROM ci_checks WHERE cycle_id=? AND head_sha=? AND state='PASSED' LIMIT 1",
+                    (cycle_id, head_sha),
+                ).fetchone()
+                aggregate = "FAILED" if failed is not None else ("PASSED" if passed is not None else "PENDING")
                 self._conn.execute(
                     "UPDATE cycles SET ci_state=?, ci_head=?, last_event_id=?, updated_at=? "
                     "WHERE cycle_id=?",
-                    (state, head_sha, event_id, now, cycle_id),
+                    (aggregate, head_sha, event_id, now, cycle_id),
                 )
             elif kind == "REVIEW" and apply_current:
                 self._conn.execute(
@@ -896,6 +955,109 @@ class WaitingLedger:
                     "WHERE cycle_id=?",
                     (state, head_sha, event_id, now, cycle_id),
                 )
+
+    def record_ci_check(
+        self,
+        cycle_id: str,
+        *,
+        head_sha: str,
+        finding_id: str,
+        state: str,
+        evidence_sha256: str = "",
+    ) -> None:
+        """Durable per-workflow/check result for the current HEAD."""
+        now = self._clock()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO ci_checks (cycle_id, head_sha, finding_id, state, "
+                "evidence_sha256, updated_at) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(cycle_id, head_sha, finding_id) DO UPDATE SET "
+                "state=excluded.state, evidence_sha256=excluded.evidence_sha256, "
+                "updated_at=excluded.updated_at",
+                (cycle_id, head_sha, finding_id, state, evidence_sha256, now),
+            )
+            failed = self._conn.execute(
+                "SELECT 1 FROM ci_checks WHERE cycle_id=? AND head_sha=? AND state='FAILED' LIMIT 1",
+                (cycle_id, head_sha),
+            ).fetchone()
+            passed = self._conn.execute(
+                "SELECT 1 FROM ci_checks WHERE cycle_id=? AND head_sha=? AND state='PASSED' LIMIT 1",
+                (cycle_id, head_sha),
+            ).fetchone()
+            aggregate = "FAILED" if failed is not None else ("PASSED" if passed is not None else "PENDING")
+            self._conn.execute(
+                "UPDATE cycles SET ci_state=?, ci_head=?, updated_at=? "
+                "WHERE cycle_id=? AND head_sha=?",
+                (aggregate, head_sha, now, cycle_id, head_sha),
+            )
+
+    def commit_ready(
+        self,
+        cycle_id: str,
+        head_sha: str,
+        decision: str,
+        acceptance_json: str,
+        handoff_id: str,
+    ) -> Cycle:
+        """Persist a READY decision, status and handoff in one transaction."""
+        now = self._clock()
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT * FROM ready_decisions WHERE cycle_id=?",
+                (cycle_id,),
+            ).fetchone()
+            if existing is not None:
+                if str(existing["head_sha"]) != head_sha:
+                    raise RuntimeError("ready decision is bound to a different head")
+                existing_cycle = self.get_cycle(cycle_id)
+                if existing_cycle is None:
+                    raise RuntimeError(f"cycle {cycle_id} vanished during ready commit")
+                return existing_cycle
+            self._conn.execute(
+                "INSERT INTO ready_decisions "
+                "(cycle_id, head_sha, decision, acceptance_json, handoff_id, created_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (cycle_id, head_sha, decision, acceptance_json, handoff_id, now),
+            )
+            self._conn.execute(
+                "UPDATE cycles SET status='READY', active_repair_id=NULL, updated_at=? "
+                "WHERE cycle_id=? AND head_sha=?",
+                (now, cycle_id, head_sha),
+            )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO handoffs (handoff_id, cycle_id, kind, head_sha, "
+                "created_at, payload) VALUES (?,?,?,?,?,?)",
+                (handoff_id, cycle_id, "READY", head_sha, now, acceptance_json),
+            )
+        fresh = self.get_cycle(cycle_id)
+        if fresh is None:
+            raise RuntimeError(f"cycle {cycle_id} vanished during ready commit")
+        return fresh
+
+    def get_ready_decision(self, cycle_id: str, head_sha: str) -> Mapping[str, object] | None:
+        row = self._conn.execute(
+            "SELECT * FROM ready_decisions WHERE cycle_id=? AND head_sha=?",
+            (cycle_id, head_sha),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_ready_decision(
+        self,
+        cycle_id: str,
+        head_sha: str,
+        decision: str,
+        acceptance_json: str,
+        handoff_id: str,
+    ) -> None:
+        """Persist the first acceptance decision for a cycle/head (fail-closed)."""
+        now = self._clock()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO ready_decisions "
+                "(cycle_id, head_sha, decision, acceptance_json, handoff_id, created_at) "
+                "VALUES (?,?,?,?,?,?) ON CONFLICT(cycle_id) DO NOTHING",
+                (cycle_id, head_sha, decision, acceptance_json, handoff_id, now),
+            )
 
     def set_status(self, cycle_id: str, status: str, *, reason: str = "") -> None:
         with self._lock, self._conn:
@@ -1116,15 +1278,16 @@ class WaitingLedger:
             ).fetchone()
             if row is None:
                 return
-            self._conn.execute(
-                "UPDATE repairs SET status='UNKNOWN', updated_at=? WHERE repair_id=?",
-                (now, repair_id),
+            _fenced_repair_update(
+                self._conn,
+                repair_id=repair_id,
+                cycle_id=row["cycle_id"],
+                status="UNKNOWN",
+                cycle_status="UNKNOWN",
+                reason=reason,
+                now=now,
             )
-            self._conn.execute(
-                "UPDATE cycles SET status='UNKNOWN', last_error=?, updated_at=? "
-                "WHERE cycle_id=?",
-                (reason[:500], now, row["cycle_id"]),
-            )
+            self._conn.commit()
 
     def mark_repair_failed(self, repair_id: str, reason: str) -> None:
         now = self._clock()
@@ -1134,20 +1297,16 @@ class WaitingLedger:
             ).fetchone()
             if row is None:
                 return
-            self._conn.execute(
-                "UPDATE repairs SET status='FAILED', updated_at=? WHERE repair_id=?",
-                (now, repair_id),
+            _fenced_repair_update(
+                self._conn,
+                repair_id=repair_id,
+                cycle_id=row["cycle_id"],
+                status="FAILED",
+                cycle_status="WAITING_REPAIR",
+                reason=reason,
+                now=now,
             )
-            self._conn.execute(
-                "UPDATE cycles SET active_repair_id=NULL WHERE cycle_id=? "
-                "AND active_repair_id=?",
-                (row["cycle_id"], repair_id),
-            )
-            self._conn.execute(
-                "UPDATE cycles SET status='WAITING_REPAIR', last_error=?, updated_at=? "
-                "WHERE cycle_id=?",
-                (reason[:500], now, row["cycle_id"]),
-            )
+            self._conn.commit()
 
     def mark_repair_superseded(self, repair_id: str) -> None:
         now = self._clock()
@@ -1157,6 +1316,72 @@ class WaitingLedger:
                 "WHERE repair_id=? AND status IN ('SUBMITTED', 'RUNNING')",
                 (now, repair_id),
             )
+
+
+def _terminal_state(cycle: Cycle) -> str | None:
+    """Return the terminal state for a cycle, or None when it can still move."""
+    return cycle.status if cycle.status in _TERM else None
+
+
+def _fenced_repair_update(
+    conn: sqlite3.Connection,
+    *,
+    repair_id: str,
+    cycle_id: str,
+    status: str,
+    reason: str,
+    now: int,
+    cycle_status: str,
+    allowed: frozenset[str] = frozenset({"SUBMITTED", "RUNNING", "VERIFIED", "FAILED", "UNKNOWN"}),
+) -> bool:
+    """Apply a repair transition only when the repair is the current active
+    repair on the current head.  Stale/superseded/failed-terminal updates are
+    rejected without touching the cycle (or are explicitly superseded)."""
+    row = conn.execute("SELECT * FROM repairs WHERE repair_id=?", (repair_id,)).fetchone()
+    if row is None:
+        return False
+    cycle = conn.execute("SELECT * FROM cycles WHERE cycle_id=?", (cycle_id,)).fetchone()
+    if cycle is None:
+        return False
+    current = conn.execute(
+        "SELECT 1 FROM cycles WHERE cycle_id=? AND active_repair_id=?",
+        (cycle_id, repair_id),
+    ).fetchone()
+    if current is None or row["head_sha"] != cycle["head_sha"]:
+        conn.execute(
+            "UPDATE repairs SET status='SUPERSEDED', updated_at=? "
+            "WHERE repair_id=? AND status IN ('SUBMITTED','RUNNING','VERIFIED')",
+            (now, repair_id),
+        )
+        return False
+    if status in {"FAILED", "UNKNOWN"}:
+        # A FAILED attempt is terminal and is replaced by the next attempt;
+        # an UNKNOWN attempt is authoritative/uncertain and stays active so
+        # the coordinator cannot start a second economic attempt blindly.
+        if cycle_status == "WAITING_REPAIR":
+            conn.execute(
+                "UPDATE cycles SET active_repair_id=NULL, status=?, last_error=?, updated_at=? "
+                "WHERE cycle_id=? AND active_repair_id=?",
+                (cycle_status, reason[:500], now, cycle_id, repair_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE cycles SET status=?, last_error=?, updated_at=? "
+                "WHERE cycle_id=? AND active_repair_id=?",
+                (cycle_status, reason[:500], now, cycle_id, repair_id),
+            )
+    else:
+        conn.execute(
+            "UPDATE cycles SET active_repair_id=NULL, updated_at=? "
+            "WHERE cycle_id=? AND active_repair_id=?",
+            (now, cycle_id, repair_id),
+        )
+    conn.execute(
+        "UPDATE repairs SET status=?, updated_at=? WHERE repair_id=? AND status IN "
+        "('SUBMITTED','RUNNING','VERIFIED','FAILED','UNKNOWN')",
+        (status, now, repair_id),
+    )
+    return True
 
 
 def _repair_from_row(row: sqlite3.Row) -> RepairRecord:
@@ -1191,6 +1416,10 @@ def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def ready_handoff_id(cycle: Cycle, acceptance_json: str) -> str:
+    return "ready-" + digest(["ready-decision", cycle.cycle_id, cycle.head_sha, acceptance_json])
+
+
 class RecoveryCoordinator:
     def __init__(
         self,
@@ -1206,6 +1435,7 @@ class RecoveryCoordinator:
         acceptance: AcceptanceHook | None = None,
         clock: Callable[[], int] = _now,
         allowed_repositories: frozenset[str] = frozenset(),
+        authoritative_head: Callable[[str, int], str | None] | None = None,
     ) -> None:
         self.ledger = ledger
         self.control = control
@@ -1218,6 +1448,7 @@ class RecoveryCoordinator:
         self.acceptance = acceptance or NoopAcceptance()
         self.clock = clock
         self.allowed_repositories = allowed_repositories
+        self.authoritative_head = authoritative_head
         self._lock = threading.RLock()
 
     # ------------------------------------------------------------- public API
@@ -1401,6 +1632,17 @@ class RecoveryCoordinator:
             if signal.kind == "synchronize":
                 if signal.head_sha == cycle.head_sha:
                     return CycleAction(cycle.cycle_id, "NONE", "same-head", cycle=cycle)
+                if cycle.status in _TERM and cycle.status != "UNKNOWN":
+                    return CycleAction(cycle.cycle_id, "STALE", "terminal", cycle=cycle)
+                if self.authoritative_head is not None:
+                    authoritative = self.authoritative_head(cycle.repo, cycle.pr)
+                    if authoritative is not None and authoritative != signal.head_sha:
+                        return CycleAction(
+                            cycle.cycle_id,
+                            "STALE",
+                            "head-superseded-by-authoritative",
+                            cycle=cycle,
+                        )
                 if cycle.active_repair_id is not None:
                     self.ledger.mark_repair_superseded(cycle.active_repair_id)
                 self.ledger.reset_for_head(cycle.cycle_id, signal.head_sha)
@@ -1415,21 +1657,55 @@ class RecoveryCoordinator:
                         "closed-head-mismatch",
                         cycle=cycle,
                     )
-                if self._is_ready(cycle):
-                    ok, accepted, reason = self._acceptance(cycle)
-                    if not ok:
-                        self.ledger.mark_blocked(cycle.cycle_id, reason)
-                        return CycleAction(cycle.cycle_id, "BLOCKED", reason, cycle=cycle)
-                    payload = self._ready_payload(cycle)
-                    payload.update(accepted or {})
-                    self.ledger.set_status(cycle.cycle_id, "COMPLETE", reason="merged-ready")
-                    self.ledger.mark_handoff(
+                if cycle.status in ("BLOCKED", "UNKNOWN"):
+                    return CycleAction(
                         cycle.cycle_id,
-                        "READY",
-                        cycle.head_sha,
-                        payload,
+                        "BLOCKED",
+                        cycle.last_error or "merged-while-blocked",
+                        cycle=cycle,
                     )
-                    return CycleAction(cycle.cycle_id, "COMPLETE", "merged-ready", cycle=cycle)
+                if cycle.status in ("COMPLETE", "CLOSED"):
+                    return CycleAction(cycle.cycle_id, "NOOP", "terminal", cycle=cycle)
+                if cycle.status != "READY":
+                    action = self._evaluate(cycle)
+                    if action.action != "READY":
+                        self.ledger.mark_blocked(
+                            cycle.cycle_id, "merged-without-exact-head-readiness"
+                        )
+                        return CycleAction(
+                            cycle.cycle_id,
+                            "BLOCKED",
+                            "merged-without-exact-head-readiness",
+                            cycle=self.ledger.get_cycle(cycle.cycle_id) or cycle,
+                        )
+                    cycle = action.cycle or cycle
+                decision = self.ledger.get_ready_decision(cycle.cycle_id, cycle.head_sha)
+                if decision is None:
+                    self.ledger.mark_blocked(cycle.cycle_id, "merged-without-exact-head-readiness")
+                    return CycleAction(
+                        cycle.cycle_id,
+                        "BLOCKED",
+                        "merged-without-exact-head-readiness",
+                        cycle=cycle,
+                    )
+                if str(decision["decision"]) != "ACCEPTED":
+                    self.ledger.mark_blocked(cycle.cycle_id, "acceptance-rejected-persisted")
+                    return CycleAction(
+                        cycle.cycle_id,
+                        "BLOCKED",
+                        "acceptance-rejected-persisted",
+                        cycle=cycle,
+                    )
+                if str(decision["head_sha"]) != cycle.head_sha:
+                    self.ledger.mark_blocked(cycle.cycle_id, "closed-head-mismatch")
+                    return CycleAction(cycle.cycle_id, "BLOCKED", "closed-head-mismatch", cycle=cycle)
+                fresh = self.ledger.set_status(cycle.cycle_id, "COMPLETE", reason="merged-ready")
+                return CycleAction(
+                    cycle.cycle_id,
+                    "COMPLETE",
+                    "merged-ready",
+                    cycle=fresh,
+                )
             if merged:
                 self.ledger.mark_blocked(
                     cycle.cycle_id, "merged-without-exact-head-readiness"
@@ -1447,6 +1723,7 @@ class RecoveryCoordinator:
             if signal.head_sha != cycle.head_sha:
                 self.ledger.mark_wait(cycle.cycle_id, "CI", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
                 return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=self.ledger.get_cycle(cycle.cycle_id))
+            self._record_ci_check(cycle, signal, "FAILED")
             self.ledger.mark_wait(cycle.cycle_id, "CI", cycle.head_sha, "FAILED", event_id=event_id, evidence_sha256="".join(evidence))
             return self._ensure_repair(cycle, signal, "CI")
 
@@ -1461,6 +1738,7 @@ class RecoveryCoordinator:
             if signal.head_sha != cycle.head_sha:
                 self.ledger.mark_wait(cycle.cycle_id, "CI", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
                 return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=cycle)
+            self._record_ci_check(cycle, signal, "PASSED")
             self.ledger.mark_wait(cycle.cycle_id, "CI", cycle.head_sha, "PASSED", event_id=event_id, evidence_sha256="".join(evidence))
             fresh = self.ledger.get_cycle(cycle.cycle_id) or cycle
             return self._evaluate(fresh)
@@ -1474,6 +1752,20 @@ class RecoveryCoordinator:
             return self._evaluate(fresh)
 
         return CycleAction(cycle.cycle_id, "IGNORED", "unhandled-signal", cycle=cycle)
+
+    def _record_ci_check(
+        self,
+        cycle: Cycle,
+        signal: _Signal,
+        state: str,
+    ) -> None:
+        self.ledger.record_ci_check(
+            cycle.cycle_id,
+            head_sha=cycle.head_sha,
+            finding_id=signal.finding_id,
+            state=state,
+            evidence_sha256="".join(signal.evidence_sha256),
+        )
 
     def _ensure_repair(
         self, cycle: Cycle, signal: _Signal, source: str
@@ -1684,6 +1976,23 @@ class RecoveryCoordinator:
             event_revision=signal.event_revision,
         )
 
+    def _commit_ready(self, cycle: Cycle, decision: str, acceptance_json: str) -> Cycle:
+        """Atomically persist the acceptance decision and publish READY/handoff.
+
+        The ledger performs the decision row, cycle status and READY handoff in
+        one SQLite transaction.  A crash cannot leave a READY cycle with no
+        durable handoff/decision, and a replay cannot create a second READY
+        handoff for the same cycle/head.
+        """
+        handoff_id = ready_handoff_id(cycle, acceptance_json)
+        return self.ledger.commit_ready(
+            cycle.cycle_id,
+            cycle.head_sha,
+            decision,
+            acceptance_json,
+            handoff_id,
+        )
+
     def _acceptance(self, cycle: Cycle) -> tuple[bool, dict[str, object] | None, str]:
         """Return the authoritative AcceptanceHook decision for the current cycle."""
         try:
@@ -1700,20 +2009,50 @@ class RecoveryCoordinator:
         if cycle.active_repair_id is not None:
             return CycleAction(cycle.cycle_id, "REPAIRING", "active-repair", cycle=cycle)
         if cycle.ci_state == "PASSED" and cycle.review_state == "PASSED" and cycle.ci_head == cycle.review_head == cycle.head_sha:
+            decision = self.ledger.get_ready_decision(cycle.cycle_id, cycle.head_sha)
+            if decision is not None:
+                if str(decision["decision"]) != "ACCEPTED":
+                    self.ledger.mark_blocked(cycle.cycle_id, "acceptance-rejected-persisted")
+                    return CycleAction(
+                        cycle.cycle_id,
+                        "BLOCKED",
+                        "acceptance-rejected-persisted",
+                        cycle=self.ledger.get_cycle(cycle.cycle_id) or cycle,
+                    )
+                return CycleAction(
+                    cycle.cycle_id,
+                    "READY",
+                    "persisted-acceptance-decision",
+                    cycle=cycle,
+                )
             ok, accepted, reason = self._acceptance(cycle)
             if not ok:
+                payload = self._ready_payload(cycle)
+                payload.update(reason={"reason": reason})
+                self.ledger.record_ready_decision(
+                    cycle.cycle_id,
+                    cycle.head_sha,
+                    "REJECTED",
+                    json.dumps(payload, sort_keys=True, separators=(",", ":")),
+                    "",
+                )
                 self.ledger.mark_blocked(cycle.cycle_id, reason)
-                return CycleAction(cycle.cycle_id, "BLOCKED", reason, cycle=cycle)
+                return CycleAction(
+                    cycle.cycle_id,
+                    "BLOCKED",
+                    reason,
+                    cycle=self.ledger.get_cycle(cycle.cycle_id) or cycle,
+                )
             payload = self._ready_payload(cycle)
             payload.update(accepted or {})
-            self.ledger.set_status(cycle.cycle_id, "READY", reason="ci-and-review-passed")
-            self.ledger.mark_handoff(
+            acceptance_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            fresh = self._commit_ready(cycle, "ACCEPTED", acceptance_json)
+            return CycleAction(
                 cycle.cycle_id,
                 "READY",
-                cycle.head_sha,
-                payload,
+                "ci-and-review-passed",
+                cycle=fresh,
             )
-            return CycleAction(cycle.cycle_id, "READY", "ci-and-review-passed", cycle=cycle)
         # A durable FAILED wait is not a fresh authorization to repair: the
         # live event that produced it already went through admission and claim.
         # After a restart, re-emitting from the wait would duplicate an

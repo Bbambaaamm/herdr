@@ -264,13 +264,19 @@ def _head_sha(payload: Mapping[str, Any], event_type: str) -> str | None:
             candidates.append((pr.get("head") or {}).get("sha"))
         review = payload.get("review")
         if isinstance(review, Mapping):
-            candidates.append((review.get("pull_request") or {}).get("head", {}).get("sha"))
+            review_pr = review.get("pull_request")
+            if isinstance(review_pr, Mapping):
+                candidates.append((review_pr.get("head") or {}).get("sha"))
         comment = payload.get("comment")
         if isinstance(comment, Mapping):
-            candidates.append((comment.get("pull_request") or {}).get("head", {}).get("sha"))
+            comment_pr = comment.get("pull_request")
+            if isinstance(comment_pr, Mapping):
+                candidates.append((comment_pr.get("head") or {}).get("sha"))
         issue = payload.get("issue")
         if isinstance(issue, Mapping):
-            candidates.append((issue.get("pull_request") or {}).get("head", {}).get("sha"))
+            issue_pr = issue.get("pull_request")
+            if isinstance(issue_pr, Mapping):
+                candidates.append((issue_pr.get("head") or {}).get("sha"))
     for candidate in candidates:
         if type(candidate) is str and _HEX40.fullmatch(candidate) is not None:
             return candidate
@@ -283,18 +289,20 @@ def _pr_number(payload: Mapping[str, Any], head: str | None) -> int | None:
         if type(pr) is int and pr > 0:
             return pr
     if isinstance(payload.get("review"), Mapping):
-        pr = payload["review"].get("pull_request", {}).get("number") \
-            if isinstance(payload["review"].get("pull_request"), Mapping) else None
+        review_pr = payload["review"].get("pull_request")
+        pr = review_pr.get("number") if isinstance(review_pr, Mapping) else None
         if type(pr) is int and pr > 0:
             return pr
     if isinstance(payload.get("comment"), Mapping):
-        pr = payload["comment"].get("pull_request", {}).get("number") \
-            if isinstance(payload["comment"].get("pull_request"), Mapping) else None
+        comment_pr = payload["comment"].get("pull_request")
+        pr = comment_pr.get("number") if isinstance(comment_pr, Mapping) else None
         if type(pr) is int and pr > 0:
             return pr
     if isinstance(payload.get("issue"), Mapping):
         issue = payload["issue"]
-        if isinstance(issue.get("pull_request"), Mapping) and type(issue.get("number")) is int:
+        # A real issue_comment payload carries only a pull_request URL on the
+        # issue, not a full PR object.  The PR number is the issue number.
+        if type(issue.get("number")) is int and issue["number"] > 0:
             return issue["number"]
     for key in ("workflow_run", "check_suite"):
         obj = payload.get(key)
@@ -442,6 +450,10 @@ def _comment_signals(payload: Mapping[str, Any], *, event_type: str, repo: str,
             pr_obj = issue.get("pull_request")
         elif isinstance(issue, Mapping) and type(issue.get("number")) is int:
             pr_obj = issue
+    if not isinstance(pr_obj, Mapping) and pr_obj is None:
+        issue = payload.get("issue")
+        if isinstance(issue, Mapping) and type(issue.get("number")) is int:
+            pr_obj = issue
     if not isinstance(pr_obj, Mapping):
         return ()
     try:
@@ -489,6 +501,8 @@ def parse_event(
     secret: str,
     now: int,
     received_at: int | None = None,
+    head_resolver: Callable[[int], str | None] | None = None,
+    pr_resolver: Callable[[int], Mapping[str, Any] | None] | None = None,
 ) -> GitHubEvent:
     """Verify, parse and normalize one raw webhook delivery.
 
@@ -566,6 +580,32 @@ def parse_event(
 
     head = _head_sha(payload, event_type)
     pr = _pr_number(payload, head)
+    if head is None and event_type in {"pull_request_review_comment", "issue_comment"} and type(pr) is int:
+        if head_resolver is not None:
+            resolved = head_resolver(pr)
+            if type(resolved) is str and _HEX40.fullmatch(resolved) is not None:
+                head = resolved
+        if head is None and pr_resolver is not None:
+            enriched = pr_resolver(pr)
+            if isinstance(enriched, Mapping):
+                resolved_head = enriched.get("head", {}).get("sha")
+                if type(resolved_head) is str and _HEX40.fullmatch(resolved_head) is not None:
+                    head = resolved_head
+        elif pr_resolver is not None:
+            enriched = pr_resolver(pr)
+            if isinstance(enriched, Mapping):
+                resolved_head = enriched.get("head", {}).get("sha")
+                if type(resolved_head) is str and _HEX40.fullmatch(resolved_head) is not None:
+                    head = resolved_head
+    if (
+        event_type in {"pull_request_review_comment", "issue_comment"}
+        and payload.get("action") == "deleted"
+    ):
+        return GitHubEvent(
+            delivery_id, event_type, action, repository, pr, head, event_at,
+            received_at if received_at is not None else now, False,
+            "ignored-deleted-comment", payload=payload,
+        )
     if head is None or pr is None:
         return GitHubEvent(delivery_id, event_type, action,
                            repository, pr, head, event_at,
@@ -609,10 +649,22 @@ def parse_event(
                 else:
                     ignored.append("untrusted_or_stale_review")
     elif event_type in {"pull_request_review_comment", "issue_comment"}:
+        review_pull_request = payload.get("pull_request")
+        if not isinstance(review_pull_request, Mapping):
+            issue = payload.get("issue")
+            if isinstance(issue, Mapping) and isinstance(issue.get("pull_request"), Mapping):
+                review_pull_request = issue.get("pull_request")
+            elif type(pr) is int:
+                if pr_resolver is not None:
+                    enriched = pr_resolver(pr)
+                    if isinstance(enriched, Mapping):
+                        review_pull_request = enriched
+                if not isinstance(review_pull_request, Mapping):
+                    review_pull_request = {"number": pr, "head": {"sha": head}}
         signals.extend(_comment_signals(payload, event_type=event_type, repo=repository,
                                         pr=pr, head=head, now=now,
                                         trusted=config.trusted_reviewers,
-                                        pull_request=payload.get("pull_request")))
+                                        pull_request=review_pull_request))
 
     if not signals:
         return GitHubEvent(

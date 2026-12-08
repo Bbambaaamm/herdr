@@ -882,6 +882,8 @@ def _parse(
     delivery: str = "delivery-1",
     secret: str = SECRET,
     now: int = NOW,
+    head_resolver=None,
+    pr_resolver=None,
 ) -> GitHubEvent:
     raw, headers = _signed(payload, event_type=event_type, delivery=delivery, secret=secret)
     return parse_event(
@@ -891,6 +893,8 @@ def _parse(
         secret=secret,
         now=now,
         received_at=now,
+        head_resolver=head_resolver,
+        pr_resolver=pr_resolver,
     )
 
 
