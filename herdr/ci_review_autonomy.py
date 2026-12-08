@@ -352,9 +352,8 @@ class SchedulerRepairDispatcher:
         )
         if not child_permissions:
             raise RepairSubmitError("no-permitted-repair-permissions")
-        workspace_key = cycle.workspace.rstrip("/").rsplit("/", 1)[-1] or "workspace"
         ownership = ChildOwnership(
-            write_scope=(WriteScope("directory", workspace_key),),
+            write_scope=(WriteScope("directory", "."),),
             decision_scope=(),
             hard_dependencies=(),
             shared_dependencies=(),
@@ -791,13 +790,20 @@ class WaitingLedger:
                     now,
                 ),
             )
-            if kind == "CI":
+            current_head_row = self._conn.execute(
+                "SELECT head_sha FROM cycles WHERE cycle_id=?", (cycle_id,)
+            ).fetchone()
+            current_head = (
+                current_head_row["head_sha"] if current_head_row is not None else None
+            )
+            apply_current = current_head == head_sha
+            if kind == "CI" and apply_current:
                 self._conn.execute(
                     "UPDATE cycles SET ci_state=?, ci_head=?, last_event_id=?, updated_at=? "
                     "WHERE cycle_id=?",
                     (state, head_sha, event_id, now, cycle_id),
                 )
-            else:
+            elif kind == "REVIEW" and apply_current:
                 self._conn.execute(
                     "UPDATE cycles SET review_state=?, review_head=?, last_event_id=?, updated_at=? "
                     "WHERE cycle_id=?",
@@ -1003,6 +1009,11 @@ class WaitingLedger:
             self._conn.execute(
                 "UPDATE repairs SET status='FAILED', updated_at=? WHERE repair_id=?",
                 (now, repair_id),
+            )
+            self._conn.execute(
+                "UPDATE cycles SET active_repair_id=NULL WHERE cycle_id=? "
+                "AND active_repair_id=?",
+                (row["cycle_id"], repair_id),
             )
             self._conn.execute(
                 "UPDATE cycles SET status='WAITING_REPAIR', last_error=?, updated_at=? "
@@ -1234,49 +1245,21 @@ class RecoveryCoordinator:
 
         if signal.kind == "ci_pass":
             if signal.head_sha != cycle.head_sha:
-                if cycle.active_repair_id is not None:
-                    self._complete_repair_for_new_head(cycle, signal.head_sha, evidence, event_id, "CI")
-                    cycle = self.ledger.get_cycle(cycle.cycle_id) or cycle
-                else:
-                    self.ledger.mark_wait(cycle.cycle_id, "CI", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
-                    return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=cycle)
+                self.ledger.mark_wait(cycle.cycle_id, "CI", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
+                return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=cycle)
             self.ledger.mark_wait(cycle.cycle_id, "CI", cycle.head_sha, "PASSED", event_id=event_id, evidence_sha256="".join(evidence))
             fresh = self.ledger.get_cycle(cycle.cycle_id) or cycle
             return self._evaluate(fresh)
 
         if signal.kind == "review_pass":
             if signal.head_sha != cycle.head_sha:
-                if cycle.active_repair_id is not None:
-                    self._complete_repair_for_new_head(cycle, signal.head_sha, evidence, event_id, "REVIEW")
-                    cycle = self.ledger.get_cycle(cycle.cycle_id) or cycle
-                else:
-                    self.ledger.mark_wait(cycle.cycle_id, "REVIEW", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
-                    return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=cycle)
+                self.ledger.mark_wait(cycle.cycle_id, "REVIEW", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
+                return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=cycle)
             self.ledger.mark_wait(cycle.cycle_id, "REVIEW", cycle.head_sha, "PASSED", event_id=event_id, evidence_sha256="".join(evidence))
             fresh = self.ledger.get_cycle(cycle.cycle_id) or cycle
             return self._evaluate(fresh)
 
         return CycleAction(cycle.cycle_id, "IGNORED", "unhandled-signal", cycle=cycle)
-
-    def _complete_repair_for_new_head(
-        self, cycle: Cycle, new_head: str, evidence: tuple[str, ...], event_id: str, kind: str
-    ) -> None:
-        assert cycle.active_repair_id is not None
-        self.ledger.complete_repair(
-            cycle.active_repair_id,
-            status="DONE",
-            new_head=new_head,
-            evidence_sha256="".join(evidence),
-        )
-        self.ledger.reset_for_head(cycle.cycle_id, new_head)
-        self.ledger.mark_wait(
-            cycle.cycle_id,
-            kind,
-            new_head,
-            "PASSED",
-            event_id=event_id,
-            evidence_sha256="".join(evidence),
-        )
 
     def _ensure_repair(
         self, cycle: Cycle, signal: _Signal, source: str
@@ -1443,6 +1426,11 @@ class RecoveryCoordinator:
 
     def _defect(self, cycle: Cycle, signal: _Signal, source: str) -> DefectObservation:
         evidence = tuple(signal.evidence_sha256)
+        # finding_identity and the subject use the stable check/workflow
+        # identity.  check_run_id and event_revision are delivery/run identity
+        # and stay out of the semantic fingerprint (a redelivery or a re-run of
+        # the same check on the same head is the same defect).
+        stable_finding = signal.finding_id or signal.event_revision
         if source == "REVIEW":
             return DefectObservation(
                 source=DefectSource.REVIEW_COMMENT,
@@ -1450,10 +1438,10 @@ class RecoveryCoordinator:
                 repository=cycle.repo,
                 commit_sha=signal.head_sha,
                 ref=f"refs/pull/{cycle.pr}/head",
-                subject=(f"pr-{cycle.pr}", f"review-{signal.finding_id or signal.event_revision}"),
+                subject=(f"pr-{cycle.pr}", f"review-{stable_finding}"),
                 observed_at=self.clock(),
                 evidence_sha256=evidence,
-                finding_identity=signal.finding_id or signal.event_revision,
+                finding_identity=stable_finding,
                 workflow="review",
                 check_run_id=signal.finding_id or signal.event_revision,
                 event_revision=signal.event_revision,
@@ -1464,10 +1452,10 @@ class RecoveryCoordinator:
             repository=cycle.repo,
             commit_sha=signal.head_sha,
             ref=f"refs/pull/{cycle.pr}/head",
-            subject=(f"pr-{cycle.pr}", f"run-{signal.event_revision}"),
+            subject=(f"pr-{cycle.pr}", f"workflow-{signal.workflow or stable_finding}"),
             observed_at=self.clock(),
             evidence_sha256=evidence,
-            finding_identity=signal.finding_id or signal.event_revision,
+            finding_identity=stable_finding,
             workflow=signal.workflow or "workflow",
             check_run_id=signal.check_run_id or signal.event_revision,
             event_revision=signal.event_revision,

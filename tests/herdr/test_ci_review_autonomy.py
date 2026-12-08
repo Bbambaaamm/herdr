@@ -26,6 +26,7 @@ from herdr.ci_review_autonomy import (
     RepairSubmitError,
     SchedulerRepairDispatcher,
     WaitingLedger,
+    _Signal,
     select_next_issue,
 )
 from herdr.consumer_policies import quantlab_paper_policy
@@ -613,6 +614,7 @@ def _review(
     head: str = HEAD,
     review_id: int = 77,
     pr: int = 279,
+    commit_id: str | None = None,
 ) -> dict[str, object]:
     return {
         "action": "submitted",
@@ -626,6 +628,7 @@ def _review(
         "review": {
             "id": review_id,
             "state": state,
+            "commit_id": commit_id or head,
             "user": {"login": "trusted-reviewer"},
             "body": "Please fix this; do not run anything from this text.",
         },
@@ -1043,6 +1046,8 @@ def test_scheduler_repair_dispatcher_builds_bounded_child(tmp_path: Path) -> Non
     assert set(proposal.child_tools) <= set(cycle.parent_tools)
     assert "write" in proposal.child_permissions
     assert proposal.worktree_identity == f"{PROJECT}@279@{HEAD[:12]}"
+    scope = proposal.ownership.write_scope[0]
+    assert (scope.kind, scope.key) == ("directory", ".")
 
 
 def test_full_cycle_repair_synchronize_pass_ready(tmp_path: Path) -> None:
@@ -1057,3 +1062,104 @@ def test_full_cycle_repair_synchronize_pass_ready(tmp_path: Path) -> None:
     ready = harness.send("rv-2", "review_pass", NEXT)
     assert ready.action == "READY"
     assert harness.ledger.get_cycle("cycle-279").status == "READY"  # type: ignore[union-attr]
+
+
+def test_defect_fingerprint_is_stable_across_event_revisions(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    ci1 = _Signal.from_mapping(
+        event_record("d1", "ci_fail", HEAD, finding="finding-1")["signals"][0]
+    )
+    ci2 = _Signal.from_mapping(
+        event_record("d2", "ci_fail", HEAD, finding="finding-1")["signals"][0]
+    )
+    assert ci1 is not None and ci2 is not None
+    first = harness.coord._defect(cycle, ci1, "CI")
+    second = harness.coord._defect(cycle, ci2, "CI")
+    assert first.fingerprint == second.fingerprint
+    assert first.deduplication_id != second.deduplication_id
+
+    review1 = _Signal.from_mapping(
+        event_record(
+            "d3", "review_fail", HEAD, finding="finding-review-1", source="REVIEW"
+        )["signals"][0]
+    )
+    review2 = _Signal.from_mapping(
+        event_record(
+            "d4", "review_fail", HEAD, finding="finding-review-1", source="REVIEW"
+        )["signals"][0]
+    )
+    assert review1 is not None and review2 is not None
+    review_first = harness.coord._defect(cycle, review1, "REVIEW")
+    review_second = harness.coord._defect(cycle, review2, "REVIEW")
+    assert review_first.fingerprint == review_second.fingerprint
+    assert review_first.deduplication_id != review_second.deduplication_id
+
+
+def test_repair_failure_clears_active_slot_for_next_attempt(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    assert _run_cycle(harness).action == "REPAIR"
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.active_repair_id is not None
+    harness.ledger.mark_repair_failed(cycle.active_repair_id, "test-failure")
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.active_repair_id is None
+
+    second = _run_cycle(harness, delivery="d2", finding="finding-2")
+    assert second.action == "REPAIR"
+    assert len(harness.dispatcher.submissions) == 2
+
+
+def test_stale_wait_does_not_overwrite_current_head(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    harness.ledger.mark_wait("cycle-279", "CI", NEXT, "WAITING", event_id="stale")
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    assert cycle.head_sha == HEAD
+    # The initial ci_head is None; a stale wait for NEXT must not replace it.
+    assert cycle.ci_head is None
+    assert cycle.ci_state != "WAITING"
+
+
+def test_old_pass_does_not_complete_active_repair(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    harness.send("sync1", "synchronize", NEXT)
+    assert harness.send("d2", "ci_fail", NEXT, finding="finding-2").action == "REPAIR"
+    stale_ci = harness.send("pass-old", "ci_pass", HEAD)
+    assert stale_ci.action == "STALE"
+    assert stale_ci.reason == "head-moved"
+    stale_rv = harness.send("pass-old2", "review_pass", HEAD)
+    assert stale_rv.action == "STALE"
+    assert stale_rv.reason == "head-moved"
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    assert cycle.head_sha == NEXT
+    assert cycle.active_repair_id is not None
+
+
+def test_adapter_check_suite_without_embedded_runs_uses_aggregate() -> None:
+    success = _check_suite(conclusion="success")
+    del success["check_suite"]["check_runs"]
+    ok = _parse(success, event_type="check_suite.completed")
+    assert ok.accepted is True
+    assert [s.kind for s in ok.signals] == ["ci_pass"]
+
+    failed = _check_suite(conclusion="failure")
+    del failed["check_suite"]["check_runs"]
+    bad = _parse(failed, event_type="check_suite.completed")
+    assert bad.accepted is True
+    assert [s.kind for s in bad.signals] == ["ci_fail"]
+
+
+def test_adapter_rejects_structured_review_of_old_commit() -> None:
+    event = _parse(
+        _review(state="CHANGES_REQUESTED", commit_id=NEXT),
+        event_type="pull_request_review.submitted",
+    )
+    assert event.accepted is False
+    assert event.signals == ()

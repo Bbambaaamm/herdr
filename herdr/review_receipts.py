@@ -160,8 +160,13 @@ def receipt_from_review(
         return None
     if type(reviewer) is not str or _TOKEN.fullmatch(reviewer) is None:
         return None
+    commit_id = review.get("commit_id")
+    if type(commit_id) is not str or _HEX40.fullmatch(commit_id) is None:
+        return None
+    if commit_id != head:
+        return None
     return ReviewReceipt(
-        head_sha=head,
+        head_sha=commit_id,
         verdict=state,
         finding_id=f"review-{review_id}",
         review_id=review_id,

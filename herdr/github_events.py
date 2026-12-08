@@ -335,8 +335,10 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
     suite = payload["check_suite"]
     conclusion = suite.get("conclusion")
     runs = suite.get("check_runs")
-    if type(runs) is not list:
+    if runs is not None and type(runs) is not list:
         return ()
+    if not isinstance(runs, list):
+        runs = []
     if head != suite.get("head_sha"):
         return ()
     if conclusion in _CI_PASSES and all(
