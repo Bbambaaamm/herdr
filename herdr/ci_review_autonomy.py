@@ -361,6 +361,16 @@ class SchedulerRepairDispatcher:
             handoff_ref=f"handoff:{cycle.cycle_id}:{plan.cycle_id[-6:]}",
         )
         child_task = self._objective(cycle, plan)
+        # Bind the original worktree by its real identity (path|dev:ino), not
+        # a synthetic repo/pr/head string.  A missing workspace is a hard
+        # submit failure: the child must not run against an unverified path.
+        try:
+            workspace_stat = Path(cycle.workspace).stat()
+        except OSError as exc:
+            raise RepairSubmitError("worktree-identity-unavailable") from exc
+        worktree_identity = (
+            f"{cycle.workspace}|{workspace_stat.st_dev}:{workspace_stat.st_ino}"
+        )
         proposal_obj = ChildProposal(
             parent_role=cycle.parent_role,
             parent_tools=cycle.parent_tools,
@@ -371,7 +381,7 @@ class SchedulerRepairDispatcher:
             child_fallback_model=self.fallback_model,
             parent_permissions=cycle.parent_permissions,
             child_permissions=child_permissions,
-            worktree_identity=f"{cycle.repo}@{cycle.pr}@{cycle.head_sha[:12]}",
+            worktree_identity=worktree_identity,
             ownership=ownership,
         )
         node = self.scheduler.spawn_child(cycle.task_id, proposal_obj)
@@ -505,7 +515,8 @@ class WaitingLedger:
                     cycle_id TEXT REFERENCES cycles(cycle_id),
                     state TEXT NOT NULL,
                     reason TEXT NOT NULL DEFAULT '',
-                    payload_sha256 TEXT NOT NULL
+                    payload_sha256 TEXT NOT NULL,
+                    payload TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS handoffs (
                     handoff_id TEXT PRIMARY KEY,
@@ -520,6 +531,18 @@ class WaitingLedger:
                 CREATE INDEX IF NOT EXISTS idx_repairs_cycle ON repairs(cycle_id);
                 """
             )
+            # Durable replay needs the original event, not only its digest.
+            # Older ledgers predate the payload column; new rows are always
+            # written with it, and an old RECEIVED row is recovered as UNKNOWN
+            # rather than silently lost.
+            event_columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(events)").fetchall()
+            }
+            if "payload" not in event_columns:
+                self._conn.execute(
+                    "ALTER TABLE events ADD COLUMN payload TEXT NOT NULL DEFAULT ''"
+                )
 
     # ------------------------------------------------------------------ cycle
     def open_cycle(self, binding: CycleBinding) -> Cycle:
@@ -725,12 +748,14 @@ class WaitingLedger:
                 str(event.get("received_at", "")),
             ]
         )
+        event_payload = json.dumps(dict(event), sort_keys=True, default=str)
         with self._lock, self._conn:
             try:
                 self._conn.execute(
                     "INSERT INTO events (delivery_id, event_type, action, repository, pr, "
-                    "head_sha, event_at, received_at, cycle_id, state, reason, payload_sha256) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "head_sha, event_at, received_at, cycle_id, state, reason, "
+                    "payload_sha256, payload) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         delivery,
                         str(event.get("event_type", "")),
@@ -744,6 +769,7 @@ class WaitingLedger:
                         state,
                         reason,
                         payload_sha,
+                        event_payload,
                     ),
                 )
                 return "INSERTED"
@@ -758,6 +784,18 @@ class WaitingLedger:
                 "UPDATE events SET state=?, reason=? WHERE delivery_id=?",
                 (state, reason, delivery_id),
             )
+
+    def iter_events(self, states: Sequence[str]) -> list[dict[str, object]]:
+        if not states:
+            return []
+        marks = ",".join("?" for _ in states)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM events WHERE state IN ({marks}) "
+                "ORDER BY received_at, delivery_id",
+                tuple(states),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     # ----------------------------------------------------------------- waits
     def mark_wait(
@@ -872,7 +910,7 @@ class WaitingLedger:
                     kind,
                     head_sha,
                     self._clock(),
-                    _json_bytes(payload),
+                    json.dumps(dict(payload), sort_keys=True, default=str),
                 ),
             )
 
@@ -954,7 +992,48 @@ class WaitingLedger:
             ).fetchone()
             if row is None:
                 raise KeyError(repair_id)
-            cycle_id = row["cycle_id"]
+            repair_row = self._conn.execute(
+                "SELECT * FROM repairs WHERE repair_id=?", (repair_id,)
+            ).fetchone()
+            if repair_row is None:
+                raise KeyError(repair_id)
+            cycle_row = self._conn.execute(
+                "SELECT * FROM cycles WHERE cycle_id=?", (row["cycle_id"],)
+            ).fetchone()
+            if cycle_row is None:
+                raise KeyError(row["cycle_id"])
+            cycle = self._cycle_from_row(cycle_row)
+            # Fencing: completion is accepted only for the repair that is still
+            # the cycle's current active repair and still on the cycle head.
+            # A late completion from a superseded repair must not clear a newer
+            # active repair or move a newer head.
+            if cycle.active_repair_id != repair_id or cycle.head_sha != repair_row["head_sha"]:
+                self._conn.execute(
+                    "UPDATE repairs SET status='SUPERSEDED', updated_at=? "
+                    "WHERE repair_id=? AND status IN ('SUBMITTED', 'RUNNING', 'VERIFIED')",
+                    (now, repair_id),
+                )
+                self._conn.commit()
+                raise RepairUnverifiedError("repair-not-current-active")
+            if status == "DONE":
+                if (
+                    handle is None
+                    or handle.repair_id != repair_id
+                    or handle.task_id != repair_row["task_id"]
+                    or handle.fence != repair_row["fence"]
+                ):
+                    raise RepairUnverifiedError("repair-completion-unverified")
+                if not repair_row["takeover_verified"]:
+                    raise RepairUnverifiedError("repair-takeover-not-verified")
+            elif handle is not None:
+                # The first SUBMITTED binds the handle.  A later completion
+                # cannot swap to a different task/fence while the repair is live.
+                if repair_row["task_id"] and (
+                    handle.repair_id != repair_id
+                    or handle.task_id != repair_row["task_id"]
+                    or handle.fence != repair_row["fence"]
+                ):
+                    raise RepairUnverifiedError("repair-handle-mismatch")
             task_id = handle.task_id if handle is not None else ""
             fence = handle.fence if handle is not None else 0
             self._conn.execute(
@@ -971,13 +1050,13 @@ class WaitingLedger:
                 ),
             )
             if new_head is not None:
-                self._reset_locked(self.get_cycle(cycle_id), new_head, now)  # type: ignore[arg-type]
+                self._reset_locked(self.get_cycle(cycle["cycle_id"]), new_head, now)  # type: ignore[arg-type]
             elif status == "DONE":
                 self._conn.execute(
                     "UPDATE cycles SET active_repair_id=NULL, status='WAITING_CI', "
-                    "ci_state='PENDING', review_state='PENDING', ci_head=NULL, review_head=NULL, "
-                    "last_error='', updated_at=? WHERE cycle_id=?",
-                    (now, cycle_id),
+                    "ci_state='PENDING', review_state='PENDING', ci_head=NULL, "
+                    "review_head=NULL, last_error='', updated_at=? WHERE cycle_id=?",
+                    (now, row["cycle_id"]),
                 )
 
     def mark_repair_unknown(self, repair_id: str, reason: str) -> None:
@@ -1149,14 +1228,59 @@ class RecoveryCoordinator:
                     pass
                 return CycleAction(cycle.cycle_id, "UNKNOWN", reason, cycle=cycle)
 
+    def _replay_received_events(self) -> list[CycleAction]:
+        """Re-apply events that survived a crash in RECEIVED.
+
+        The original payload is stored in the ledger; only its digest was
+        available before this fix.  Replaying is idempotent at the cycle/repair
+        level because the event is finalized PROCESSED only after the cycle
+        transition, and a redelivery is still deduped by delivery ID.
+        """
+        actions: list[CycleAction] = []
+        for row in self.ledger.iter_events(("RECEIVED",)):
+            delivery = str(row["delivery_id"])
+            payload = str(row.get("payload") or "")
+            cycle_id = row.get("cycle_id")
+            if not payload:
+                self.ledger.finalize_event(delivery, "UNKNOWN", "received-event-without-payload")
+                continue
+            try:
+                event = json.loads(payload)
+            except Exception as exc:  # noqa: BLE001 - fail closed on a corrupt payload
+                self.ledger.finalize_event(
+                    delivery, "UNKNOWN", f"received-event-payload:{type(exc).__name__}"
+                )
+                continue
+            if not isinstance(event, Mapping):
+                self.ledger.finalize_event(delivery, "UNKNOWN", "received-event-not-mapping")
+                continue
+            cycle = self.ledger.get_cycle(str(cycle_id)) if cycle_id else None
+            if cycle is None:
+                self.ledger.finalize_event(delivery, "ORPHAN", "recovered-cycle-missing")
+                continue
+            try:
+                action = self._apply_signals(cycle, event)
+                self.ledger.finalize_event(delivery, "PROCESSED", "recovered")
+                actions.append(action)
+            except Exception as exc:  # noqa: BLE001 - fail closed; never a second attempt
+                reason = f"{type(exc).__name__}: {exc}"[:500]
+                try:
+                    self.ledger.finalize_event(delivery, "UNKNOWN", reason)
+                    self.ledger.mark_unknown(cycle.cycle_id, reason)
+                except Exception:  # noqa: BLE001,S110 - bookkeeping must not mask UNKNOWN
+                    pass
+                actions.append(CycleAction(cycle.cycle_id, "UNKNOWN", reason, cycle=cycle))
+        return actions
+
     def drain(self) -> list[CycleAction]:
-        """Re-evaluate non-terminal cycles after a restart.
+        """Replay durable RECEIVED events, then re-evaluate non-terminal cycles.
 
         This is not a timer or a second scheduler: it is an idempotent read
         over the durable waiting state.  It never creates a repair for a cycle
         that has no delivered failure signal.
         """
         actions: list[CycleAction] = []
+        actions.extend(self._replay_received_events())
         for cycle in self.ledger.iter_cycles():
             if cycle.active_repair_id is not None:
                 repair = self.ledger.get_repair(cycle.active_repair_id)
@@ -1222,11 +1346,17 @@ class RecoveryCoordinator:
                     self._ready_payload(cycle),
                 )
                 return CycleAction(cycle.cycle_id, "COMPLETE", "merged-ready", cycle=cycle)
-            self.ledger.set_status(
-                cycle.cycle_id,
-                "COMPLETE" if merged else "CLOSED",
-                reason="closed" + ("-merged" if merged else ""),
-            )
+            if merged:
+                self.ledger.mark_blocked(
+                    cycle.cycle_id, "merged-without-exact-head-readiness"
+                )
+                return CycleAction(
+                    cycle.cycle_id,
+                    "BLOCKED",
+                    "merged-without-exact-head-readiness",
+                    cycle=cycle,
+                )
+            self.ledger.set_status(cycle.cycle_id, "CLOSED", reason="closed")
             return CycleAction(cycle.cycle_id, "CLOSED", "closed", cycle=cycle)
 
         if signal.kind == "ci_fail":
@@ -1467,12 +1597,28 @@ class RecoveryCoordinator:
         if cycle.active_repair_id is not None:
             return CycleAction(cycle.cycle_id, "REPAIRING", "active-repair", cycle=cycle)
         if cycle.ci_state == "PASSED" and cycle.review_state == "PASSED" and cycle.ci_head == cycle.review_head == cycle.head_sha:
+            try:
+                accepted = self.acceptance.on_ready(cycle)
+            except Exception as exc:  # noqa: BLE001 - acceptance must fail closed
+                self.ledger.mark_blocked(
+                    cycle.cycle_id, f"acceptance-failed:{type(exc).__name__}"
+                )
+                return CycleAction(
+                    cycle.cycle_id, "BLOCKED", "acceptance-failed", cycle=cycle
+                )
+            if not isinstance(accepted, Mapping) or accepted.get("ready") is False:
+                self.ledger.mark_blocked(cycle.cycle_id, "acceptance-not-ready")
+                return CycleAction(
+                    cycle.cycle_id, "BLOCKED", "acceptance-not-ready", cycle=cycle
+                )
+            payload = self._ready_payload(cycle)
+            payload.update(dict(accepted))
             self.ledger.set_status(cycle.cycle_id, "READY", reason="ci-and-review-passed")
             self.ledger.mark_handoff(
                 cycle.cycle_id,
                 "READY",
                 cycle.head_sha,
-                self._ready_payload(cycle),
+                payload,
             )
             return CycleAction(cycle.cycle_id, "READY", "ci-and-review-passed", cycle=cycle)
         # A durable FAILED wait is not a fresh authorization to repair: the
@@ -1488,6 +1634,7 @@ class RecoveryCoordinator:
             cycle.ci_state == "PASSED"
             and cycle.review_state == "PASSED"
             and cycle.ci_head == cycle.review_head == cycle.head_sha
+            and cycle.active_repair_id is None
         )
 
     def _ready_payload(self, cycle: Cycle) -> dict[str, object]:

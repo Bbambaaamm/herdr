@@ -17,6 +17,7 @@ import pytest
 
 from herdr.admission import AdmissionControl, AuditLog, PlanBudget, ResourceUsage
 from herdr.ci_review_autonomy import (
+    AcceptanceHook,
     BacklogIssue,
     CycleAction,
     CycleBinding,
@@ -24,6 +25,7 @@ from herdr.ci_review_autonomy import (
     RepairHandle,
     RepairPlan,
     RepairSubmitError,
+    RepairUnverifiedError,
     SchedulerRepairDispatcher,
     WaitingLedger,
     _Signal,
@@ -148,6 +150,7 @@ class Harness:
         budget: BudgetProbe | None = None,
         capacity: CapacityProbe | None = None,
         model: ModelProbe | None = None,
+        acceptance: AcceptanceHook | None = None,
         max_repairs: int = 3,
         allowed: frozenset[str] = frozenset({PROJECT}),
     ) -> None:
@@ -185,6 +188,7 @@ class Harness:
             budget=self.budget,
             capacity=self.capacity,
             model=self.model,
+            acceptance=acceptance,
             clock=lambda: NOW,
         )
 
@@ -240,7 +244,16 @@ def _run_cycle(
 def _done(harness: Harness, cycle_id: str = "cycle-279") -> None:
     cycle = harness.ledger.get_cycle(cycle_id)
     assert cycle is not None and cycle.active_repair_id is not None
-    harness.ledger.complete_repair(cycle.active_repair_id, status="DONE")
+    repair = harness.ledger.get_repair(cycle.active_repair_id)
+    assert repair is not None and repair.task_id and repair.fence
+    handle = RepairHandle(
+        repair_id=repair.repair_id,
+        task_id=repair.task_id,
+        fence=repair.fence,
+        attempt=repair.attempt,
+        submitted_at=repair.submitted_at,
+    )
+    harness.ledger.complete_repair(repair.repair_id, handle=handle, status="DONE")
 
 
 def test_ci_failure_submits_once_and_dedupes_delivery(tmp_path: Path) -> None:
@@ -305,6 +318,47 @@ def test_restart_during_waiting_does_not_resubmit(tmp_path: Path) -> None:
     assert len(dispatcher.submissions) == 1
 
 
+def test_received_event_is_recovered_after_restart(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    # Simulate a crash after the ledger recorded the event as RECEIVED but
+    # before the coordinator finalized it as PROCESSED.
+    event = event_record("d1", "ci_fail", HEAD, finding="finding-1")
+    assert (
+        harness.ledger.record_event(
+            event, cycle_id="cycle-279", state="RECEIVED"
+        )
+        == "INSERTED"
+    )
+
+    reopened = WaitingLedger(tmp_path / "ledger.sqlite")
+    dispatcher = FakeDispatcher()
+    coord = RecoveryCoordinator(
+        reopened,
+        control=harness.control,
+        usage=harness.usage,
+        journal=harness.journal,
+        dispatcher=dispatcher,
+        allowed_repositories=frozenset({PROJECT}),
+        budget=harness.budget,
+        capacity=harness.capacity,
+        model=harness.model,
+        clock=lambda: NOW,
+    )
+    actions = coord.drain()
+    assert any(action.action == "REPAIR" for action in actions)
+    assert len(dispatcher.submissions) == 1
+    # The recovered event is durable and a second drain does not resubmit.
+    processed = {
+        row["delivery_id"]: row
+        for row in reopened.iter_events(("PROCESSED", "DUPLICATE", "UNKNOWN", "ORPHAN"))
+    }
+    assert processed["d1"]["state"] == "PROCESSED"
+    second_actions = coord.drain()
+    assert all(action.action != "REPAIR" for action in second_actions)
+    assert len(dispatcher.submissions) == 1
+
+
 def test_review_pass_and_ci_pass_complete_only_at_same_head(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     harness.open()
@@ -315,6 +369,48 @@ def test_review_pass_and_ci_pass_complete_only_at_same_head(tmp_path: Path) -> N
     assert cycle is not None and cycle.status == "READY"
     handoffs = harness.ledger.handoffs("cycle-279")
     assert handoffs and handoffs[0]["kind"] == "READY"
+
+
+def test_acceptance_hook_is_called_before_ready(tmp_path: Path) -> None:
+    class RecordingAcceptance:
+        def __init__(self) -> None:
+            self.calls: list[object] = []
+
+        def on_ready(self, cycle: object) -> dict[str, object]:
+            self.calls.append(cycle)
+            return {
+                "ready": True,
+                "merge_authorized": True,
+                "acceptance_id": "acc-1",
+            }
+
+    acceptance = RecordingAcceptance()
+    harness = Harness(tmp_path, acceptance=acceptance)  # type: ignore[arg-type]
+    harness.open()
+    assert harness.send("ci1", "ci_pass", HEAD).action in {"NONE", "WAIT"}
+    action = harness.send("rv1", "review_pass", HEAD)
+    assert action.action == "READY"
+    assert len(acceptance.calls) == 1
+    assert acceptance.calls[0].head_sha == HEAD  # type: ignore[attr-defined]
+    handoffs = harness.ledger.handoffs("cycle-279")
+    assert handoffs and handoffs[-1]["kind"] == "READY"
+    payload = json.loads(str(handoffs[-1]["payload"]))
+    assert payload["acceptance_id"] == "acc-1"
+    assert payload["merge_authorized"] is True
+
+
+def test_acceptance_hook_can_block_ready(tmp_path: Path) -> None:
+    class RefusingAcceptance:
+        def on_ready(self, cycle: object) -> dict[str, object]:
+            return {"ready": False, "merge_authorized": False}
+
+    harness = Harness(tmp_path, acceptance=RefusingAcceptance())  # type: ignore[arg-type]
+    harness.open()
+    harness.send("ci1", "ci_pass", HEAD)
+    action = harness.send("rv1", "review_pass", HEAD)
+    assert action.action == "BLOCKED"
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.status == "BLOCKED"
 
 
 def test_ci_and_review_at_different_heads_are_not_complete(tmp_path: Path) -> None:
@@ -956,6 +1052,20 @@ def test_closed_merged_completes_and_unmerged_closes(tmp_path: Path) -> None:
     assert harness2.ledger.get_cycle("cycle-279").status == "CLOSED"  # type: ignore[union-attr]
 
 
+def test_closed_merged_without_exact_head_readiness_is_blocked(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    # A merge notification alone is not evidence that CI/review passed at HEAD.
+    action = harness.coord.handle(
+        event_record("close-unverified", "closed", HEAD, detail="merged")
+    )
+    assert action.action == "BLOCKED"
+    assert action.reason == "merged-without-exact-head-readiness"
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.status == "BLOCKED"
+    assert cycle.status != "COMPLETE"
+
+
 def test_trusted_review_comment_with_receipt_repairs(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     harness.open()
@@ -1027,6 +1137,8 @@ class _StubScheduler:
 
 def test_scheduler_repair_dispatcher_builds_bounded_child(tmp_path: Path) -> None:
     stub = _StubScheduler()
+    workspace = tmp_path / "work"
+    workspace.mkdir(parents=True, exist_ok=True)
     harness = Harness(tmp_path, dispatcher=SchedulerRepairDispatcher(stub))  # type: ignore[arg-type]
     harness.open()
     action = _run_cycle(harness)
@@ -1045,9 +1157,22 @@ def test_scheduler_repair_dispatcher_builds_bounded_child(tmp_path: Path) -> Non
     assert proposal.ownership.integration_owner == "task-279"
     assert set(proposal.child_tools) <= set(cycle.parent_tools)
     assert "write" in proposal.child_permissions
-    assert proposal.worktree_identity == f"{PROJECT}@279@{HEAD[:12]}"
+    info = workspace.stat()
+    assert proposal.worktree_identity == f"{workspace}|{info.st_dev}:{info.st_ino}"
+    assert proposal.worktree_identity != f"{PROJECT}@279@{HEAD[:12]}"
     scope = proposal.ownership.write_scope[0]
     assert (scope.kind, scope.key) == ("directory", ".")
+
+
+def test_scheduler_repair_dispatcher_fails_closed_without_worktree(tmp_path: Path) -> None:
+    stub = _StubScheduler()
+    harness = Harness(tmp_path, dispatcher=SchedulerRepairDispatcher(stub))  # type: ignore[arg-type]
+    harness.open()
+    action = _run_cycle(harness)
+    assert action.action == "UNKNOWN"
+    assert stub.proposal is None
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.status == "UNKNOWN"
 
 
 def test_full_cycle_repair_synchronize_pass_ready(tmp_path: Path) -> None:
@@ -1062,6 +1187,73 @@ def test_full_cycle_repair_synchronize_pass_ready(tmp_path: Path) -> None:
     ready = harness.send("rv-2", "review_pass", NEXT)
     assert ready.action == "READY"
     assert harness.ledger.get_cycle("cycle-279").status == "READY"  # type: ignore[union-attr]
+
+
+def test_repair_completion_is_fenced_to_current_active_repair(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    first = _run_cycle(harness)
+    assert first.action == "REPAIR"
+    first_repair = harness.ledger.get_repair(first.repair_id or "")
+    assert first_repair is not None and first_repair.task_id and first_repair.fence
+    first_handle = RepairHandle(
+        repair_id=first_repair.repair_id,
+        task_id=first_repair.task_id,
+        fence=first_repair.fence,
+        attempt=first_repair.attempt,
+        submitted_at=first_repair.submitted_at,
+    )
+    # Clear the first attempt so a newer repair becomes the current active one.
+    harness.ledger.mark_repair_failed(first_repair.repair_id, "test-failure")
+    second = _run_cycle(harness, delivery="d2", finding="finding-2")
+    assert second.action == "REPAIR"
+    assert second.repair_id != first_repair.repair_id
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.active_repair_id == second.repair_id
+
+    # A late completion of the older repair must not clear the newer active
+    # repair or move the cycle to WAITING_CI.
+    with pytest.raises(RepairUnverifiedError, match="repair-not-current-active"):
+        harness.ledger.complete_repair(
+            first_repair.repair_id, handle=first_handle, status="DONE"
+        )
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    assert cycle.status == "REPAIRING"
+    assert cycle.active_repair_id == second.repair_id
+    old = harness.ledger.get_repair(first_repair.repair_id)
+    assert old is not None and old.status == "FAILED"
+
+
+def test_repair_completion_after_head_move_is_fenced(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    first = _run_cycle(harness)
+    assert first.action == "REPAIR"
+    first_repair = harness.ledger.get_repair(first.repair_id or "")
+    assert first_repair is not None and first_repair.task_id and first_repair.fence
+    first_handle = RepairHandle(
+        repair_id=first_repair.repair_id,
+        task_id=first_repair.task_id,
+        fence=first_repair.fence,
+        attempt=first_repair.attempt,
+        submitted_at=first_repair.submitted_at,
+    )
+    syn = harness.send("sync1", "synchronize", NEXT)
+    assert syn.action == "WAIT" and syn.reason == "new-head"
+    # The synchronize already superseded the old repair; its late completion
+    # cannot resurrect the old head or complete the cycle.
+    with pytest.raises(RepairUnverifiedError, match="repair-not-current-active"):
+        harness.ledger.complete_repair(
+            first_repair.repair_id, handle=first_handle, status="DONE"
+        )
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    assert cycle.head_sha == NEXT
+    assert cycle.status == "WAITING_CI"
+    assert cycle.active_repair_id is None
+    old = harness.ledger.get_repair(first_repair.repair_id)
+    assert old is not None and old.status == "SUPERSEDED"
 
 
 def test_defect_fingerprint_is_stable_across_event_revisions(tmp_path: Path) -> None:
