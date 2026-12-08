@@ -16,6 +16,7 @@ import base64
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -191,15 +192,27 @@ def _queue_observed_epoch(queue: dict[str, Any]) -> int | None:
         return None
     if isinstance(raw, int):
         return raw
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return None
+        return int(raw)
     if isinstance(raw, str):
         text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
         try:
             parsed = datetime.fromisoformat(text)
         except ValueError:
+            parsed = None
+        if parsed is not None and parsed.tzinfo is not None:
+            return int(parsed.timestamp())
+        # Scheduler.snapshot() emits an epoch string such as "1767225600.0";
+        # accept finite numeric strings in addition to tz-aware ISO timestamps.
+        try:
+            value = float(text)
+        except ValueError:
             return None
-        if parsed.tzinfo is None:
+        if not math.isfinite(value):
             return None
-        return int(parsed.timestamp())
+        return int(value)
     return None
 
 

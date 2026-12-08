@@ -167,6 +167,12 @@ def parse_ipv4(output: str) -> list[str]:
 def writable_probe(path: str) -> tuple[bool, str | None]:
     if not path.startswith("/") or ".." in Path(path).parts:
         return False, "unsafe_probe_path"
+    absolute = os.path.abspath(path)
+    if os.path.realpath(absolute) != absolute:
+        # A symlinked probe path or ancestor can point at a different
+        # filesystem than the recorded path implies.  Refuse it rather than
+        # let placement credit the wrong device.
+        return False, "writable_probe_symlink_path"
     temporary: str | None = None
     try:
         if not os.path.isdir(path):

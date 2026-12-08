@@ -268,6 +268,19 @@ def test_host_probe_writable_probe_cleans_up_temporary_file(tmp_path):
         False,
         "unsafe_probe_path",
     )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(outside, target_is_directory=True)
+    assert host_probe.writable_probe(str(alias)) == (
+        False,
+        "writable_probe_symlink_path",
+    )
+    (outside / "nested").mkdir()
+    assert host_probe.writable_probe(str(alias / "nested")) == (
+        False,
+        "writable_probe_symlink_path",
+    )
 
 
 def test_host_probe_measurement_id_excludes_self():
@@ -326,6 +339,20 @@ def test_build_demand_empty_queue_is_known_but_missing_sources_are_not(tmp_path)
     assert demand["active_tasks_known"] is True
     assert demand["reservations_known"] is False
     assert demand["unassigned_active_tasks"] == 0
+
+
+def test_build_demand_accepts_scheduler_epoch_string_observation(tmp_path):
+    queue = _write_json(
+        tmp_path / "queue.json",
+        {
+            "observed_at": str(float(NOW)),
+            "tasks": [{"task_id": "running", "status": "running"}],
+        },
+    )
+    demand = collector._build_demand(queue, None, NOW)
+    assert demand["queue"]["fresh"] is True
+    assert demand["queue"]["observed_at_epoch"] == NOW
+    assert demand["unassigned_active_tasks"] == 1
 
 
 def test_build_demand_prefers_task_status_over_scheduler_state(tmp_path):
@@ -635,6 +662,57 @@ def test_collect_then_plan_end_to_end_uses_collected_bundle(tmp_path, monkeypatc
     assert decision["selected_host_id"] == "worker"
     assert decision["reservation_id"]
     assert decision["dry_run"] is True
+
+
+def test_planner_rejects_stale_queue_observation(tmp_path, monkeypatch):
+    policy_path = write_policy(tmp_path)
+    bundle_path = tmp_path / "bundle.json"
+    queue_path = _write_json(
+        tmp_path / "queue.json",
+        {"observed_at": NOW, "tasks": []},
+    )
+    admission_path = _write_json(tmp_path / "admission.json", {"entries": []})
+    monkeypatch.setattr(
+        collector,
+        "_collect_local",
+        lambda probe_path, probe_paths_b64, timeout=60: {
+            "ok": True,
+            "raw": _raw_probe(),
+        },
+    )
+    assert (
+        collector.main(
+            [
+                "--policy-file",
+                str(policy_path),
+                "--output",
+                str(bundle_path),
+                "--local",
+                "worker",
+                "--queue",
+                str(queue_path),
+                "--admission-registry",
+                str(admission_path),
+                "--now-epoch",
+                str(NOW),
+            ]
+        )
+        == 0
+    )
+    bundle = json.loads(bundle_path.read_text())
+    assert bundle["demand"]["queue"]["observed_at_epoch"] == NOW
+    bundle["demand"]["queue"]["observed_at_epoch"] = NOW - 301
+    bundle_path.write_text(json.dumps(bundle, sort_keys=True) + "\n", encoding="utf-8")
+    policy = load_distributed_policy(policy_path)
+    with pytest.raises(ValueError, match="bundle_queue_stale"):
+        plan_placement._load_bundle(
+            bundle_path.read_bytes(),
+            bundle_path,
+            policy,
+            300,
+            NOW,
+            hashlib.sha256(policy_path.read_bytes()).hexdigest(),
+        )
 
 
 def test_collect_main_refuses_output_that_would_clobber_inputs(tmp_path, monkeypatch):

@@ -32,6 +32,10 @@ from herdr.placement import (  # noqa: E402
 
 BUNDLE_SCHEMA = "herdr-distributed-inventory-bundle-1"
 DRY_RUN_SCHEMA = "herdr-placement-dry-run-1"
+# Mirror of the collector's queue freshness window
+# (collect_host_inventory.py); keep the two in sync.
+QUEUE_MAX_AGE_SECONDS = 300
+QUEUE_SKEW_SECONDS = 30
 
 
 def _read_json_bytes(path: Path) -> bytes:
@@ -93,6 +97,21 @@ def _load_bundle(
             raise ValueError("bundle_host_policy_mismatch")
         if host.planning_reserve_bytes != config.planning_reserve_bytes:
             raise ValueError("bundle_planning_reserve_mismatch")
+    demand = bundle.get("demand")
+    if isinstance(demand, dict):
+        queue = demand.get("queue")
+        if isinstance(queue, dict):
+            observed = queue.get("observed_at_epoch")
+            if observed is None:
+                if demand.get("active_tasks_known") is True:
+                    raise ValueError("bundle_queue_observation_invalid")
+            else:
+                observed = int(observed)
+                if (
+                    now_epoch - observed > QUEUE_MAX_AGE_SECONDS
+                    or observed - now_epoch > QUEUE_SKEW_SECONDS
+                ):
+                    raise ValueError("bundle_queue_stale")
     return bundle, inventories
 
 
