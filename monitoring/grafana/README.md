@@ -3,3 +3,4 @@ Not deployed. Node metrics require node_exporter; herdr_* metrics are proposed c
 
 The pure snapshot_exporter.render function projects source availability, snapshot age and bounded queue record counts only. No listener or scheduled publication is enabled. Other proposed metrics remain unimplemented.
 Router metrics are bounded snapshot gauges, not counters: never use rate/increase or sum over time as billed totals. Missing costs/tokens are omitted per provider. Agent state is observed status, not process liveness. Only Codex quota is available in this snapshot contract; other providers remain unknown.
+Endpoint application is a WSGI factory only. Bind privately with authenticated scrape transport before deployment; quota_reader must provide trusted bounded JSON and observation timestamp from a separate collector, never invoke agy per scrape. Account quota is not project usage. No production service installed.

@@ -55,6 +55,27 @@
           "expr": "herdr_snapshot_requests"
         }
       ]
+    },
+    {
+      "id": 3,
+      "title": "Antigravity shared quota",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "herdr_antigravity_quota_remaining_ratio"
+        }
+      ]
     }
   ],
   "templating": {

@@ -1541,3 +1541,16 @@ def test_monitoring_router_gauges_and_unknown_cost():
     assert 'herdr_snapshot_input_tokens{project="majak",provider="provider"} 12.0' in result
     assert 'herdr_snapshot_cost_usd{' not in result
     assert 'counter' not in result
+
+def test_quota_endpoint(tmp_path):
+    from monitoring.endpoint import application
+    from monitoring.quota import BUCKETS, render_quota
+    buckets=[dict(id=k,window=w,remaining_fraction=.5,reset_time='1970-01-01T00:00:00Z') for k,(_,w) in BUCKETS.items()]
+    raw=json.dumps(dict(status='SUCCESS',command=dict(name='usage',data=dict(groups=[dict(buckets=buckets)])))).encode()
+    assert 'claude_gpt_shared' in render_quota(raw)
+    assert 'reset_timestamp_seconds{' not in render_quota(raw)
+    app=application(str(snapshot_file(tmp_path)),('majak',),lambda:(raw,100),now=lambda:101)
+    status=[]; body=b''.join(app(dict(REQUEST_METHOD='GET',PATH_INFO='/metrics'),lambda s,h:status.append(s)))
+    assert status==['200 OK'] and b'quota_available 1' in body and b'quantlab' not in body
+    stale=application(str(tmp_path/'snapshot.json'),('majak',),lambda:(raw,0),now=lambda:101)
+    assert b'quota_available 0' in b''.join(stale(dict(REQUEST_METHOD='GET',PATH_INFO='/metrics'),lambda s,h:None))
