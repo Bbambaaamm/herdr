@@ -1576,3 +1576,13 @@ def test_metrics_auth_fail_closed(tmp_path):
     statuses=[]
     body=b''.join(app(dict(REQUEST_METHOD='GET',PATH_INFO='/metrics',HTTP_AUTHORIZATION='Bearer '+token),lambda s,h:statuses.append(s)))
     assert statuses==['200 OK'] and b'quantlab' not in body
+
+@pytest.mark.parametrize('bad',[None,123,[],{}])
+def test_quota_cache_wrong_type(tmp_path,bad):
+    from monitoring.collector import cached_metrics
+    p=tmp_path/'snapshot.json'; p.write_text(json.dumps({'observed_at':100,'metrics':bad}))
+    with pytest.raises(ValueError): cached_metrics(str(p),101)
+
+def test_collector_rejects_relative_path():
+    from monitoring.collector import collect
+    with pytest.raises(ValueError): collect('/bin/false','relative/snapshot.json')

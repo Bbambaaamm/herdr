@@ -25,6 +25,7 @@ def application(snapshot_path, profiles, quota_reader=None, now=time.time, quota
             try:
                 current=int(now()); body=render(read(snapshot_path,MAX_BYTES),profiles,current).encode()
                 if quota_reader is not None or quota_cache is not None:
+                    body+=b'# TYPE herdr_antigravity_quota_available gauge\n'
                     try:
                         if quota_cache is not None:
                             from monitoring.collector import cached_metrics
@@ -38,6 +39,6 @@ def application(snapshot_path, profiles, quota_reader=None, now=time.time, quota
                         body+=b'herdr_antigravity_quota_available 0\n'
             except (ValueError,OSError,TypeError,KeyError):
                 status='503 Service Unavailable'; body=b''
-        start(status,[('Content-Type','text/plain; version=0.0.4; charset=utf-8'),('Cache-Control','no-store'),('Content-Length',str(len(body)))])
+        start(status,[('Content-Type','text/plain; version=0.0.4; charset=utf-8'),('Cache-Control','no-store'),('Content-Length',str(len(body)))]+([('WWW-Authenticate','Bearer')] if status.startswith('401') else []))
         return [body]
     return app

@@ -1,10 +1,10 @@
 """Offline textfile projection; no listener, no runtime calls, no credentials."""
 import collections
-import json
+import math
 from agent_platform_dashboard.production_contract import decode, project
 
 def label(value):
-    return json.dumps(str(value), ensure_ascii=False)
+    return '"' + str(value).replace(chr(92), chr(92)*2).replace(chr(10), chr(92)+'n').replace('"', chr(92)+'"') + '"'
 
 def render(raw, profiles, now):
     snapshot = decode(raw)
@@ -42,5 +42,9 @@ def render(raw, profiles, now):
                 tasks.append(f'herdr_snapshot_queue_records{{project={label(s["profile"])},status={label(status)}}} {count}')
     for name, samples in sorted(metrics.items()):
         lines.append(f'# TYPE {name} gauge')
-        lines.extend(f'{name}{{{tags}}} {value}' for tags, value in samples)
+        unique = {}
+        for tags, value in samples:
+            if not math.isfinite(value) or tags in unique and unique[tags] != value: raise ValueError('invalid duplicate series')
+            unique[tags] = value
+        lines.extend(f'{name}{{{tags}}} {value}' for tags, value in unique.items())
     return '\n'.join(lines + ['# TYPE herdr_snapshot_queue_records gauge'] + tasks) + '\n'
