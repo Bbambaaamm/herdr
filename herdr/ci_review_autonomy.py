@@ -910,6 +910,9 @@ class WaitingLedger:
                 if cycle.status in _TERM or cycle.active_repair_id is not None:
                     self._conn.rollback()
                     return None
+                if cycle.head_sha != head_sha:
+                    self._conn.rollback()
+                    return None
                 if cycle.repairs_used >= cycle.max_repairs:
                     self._conn.rollback()
                     return None
@@ -1102,16 +1105,20 @@ class RecoveryCoordinator:
                 event, cycle_id=None, state="REJECTED", reason="missing-repository-or-pr"
             )
             return CycleAction("", "REJECTED", "missing-repository-or-pr")
-        cycle = self.ledger.get_cycle_for_pr(repo, pr)
-        if cycle is None:
-            self.ledger.record_event(
-                event, cycle_id=None, state="ORPHAN", reason="no-cycle-for-pr"
-            )
-            return CycleAction(cycle_id="", action="ORPHAN", reason="no-cycle-for-pr")
-        if self.ledger._event_seen(delivery):  # type: ignore[attr-defined]
-            self.ledger.finalize_event(delivery, "DUPLICATE", "already-processed")
-            return CycleAction(cycle.cycle_id, "DUPLICATE", "delivery-id-already-seen", cycle=cycle)
+        # Read and claim the cycle under the coordinator lock.  A cycle read
+        # outside the lock can be stale by the time a failure signal is applied;
+        # a concurrent synchronize/reset would then make the stale HEAD the plan
+        # and the submitted repair HEAD.
         with self._lock:
+            cycle = self.ledger.get_cycle_for_pr(repo, pr)
+            if cycle is None:
+                self.ledger.record_event(
+                    event, cycle_id=None, state="ORPHAN", reason="no-cycle-for-pr"
+                )
+                return CycleAction(cycle_id="", action="ORPHAN", reason="no-cycle-for-pr")
+            if self.ledger._event_seen(delivery):  # type: ignore[attr-defined]
+                self.ledger.finalize_event(delivery, "DUPLICATE", "already-processed")
+                return CycleAction(cycle.cycle_id, "DUPLICATE", "delivery-id-already-seen", cycle=cycle)
             inserted = self.ledger.record_event(
                 event, cycle_id=cycle.cycle_id, state="RECEIVED"
             )
@@ -1356,7 +1363,10 @@ class RecoveryCoordinator:
             evidence_sha256="".join(plan.evidence_sha256),
         )
         if claimed is None:
-            return CycleAction(cycle.cycle_id, "REPAIRING", "claim-lost", cycle=cycle)
+            fresh = self.ledger.get_cycle(cycle.cycle_id)
+            if fresh is not None and fresh.head_sha != cycle.head_sha:
+                return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=fresh)
+            return CycleAction(cycle.cycle_id, "REPAIRING", "claim-lost", cycle=fresh or cycle)
         try:
             handle = self.dispatcher.submit(cycle, plan, proposal)
         except RepairSubmitError as exc:

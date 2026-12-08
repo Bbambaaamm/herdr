@@ -100,8 +100,8 @@ explicitly authorized operator session.
 
 ## Verification
 
-- `tests/herdr/test_ci_review_autonomy.py`: 31 passed (offline, no model/network).
-- Focused relevant suite: 155 passed (`test_ci_review_autonomy`, `test_scheduler`,
+- `tests/herdr/test_ci_review_autonomy.py`: 32 passed (offline, no model/network).
+- Focused relevant suite: 156 passed (`test_ci_review_autonomy`, `test_scheduler`,
   `test_taskgraph`, `test_admission`).
 - `test_work_budget_runtime.py` has one environment-only failure: AF_UNIX path
   too long in the pytest temp path, unrelated to this change.

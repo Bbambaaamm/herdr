@@ -350,6 +350,29 @@ def test_old_head_results_are_stale(tmp_path: Path) -> None:
     assert harness.dispatcher.submissions == []
 
 
+def test_claim_repair_rejects_stale_head(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open(head=HEAD)
+    syn = harness.send("sync1", "synchronize", NEXT)
+    assert syn.action == "WAIT" and syn.reason == "new-head"
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.head_sha == NEXT
+
+    # A stale plan for the previous HEAD must not claim a repair.
+    assert (
+        harness.ledger.claim_repair(
+            "cycle-279",
+            fingerprint="fingerprint-stale",
+            head_sha=HEAD,
+            attempt=1,
+            evidence_sha256="evidence",
+        )
+        is None
+    )
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.repairs_used == 0
+
+
 def test_synchronize_does_not_repair_and_supersedes_repair(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     harness.open()
