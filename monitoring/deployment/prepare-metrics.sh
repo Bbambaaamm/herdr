@@ -49,11 +49,11 @@ with tarfile.open(sys.argv[1]) as t:
     if not required <= names: raise ValueError('missing required files')
     t.extractall(sys.argv[2],members=members,filter='data')
 PY
-openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj /CN=Herdr-Metrics-CA -addext basicConstraints=critical,CA:TRUE -keyout "$work/ca.key" -out "$work/ca.pem" 2>/dev/null
+openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj /CN=Herdr-Metrics-CA -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -keyout "$work/ca.key" -out "$work/ca.pem" 2>/dev/null
 openssl req -new -newkey rsa:2048 -nodes -subj /CN=10.77.0.1 -keyout "$work/tls-key.pem" -out "$work/server.csr" 2>/dev/null
-printf 'subjectAltName=IP:10.77.0.1\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' > "$work/extensions"
+printf 'subjectAltName=IP:10.77.0.1\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n' > "$work/extensions"
 openssl x509 -req -in "$work/server.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial -days 90 -extfile "$work/extensions" -out "$work/tls-cert.pem" 2>/dev/null
-openssl verify -CAfile "$work/ca.pem" -verify_ip 10.77.0.1 "$work/tls-cert.pem"
+openssl verify -x509_strict -purpose sslserver -CAfile "$work/ca.pem" -verify_ip 10.77.0.1 "$work/tls-cert.pem"
 openssl rand -hex 32 | tr -d '\n' > "$work/prometheus.token"
 sha256sum "$work/prometheus.token" | cut -d' ' -f1 > "$work/token-sha256"
 install -d -m 0755 /opt/herdr-metrics
