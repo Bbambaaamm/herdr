@@ -5,6 +5,7 @@ The separate physical-case capacity floor and margin remain unchanged.
 """
 from __future__ import annotations
 
+import math
 import os
 
 HERDR_REPOSITORY = "Bbambaaamm/herdr"
@@ -42,7 +43,9 @@ def memory_headroom_blocker() -> str | None:
         return "autonomy_memory_capacity_unavailable"
     if available < MEM_AVAILABLE_MIN_BYTES:
         return "autonomy_memory_headroom_insufficient"
-    if full_avg10 is not None and full_avg10 > 0:
+    if full_avg10 is None or not math.isfinite(full_avg10) or full_avg10 < 0:
+        return "autonomy_memory_pressure_unavailable"
+    if full_avg10 > 0:
         return "autonomy_memory_pressure_full"
     return None
 
