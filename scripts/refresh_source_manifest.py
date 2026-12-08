@@ -13,6 +13,7 @@ ROOTS = (
     Path("deploy"),
     Path("runtime"),
     Path("integrations"),
+    Path("monitoring"),
     Path("scripts"),
 )
 FILES = (

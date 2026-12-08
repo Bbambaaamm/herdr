@@ -13,6 +13,8 @@ from .production_io import read
 
 STATIC_ROOT = Path(__file__).resolve().with_name('static')
 ASSETS = {
+    '/agent-platform/control-center.css': ('control-center.css', 'text/css; charset=utf-8', 131072),
+    '/agent-platform/control-center.js': ('control-center.js', 'text/javascript; charset=utf-8', 131072),
     '/agent-platform/machine-city.css': ('machine-city.css', 'text/css; charset=utf-8', 131072),
     '/agent-platform/machine-city.js': ('machine-city.js', 'text/javascript; charset=utf-8', 2 * 1024 * 1024),
     '/agent-platform/machine-city-background.webp': ('machine-city-background.webp', 'image/webp', 1024 * 1024),
@@ -60,7 +62,7 @@ class Application:
             return error('405 Method Not Allowed')
         path = env.get('PATH_INFO')
         allowed = {'/agent-platform', '/agent-platform/', '/agent-platform/api/v1/overview',
-                   '/agent-platform/health', *ASSETS}
+                   '/agent-platform/health', '/agent-platform/control-center', *ASSETS}
         if env.get('QUERY_STRING', '') or path not in allowed:
             return error('404 Not Found')
         if path in ASSETS:
@@ -83,7 +85,7 @@ class Application:
             body = json.dumps(data, sort_keys=True, separators=(',', ':')).encode()
         else:
             try:
-                template = read(str(STATIC_ROOT / 'machine-city.html'), 65536).decode('utf-8')
+                template = read(str(STATIC_ROOT / ('control-center.html' if path == '/agent-platform/control-center' else 'machine-city.html')), 65536).decode('utf-8')
             except (OSError, UnicodeError, ValueError):
                 return error('503 Service Unavailable')
             sections = []

@@ -1511,3 +1511,23 @@ def test_filtered_fallback_cannot_claim_complete_canonical_child_runtime(tmp_pat
     rows, stamp = sources.live_swarm("quantlab", 200)
     assert rows[0]["runtime_status"] == "available"
     assert len(rows[0]["runtime_agents"]) == 2 and stamp == 194
+
+@pytest.mark.parametrize('path', ['/agent-platform/control-center', '/agent-platform/control-center.js', '/agent-platform/control-center.css'])
+def test_control_center_readonly_routes(tmp_path, auth, path):
+    app = Application(str(snapshot_file(tmp_path)), auth[0], now=lambda: 100)
+    assert request(app, path=path)[0].startswith('401')
+    assert request(app, auth[1], path)[0] == '200 OK'
+    assert request(app, auth[1], path, 'POST')[0].startswith('405')
+
+def test_control_center_stale(tmp_path, auth):
+    app = Application(str(snapshot_file(tmp_path)), auth[0], now=lambda: 191)
+    assert request(app, auth[1], '/agent-platform/control-center')[0].startswith('503')
+
+def test_monitoring_projection_scope_and_stale():
+    from monitoring.snapshot_exporter import render
+    raw = c.encode(c.unavailable(100))
+    result = render(raw, ('majak',), 101)
+    assert 'project="majak"' in result and 'quantlab' not in result
+    assert 'herdr_snapshot_queue_records{' not in result
+    with pytest.raises(ValueError):
+        render(raw, ('majak',), 191)
