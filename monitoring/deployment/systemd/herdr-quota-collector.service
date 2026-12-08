@@ -11,5 +11,7 @@ TimeoutStartSec=25
 NoNewPrivileges=yes
 ProtectSystem=strict
 PrivateTmp=yes
+UMask=0027
 ReadWritePaths=/var/lib/herdr-quota
+ReadWritePaths=/home/agentops/.gemini/antigravity-cli
 MemoryMax=256M

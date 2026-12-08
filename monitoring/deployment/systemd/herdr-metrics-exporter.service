@@ -1,6 +1,11 @@
 [Unit]
 Description=Herdr operator metrics exporter
 After=network-online.target wg-quick@wg-herdr.service
+Wants=network-online.target
+Requires=wg-quick@wg-herdr.service
+PartOf=wg-quick@wg-herdr.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
 [Service]
 User=herdrmetrics
 Group=herdrmetrics
@@ -9,12 +14,15 @@ WorkingDirectory=/opt/herdr-metrics/current
 LoadCredential=token-sha256:/etc/herdr-metrics/token-sha256
 LoadCredential=tls-cert:/etc/herdr-metrics/tls-cert.pem
 LoadCredential=tls-key:/etc/herdr-metrics/tls-key.pem
-ExecStart=/opt/herdr-metrics/venv/bin/gunicorn --workers 1 --threads 2 --timeout 15 --bind 10.77.0.1:9443 --certfile %d/tls-cert --keyfile %d/tls-key monitoring.service:factory()
+ExecStart=/usr/bin/gunicorn --config python:monitoring.tls_config --workers 1 --threads 2 --timeout 15 --bind 10.77.0.1:9443 --certfile %d/tls-cert --keyfile %d/tls-key monitoring.service:factory()
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 MemoryMax=256M
 Restart=on-failure
+RestartSec=10s
+IPAddressDeny=any
+IPAddressAllow=10.77.0.4/32
 [Install]
 WantedBy=multi-user.target
