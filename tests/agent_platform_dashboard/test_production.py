@@ -1511,3 +1511,92 @@ def test_filtered_fallback_cannot_claim_complete_canonical_child_runtime(tmp_pat
     rows, stamp = sources.live_swarm("quantlab", 200)
     assert rows[0]["runtime_status"] == "available"
     assert len(rows[0]["runtime_agents"]) == 2 and stamp == 194
+
+@pytest.mark.parametrize('path', ['/agent-platform/control-center', '/agent-platform/control-center.js', '/agent-platform/control-center.css'])
+def test_control_center_readonly_routes(tmp_path, auth, path):
+    app = Application(str(snapshot_file(tmp_path)), auth[0], now=lambda: 100)
+    assert request(app, path=path)[0].startswith('401')
+    assert request(app, auth[1], path)[0] == '200 OK'
+    assert request(app, auth[1], path, 'POST')[0].startswith('405')
+
+def test_control_center_stale(tmp_path, auth):
+    app = Application(str(snapshot_file(tmp_path)), auth[0], now=lambda: 191)
+    assert request(app, auth[1], '/agent-platform/control-center')[0].startswith('503')
+
+def test_monitoring_projection_scope_and_stale():
+    from monitoring.snapshot_exporter import render
+    raw = c.encode(c.unavailable(100))
+    result = render(raw, ('majak',), 101)
+    assert 'project="majak"' in result and 'quantlab' not in result
+    assert 'herdr_snapshot_queue_records{' not in result
+    with pytest.raises(ValueError):
+        render(raw, ('majak',), 191)
+
+def test_monitoring_router_gauges_and_unknown_cost():
+    from monitoring.snapshot_exporter import render
+    value = c.unavailable(100)
+    source = next(s for s in value['sources'] if s['profile']=='majak' and s['kind']=='router')
+    source.update(status='available', reason='ok', data_at=99, rows=[dict(task_id=None,actual_model='model',provider='provider',requests=2,input_tokens=12,output_tokens=3,cost_microusd=None,fallback_count=0,successful_requests=2,duration_ms=10,last_used_at=99)])
+    result=render(c.encode(value),('majak',),101)
+    assert 'herdr_snapshot_input_tokens{project="majak",provider="provider"} 12.0' in result
+    assert 'herdr_snapshot_cost_usd{' not in result
+    assert 'counter' not in result
+
+def test_quota_endpoint(tmp_path):
+    from monitoring.endpoint import application
+    from monitoring.quota import BUCKETS, render_quota
+    buckets=[dict(id=k,window=w,remaining_fraction=.5,reset_time='1970-01-01T00:00:00Z') for k,(_,w) in BUCKETS.items()]
+    raw=json.dumps(dict(status='SUCCESS',command=dict(name='usage',data=dict(groups=[dict(buckets=buckets)])))).encode()
+    assert 'claude_gpt_shared' in render_quota(raw)
+    assert 'reset_timestamp_seconds{' not in render_quota(raw)
+    token='a'*32; digest=hashlib.sha256(token.encode()).hexdigest()
+    env=dict(REQUEST_METHOD='GET',PATH_INFO='/metrics',HTTP_AUTHORIZATION='Bearer '+token)
+    app=application(str(snapshot_file(tmp_path)),('majak',),lambda:(raw,100),now=lambda:101,token_sha256=digest,allow_shared_quota=True)
+    status=[]; body=b''.join(app(env,lambda s,h:status.append(s)))
+    assert status==['200 OK'] and b'quota_available 1' in body and b'quantlab' not in body
+    stale=application(str(tmp_path/'snapshot.json'),('majak',),lambda:(raw,0),now=lambda:101,token_sha256=digest,allow_shared_quota=True)
+    assert b'quota_available 0' in b''.join(stale(env,lambda s,h:None))
+
+def test_quota_cache_rejects_stale_and_injection(tmp_path):
+    from monitoring.collector import cached_metrics
+    path=tmp_path/'snapshot.json'
+    path.write_text(json.dumps({'observed_at':100,'metrics':'injected_metric 1\n'}))
+    with pytest.raises(ValueError): cached_metrics(str(path),101)
+    with pytest.raises(ValueError): cached_metrics(str(path),191)
+
+def test_metrics_auth_fail_closed(tmp_path):
+    from monitoring.endpoint import application
+    token='b'*32; digest=hashlib.sha256(token.encode()).hexdigest()
+    app=application(str(snapshot_file(tmp_path)),('majak',),now=lambda:101,token_sha256=digest)
+    for header in (None,'Bearer '+('c'*32),'Basic '+token,'Bearer '+('b'*129)):
+        statuses=[]
+        assert b''.join(app(dict(REQUEST_METHOD='GET',PATH_INFO='/metrics',HTTP_AUTHORIZATION=header),lambda s,h:statuses.append(s)))==b''
+        assert statuses==['401 Unauthorized']
+    with pytest.raises(ValueError): application(str(tmp_path/'snapshot.json'),('majak',),lambda:None,token_sha256=digest)
+    statuses=[]
+    body=b''.join(app(dict(REQUEST_METHOD='GET',PATH_INFO='/metrics',HTTP_AUTHORIZATION='Bearer '+token),lambda s,h:statuses.append(s)))
+    assert statuses==['200 OK'] and b'quantlab' not in body
+
+@pytest.mark.parametrize('bad',[None,123,[],{}])
+def test_quota_cache_wrong_type(tmp_path,bad):
+    from monitoring.collector import cached_metrics
+    p=tmp_path/'snapshot.json'; p.write_text(json.dumps({'observed_at':100,'metrics':bad}))
+    with pytest.raises(ValueError): cached_metrics(str(p),101)
+
+def test_collector_rejects_relative_path():
+    from monitoring.collector import collect
+    with pytest.raises(ValueError): collect('/bin/false','relative/snapshot.json')
+
+
+def test_metrics_deployment_preserves_strict_tls_and_sandbox():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    installer = (root / "monitoring/deployment/prepare-metrics.sh").read_text()
+    unit = (root / "monitoring/deployment/systemd/herdr-metrics-exporter.service").read_text()
+    assert "keyUsage=critical,keyCertSign,cRLSign" in installer
+    assert "keyUsage=critical,digitalSignature,keyEncipherment" in installer
+    assert "openssl verify -x509_strict -purpose sslserver" in installer
+    assert "--no-control-socket" in unit
+    assert "ProtectSystem=strict" in unit
+    assert "IPAddressDeny=any" in unit
+    assert "IPAddressAllow=10.77.0.4/32" in unit

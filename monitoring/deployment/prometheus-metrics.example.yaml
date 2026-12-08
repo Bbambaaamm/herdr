@@ -1,0 +1,12 @@
+# Append this job to existing scrape_configs after admission.
+- job_name: herdr-operator-metrics
+  scheme: https
+  authorization:
+    type: Bearer
+    credentials_file: /etc/prometheus/herdr-metrics.token
+  tls_config:
+    ca_file: /etc/prometheus/herdr-metrics-ca.pem
+    server_name: 10.77.0.1
+    insecure_skip_verify: false
+  static_configs:
+    - targets: ['10.77.0.1:9443']

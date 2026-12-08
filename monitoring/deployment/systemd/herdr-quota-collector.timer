@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh Herdr operator quota cache
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target
