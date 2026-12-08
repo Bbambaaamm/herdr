@@ -1554,3 +1554,10 @@ def test_quota_endpoint(tmp_path):
     assert status==['200 OK'] and b'quota_available 1' in body and b'quantlab' not in body
     stale=application(str(tmp_path/'snapshot.json'),('majak',),lambda:(raw,0),now=lambda:101)
     assert b'quota_available 0' in b''.join(stale(dict(REQUEST_METHOD='GET',PATH_INFO='/metrics'),lambda s,h:None))
+
+def test_quota_cache_rejects_stale_and_injection(tmp_path):
+    from monitoring.collector import cached_metrics
+    path=tmp_path/'snapshot.json'
+    path.write_text(json.dumps({'observed_at':100,'metrics':'injected_metric 1\n'}))
+    with pytest.raises(ValueError): cached_metrics(str(path),101)
+    with pytest.raises(ValueError): cached_metrics(str(path),191)
