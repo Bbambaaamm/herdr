@@ -25,18 +25,17 @@ def application(snapshot_path, profiles, quota_reader=None, now=time.time, quota
             try:
                 current=int(now()); body=render(read(snapshot_path,MAX_BYTES),profiles,current).encode()
                 if quota_reader is not None or quota_cache is not None:
-                    body+=b'# TYPE herdr_antigravity_quota_available gauge\n'
                     try:
                         if quota_cache is not None:
                             from monitoring.collector import cached_metrics
                             quota = cached_metrics(quota_cache, current)
                         else:
                             raw, observed=quota_reader()
-                            if not 0<=current-observed<=90: raise ValueError('stale quota')
+                            if type(observed) is not int or not 0<=current-observed<=90: raise ValueError('stale quota')
                             quota = render_quota(raw)
-                        body+=quota.encode()+b'herdr_antigravity_quota_available 1\n'
+                        body+=quota.encode()+b'# TYPE herdr_antigravity_quota_available gauge\nherdr_antigravity_quota_available 1\n'
                     except (ValueError,KeyError,TypeError,OSError,OverflowError):
-                        body+=b'herdr_antigravity_quota_available 0\n'
+                        body+=b'# TYPE herdr_antigravity_quota_available gauge\nherdr_antigravity_quota_available 0\n'
             except (ValueError,OSError,TypeError,KeyError):
                 status='503 Service Unavailable'; body=b''
         start(status,[('Content-Type','text/plain; version=0.0.4; charset=utf-8'),('Cache-Control','no-store'),('Content-Length',str(len(body)))]+([('WWW-Authenticate','Bearer')] if status.startswith('401') else []))

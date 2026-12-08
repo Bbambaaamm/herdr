@@ -5,6 +5,7 @@ import subprocess
 import selectors
 import os
 import signal
+from pathlib import PurePosixPath
 import time
 from monitoring.quota import render_quota
 from agent_platform_dashboard.production_io import publication, publish, read
@@ -31,11 +32,13 @@ def bounded_usage(executable):
             return bytes(data)
         finally:
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
+                try: os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
                 proc.wait()
 
 
 def collect(executable, destination, *, now=time.time, runner=bounded_usage):
+    if any('..' in PurePosixPath(x).parts or str(PurePosixPath(x)) != x for x in (executable,destination)): raise ValueError('noncanonical path')
     if not executable.startswith('/') or not destination.startswith('/') or not destination.endswith('/snapshot.json'):
         raise ValueError('explicit absolute paths required')
     metrics = render_quota(runner(executable))
@@ -61,6 +64,7 @@ def cached_metrics(path, now):
         m=re.fullmatch(pattern,line)
         if not m or m.groups()[:3] in seen: raise ValueError('invalid cached metrics')
         kind,group,window,value=m.groups(); seen.add((kind,group,window))
+        if f'# TYPE herdr_antigravity_quota_{kind} gauge' not in headers: raise ValueError('missing type header')
         if not math.isfinite(float(value)): raise ValueError('invalid numeric value')
         if kind=='remaining_ratio':
             if not 0<=float(value)<=1: raise ValueError('invalid ratio')

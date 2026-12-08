@@ -15,7 +15,9 @@ def render_quota(raw):
             key=b['id']; provider,window=BUCKETS[key]; v=b['remaining_fraction']
             if key in seen or b['window']!=window or type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<=1: raise ValueError('invalid bucket')
             seen.add(key); tags=f'group="{provider}",window="{window}"'; lines.append(f'herdr_antigravity_quota_remaining_ratio{{{tags}}} {v}')
-            stamp=datetime.fromisoformat(b['reset_time']).timestamp()
+            dt=datetime.fromisoformat(b['reset_time'])
+            if dt.tzinfo is None: raise ValueError('timezone required')
+            stamp=dt.timestamp()
             if stamp>0: resets.append(f'herdr_antigravity_quota_reset_timestamp_seconds{{{tags}}} {stamp}')
     if seen!=set(BUCKETS): raise ValueError('incomplete quota')
     return '\n'.join(lines+['# TYPE herdr_antigravity_quota_reset_timestamp_seconds gauge']+resets)+'\n'
