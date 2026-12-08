@@ -1549,11 +1549,13 @@ def test_quota_endpoint(tmp_path):
     raw=json.dumps(dict(status='SUCCESS',command=dict(name='usage',data=dict(groups=[dict(buckets=buckets)])))).encode()
     assert 'claude_gpt_shared' in render_quota(raw)
     assert 'reset_timestamp_seconds{' not in render_quota(raw)
-    app=application(str(snapshot_file(tmp_path)),('majak',),lambda:(raw,100),now=lambda:101)
-    status=[]; body=b''.join(app(dict(REQUEST_METHOD='GET',PATH_INFO='/metrics'),lambda s,h:status.append(s)))
+    token='a'*32; digest=hashlib.sha256(token.encode()).hexdigest()
+    env=dict(REQUEST_METHOD='GET',PATH_INFO='/metrics',HTTP_AUTHORIZATION='Bearer '+token)
+    app=application(str(snapshot_file(tmp_path)),('majak',),lambda:(raw,100),now=lambda:101,token_sha256=digest,allow_shared_quota=True)
+    status=[]; body=b''.join(app(env,lambda s,h:status.append(s)))
     assert status==['200 OK'] and b'quota_available 1' in body and b'quantlab' not in body
-    stale=application(str(tmp_path/'snapshot.json'),('majak',),lambda:(raw,0),now=lambda:101)
-    assert b'quota_available 0' in b''.join(stale(dict(REQUEST_METHOD='GET',PATH_INFO='/metrics'),lambda s,h:None))
+    stale=application(str(tmp_path/'snapshot.json'),('majak',),lambda:(raw,0),now=lambda:101,token_sha256=digest,allow_shared_quota=True)
+    assert b'quota_available 0' in b''.join(stale(env,lambda s,h:None))
 
 def test_quota_cache_rejects_stale_and_injection(tmp_path):
     from monitoring.collector import cached_metrics
@@ -1561,3 +1563,16 @@ def test_quota_cache_rejects_stale_and_injection(tmp_path):
     path.write_text(json.dumps({'observed_at':100,'metrics':'injected_metric 1\n'}))
     with pytest.raises(ValueError): cached_metrics(str(path),101)
     with pytest.raises(ValueError): cached_metrics(str(path),191)
+
+def test_metrics_auth_fail_closed(tmp_path):
+    from monitoring.endpoint import application
+    token='b'*32; digest=hashlib.sha256(token.encode()).hexdigest()
+    app=application(str(snapshot_file(tmp_path)),('majak',),now=lambda:101,token_sha256=digest)
+    for header in (None,'Bearer '+('c'*32),'Basic '+token,'Bearer '+('b'*129)):
+        statuses=[]
+        assert b''.join(app(dict(REQUEST_METHOD='GET',PATH_INFO='/metrics',HTTP_AUTHORIZATION=header),lambda s,h:statuses.append(s)))==b''
+        assert statuses==['401 Unauthorized']
+    with pytest.raises(ValueError): application(str(tmp_path/'snapshot.json'),('majak',),lambda:None,token_sha256=digest)
+    statuses=[]
+    body=b''.join(app(dict(REQUEST_METHOD='GET',PATH_INFO='/metrics',HTTP_AUTHORIZATION='Bearer '+token),lambda s,h:statuses.append(s)))
+    assert statuses==['200 OK'] and b'quantlab' not in body
