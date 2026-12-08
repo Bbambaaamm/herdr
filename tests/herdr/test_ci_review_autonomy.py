@@ -62,6 +62,7 @@ def event_record(
     source: str = "CI",
     pr: int = 279,
     detail: str = "CI failure",
+    check_run_id: str = "",
 ) -> dict[str, object]:
     return {
         "delivery_id": delivery,
@@ -84,6 +85,7 @@ def event_record(
                 "detail": detail,
                 "source": source,
                 "event_revision": delivery,
+                "check_run_id": check_run_id,
                 "observed_at": NOW,
             }
         ],
@@ -235,9 +237,18 @@ class Harness:
         finding: str = "finding-1",
         source: str = "CI",
         pr: int = 279,
+        check_run_id: str = "",
     ) -> CycleAction:
         return self.coord.handle(
-            event_record(delivery, kind, head, finding=finding, source=source, pr=pr)
+            event_record(
+                delivery,
+                kind,
+                head,
+                finding=finding,
+                source=source,
+                pr=pr,
+                check_run_id=check_run_id,
+            )
         )
 
 
@@ -1549,6 +1560,40 @@ def test_old_pass_does_not_complete_active_repair(tmp_path: Path) -> None:
     assert cycle is not None
     assert cycle.head_sha == NEXT
     assert cycle.active_repair_id is not None
+
+
+def test_out_of_order_ci_completion_keeps_newer_failure(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    newer_failure = harness.send(
+        "d200", "ci_fail", HEAD, finding="finding-1", check_run_id="200"
+    )
+    assert newer_failure.action == "REPAIR"
+    assert len(harness.dispatcher.submissions) == 1
+
+    # An older execution (run 100) arriving later must not overwrite the
+    # newer failure or publish a passing aggregate.
+    harness.send("d100", "ci_pass", HEAD, finding="finding-1", check_run_id="100")
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    checks = {str(c["finding_id"]): c for c in cycle.ci_checks}
+    assert checks["finding-1"]["state"] == "FAILED"
+    assert checks["finding-1"]["check_run_id"] == "200"
+    assert cycle.ci_state == "FAILED"
+    assert cycle.status != "READY"
+    assert len(harness.dispatcher.submissions) == 1
+
+
+def test_newer_ci_success_replaces_older_failure(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    harness.send("d100", "ci_fail", HEAD, finding="finding-1", check_run_id="100")
+    harness.send("d200", "ci_pass", HEAD, finding="finding-1", check_run_id="200")
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    checks = {str(c["finding_id"]): c for c in cycle.ci_checks}
+    assert checks["finding-1"]["state"] == "PASSED"
+    assert checks["finding-1"]["check_run_id"] == "200"
 
 
 def test_adapter_check_suite_without_embedded_runs_uses_aggregate() -> None:

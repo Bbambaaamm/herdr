@@ -464,6 +464,28 @@ class SchedulerRepairDispatcher:
         )
 
 
+def _is_newer_ci_execution(
+    existing_run: str, existing_observed: int, new_run: str, new_observed: int
+) -> bool:
+    """Return True when a CI execution should replace a stored result.
+
+    GitHub check/workflow execution IDs are monotonic per workflow/check.
+    When both sides have IDs, the higher ID wins.  When only one side has an
+    ID, a strictly later observation is required before replacing.  When
+    neither has an ID (legacy/synthetic delivery), preserve the old
+    delivery-order behavior; the live CI adapter always supplies an ID.
+    """
+    if existing_run and new_run:
+        if existing_run.isdigit() and new_run.isdigit():
+            return int(new_run) > int(existing_run)
+        return new_run > existing_run
+    if existing_run or new_run:
+        if existing_observed and new_observed:
+            return new_observed > existing_observed
+        return False
+    return True
+
+
 class WaitingLedger:
     """Transactional SQLite ledger.  One connection per instance; use a lock.
 
@@ -546,6 +568,8 @@ class WaitingLedger:
                     state TEXT NOT NULL,
                     evidence_sha256 TEXT NOT NULL DEFAULT '',
                     updated_at INTEGER NOT NULL,
+                    check_run_id TEXT NOT NULL DEFAULT '',
+                    observed_at INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (cycle_id, head_sha, finding_id)
                 );
                 CREATE TABLE IF NOT EXISTS ready_decisions (
@@ -599,6 +623,22 @@ class WaitingLedger:
                 CREATE INDEX IF NOT EXISTS idx_repairs_cycle ON repairs(cycle_id);
                 """
             )
+            # CI fences by execution identity, not delivery order.  Older
+            # ledgers predate the check_run_id/observed_at columns; add them
+            # with defaults so existing rows remain readable (unknown
+            # execution IDs fall back to the legacy path in record_ci_check).
+            ci_columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(ci_checks)").fetchall()
+            }
+            if "check_run_id" not in ci_columns:
+                self._conn.execute(
+                    "ALTER TABLE ci_checks ADD COLUMN check_run_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "observed_at" not in ci_columns:
+                self._conn.execute(
+                    "ALTER TABLE ci_checks ADD COLUMN observed_at INTEGER NOT NULL DEFAULT 0"
+                )
             # Durable replay needs the original event, not only its digest.
             # Older ledgers predate the payload column; new rows are always
             # written with it, and an old RECEIVED row is recovered as UNKNOWN
@@ -964,17 +1004,49 @@ class WaitingLedger:
         finding_id: str,
         state: str,
         evidence_sha256: str = "",
+        check_run_id: str = "",
+        observed_at: int = 0,
     ) -> None:
-        """Durable per-workflow/check result for the current HEAD."""
+        """Durable per-workflow/check result for the current HEAD.
+
+        A newer execution (higher check_run_id) may replace an older result.
+        An older execution arriving late must not overwrite a newer failure,
+        because that could publish READY for a HEAD whose newest CI still
+        failed.  Events without an execution ID keep the legacy
+        delivery-order path (the live CI adapter always supplies it).
+        """
         now = self._clock()
         with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT check_run_id, observed_at FROM ci_checks "
+                "WHERE cycle_id=? AND head_sha=? AND finding_id=?",
+                (cycle_id, head_sha, finding_id),
+            ).fetchone()
+            if existing is not None and not _is_newer_ci_execution(
+                str(existing["check_run_id"] or ""),
+                int(existing["observed_at"] or 0),
+                check_run_id,
+                observed_at,
+            ):
+                return
             self._conn.execute(
                 "INSERT INTO ci_checks (cycle_id, head_sha, finding_id, state, "
-                "evidence_sha256, updated_at) VALUES (?,?,?,?,?,?) "
+                "evidence_sha256, updated_at, check_run_id, observed_at) "
+                "VALUES (?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(cycle_id, head_sha, finding_id) DO UPDATE SET "
                 "state=excluded.state, evidence_sha256=excluded.evidence_sha256, "
-                "updated_at=excluded.updated_at",
-                (cycle_id, head_sha, finding_id, state, evidence_sha256, now),
+                "updated_at=excluded.updated_at, "
+                "check_run_id=excluded.check_run_id, observed_at=excluded.observed_at",
+                (
+                    cycle_id,
+                    head_sha,
+                    finding_id,
+                    state,
+                    evidence_sha256,
+                    now,
+                    check_run_id,
+                    observed_at,
+                ),
             )
             failed = self._conn.execute(
                 "SELECT 1 FROM ci_checks WHERE cycle_id=? AND head_sha=? AND state='FAILED' LIMIT 1",
@@ -1765,6 +1837,8 @@ class RecoveryCoordinator:
             finding_id=signal.finding_id,
             state=state,
             evidence_sha256="".join(signal.evidence_sha256),
+            check_run_id=signal.check_run_id,
+            observed_at=signal.observed_at,
         )
 
     def _ensure_repair(
@@ -2097,6 +2171,7 @@ class _Signal:
     event_revision: str
     workflow: str = ""
     check_run_id: str = ""
+    observed_at: int = 0
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, object]) -> _Signal | None:
@@ -2115,6 +2190,7 @@ class _Signal:
                 event_revision=str(value["event_revision"]),
                 workflow=str(value.get("workflow", "") or ""),
                 check_run_id=str(value.get("check_run_id", "") or ""),
+                observed_at=_as_int(value.get("observed_at", 0), 0),
             )
         except (KeyError, TypeError, ValueError):
             return None
