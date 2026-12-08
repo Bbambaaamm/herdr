@@ -1,0 +1,1543 @@
+"""Durable waiting and bounded repair for CI/review results (#53).
+
+This module adds the missing edge between GitHub results and the existing
+#100 admission gate plus the existing scheduler.  It deliberately does not
+contain a scheduler, a queue, a model, or a timer:
+
+* :class:`WaitingLedger` is a durable, transactional record of the waiting
+  cycle, its HEAD bindings, repair attempts, and delivery IDs.
+* :class:`RecoveryCoordinator` is event-driven.  ``handle`` processes one
+  validated GitHub event; ``drain`` re-reads non-terminal cycles after a
+  restart.  Nothing here wakes on a clock.
+* :class:`SchedulerRepairDispatcher` submits a bounded child through the
+  existing scheduler/ownership path and verifies the new durable fencing
+  token.  It never submits an unverified attempt.
+
+Safety properties implemented here (tests in
+``tests/herdr/test_ci_review_autonomy.py``): exact-HEAD binding, delivery-ID
+idempotency, semantic dedup through the #100 journal, owner/task binding,
+budget/capacity/model probes, one active repair per cycle, a hard repair
+ceiling, no second attempt after UNKNOWN, and a READY decision only when CI
+and review PASS at the same HEAD.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol, cast
+
+from herdr.admission import AdmissionControl, ResourceUsage
+from herdr.child_ownership import ChildOwnership, WriteScope
+from herdr.defect_admission import (
+    DecisionJournal,
+    DefectCategory,
+    DefectContext,
+    DefectObservation,
+    DefectSource,
+)
+from herdr.defect_event_bridge import propose_defect
+from herdr.defect_event_bridge import repair_tools as _writer_tools
+from herdr.evidence import digest
+from herdr.scheduler import ChildProposal, DenyDecision, DynamicChildScheduler
+
+_SCHEMA = "herdr-ci-review-autonomy-1"
+_HEX40 = __import__("re").compile(r"[0-9a-f]{40}\Z")
+_TERM = frozenset(
+    {"COMPLETE", "CLOSED", "BLOCKED", "HUMAN_GATE", "UNKNOWN", "CANCELED"}
+)
+
+
+@dataclass(frozen=True)
+class BacklogIssue:
+    """A pure backlog record used by the next-issue selector.
+
+    This is a selector, not a scheduler: it does not poll, claim or schedule.
+    The caller reads the authoritative backlog once and passes the subset that
+    is dependency-ready.  ``completed_numbers`` lets the caller feed the
+    cycles already completed by this coordinator.
+    """
+
+    number: int
+    title: str = ""
+    dependencies: tuple[int, ...] = ()
+    state: str = "open"
+    labels: tuple[str, ...] = ()
+    completed: bool = False
+
+
+def select_next_issue(
+    issues: Sequence[BacklogIssue],
+    *,
+    completed_numbers: Collection[int] = frozenset(),
+) -> int | None:
+    """Return the lowest-numbered dependency-ready issue, or ``None``.
+
+    An issue is ready when it is open/incomplete, every dependency is present
+    in the completed set or marked completed, and the issue itself is not in
+    ``completed_numbers``.  The function is pure and side-effect free.
+    """
+    completed = set(completed_numbers)
+    for issue in issues:
+        if issue.completed or issue.state.lower() not in {"open", "ready"}:
+            continue
+        if issue.number in completed:
+            continue
+        if all(dep in completed for dep in issue.dependencies):
+            return issue.number
+    return None
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+def _as_int(value: object, default: int = 0) -> int:
+    if value is None:
+        return default
+    return int(cast(Any, value))
+
+
+def _json_bytes(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
+
+
+@dataclass(frozen=True)
+class CycleBinding:
+    """Binding of one PR to its original durable task and workspace.
+
+    The task ID, budget, attempt ceiling and workspace must come from the
+    original lifecycle.  They are not inferred from a webhook.
+    """
+
+    task_id: str
+    repo: str
+    pr: int
+    head_sha: str
+    workspace: str
+    cycle_id: str = ""
+    max_repairs: int = 3
+    budget_remaining: int | None = None
+    parent_role: str = "writer"
+    parent_tools: tuple[str, ...] = (
+        "read_file",
+        "write_file",
+        "patch",
+        "run_tests",
+        "git_diff",
+        "search",
+    )
+    parent_permissions: tuple[str, ...] = ("write",)
+    created_at: int = 0
+
+
+@dataclass(frozen=True)
+class Wait:
+    wait_id: str
+    cycle_id: str
+    kind: str
+    head_sha: str
+    state: str
+    event_id: str = ""
+    evidence_sha256: str = ""
+    updated_at: int = 0
+
+
+@dataclass(frozen=True)
+class RepairRecord:
+    repair_id: str
+    cycle_id: str
+    fingerprint: str
+    head_sha: str
+    attempt: int
+    task_id: str = ""
+    fence: int = 0
+    status: str = "SUBMITTED"
+    submitted_at: int = 0
+    takeover_verified: bool = False
+    evidence_sha256: str = ""
+    updated_at: int = 0
+
+
+@dataclass(frozen=True)
+class Cycle:
+    cycle_id: str
+    task_id: str
+    repo: str
+    pr: int
+    head_sha: str
+    workspace: str
+    status: str
+    ci_head: str | None
+    review_head: str | None
+    ci_state: str
+    review_state: str
+    active_repair_id: str | None
+    repairs_used: int
+    repeat_count: int
+    max_repairs: int
+    budget_remaining: int | None
+    fence: int
+    last_event_id: str
+    last_error: str
+    created_at: int
+    updated_at: int
+    closed_at: int | None
+    parent_role: str = "writer"
+    parent_tools: tuple[str, ...] = ()
+    parent_permissions: tuple[str, ...] = ()
+    waits: tuple[Wait, ...] = ()
+    active_repair: RepairRecord | None = None
+
+
+@dataclass(frozen=True)
+class CycleAction:
+    cycle_id: str
+    action: str
+    reason: str = ""
+    repair_id: str | None = None
+    cycle: Cycle | None = None
+
+
+@dataclass(frozen=True)
+class RepairPlan:
+    cycle_id: str
+    issue: str
+    fingerprint: str
+    head_sha: str
+    finding_id: str
+    failing_checks: tuple[str, ...]
+    evidence_sha256: tuple[str, ...]
+    inputs: tuple[Mapping[str, object], ...]
+    objective: str
+
+
+@dataclass(frozen=True)
+class RepairHandle:
+    repair_id: str
+    task_id: str
+    fence: int
+    attempt: int
+    submitted_at: int
+    evidence_sha256: str = ""
+
+
+class RepairSubmitError(RuntimeError):
+    pass
+
+
+class RepairUnverifiedError(RuntimeError):
+    pass
+
+
+class RepairDispatcher(Protocol):
+    def submit(
+        self, cycle: Cycle, plan: RepairPlan, proposal: Mapping[str, object]
+    ) -> RepairHandle: ...
+
+    def verify(self, cycle: Cycle, handle: RepairHandle) -> bool: ...
+
+
+class BudgetProbe(Protocol):
+    def check(
+        self, cycle: Cycle, fingerprint: str, head_sha: str
+    ) -> tuple[bool, str]: ...
+
+
+class CapacityProbe(Protocol):
+    def check(self, cycle: Cycle) -> tuple[bool, str]: ...
+
+
+class ModelProbe(Protocol):
+    def available(self) -> tuple[bool, str]: ...
+
+
+class AcceptanceHook(Protocol):
+    def on_ready(self, cycle: Cycle) -> Mapping[str, object]: ...
+
+
+class NoopAcceptance:
+    """Acceptance is an external gate; this hook never merges or deploys."""
+
+    def on_ready(self, cycle: Cycle) -> Mapping[str, object]:
+        return {
+            "cycle_id": cycle.cycle_id,
+            "head_sha": cycle.head_sha,
+            "ready": True,
+            "merge_authorized": False,
+            "requires_human": True,
+            "reason": "acceptance-hook-not-configured",
+        }
+
+
+class _DefaultBudget:
+    def check(
+        self, cycle: Cycle, fingerprint: str, head_sha: str
+    ) -> tuple[bool, str]:
+        if cycle.repairs_used >= cycle.max_repairs:
+            return False, "repair-ceiling"
+        if cycle.budget_remaining is not None and cycle.budget_remaining <= 0:
+            return False, "budget-exhausted"
+        return True, "ok"
+
+
+class _DefaultCapacity:
+    def check(self, cycle: Cycle) -> tuple[bool, str]:
+        return True, "ok"
+
+
+class _DefaultModel:
+    def available(self) -> tuple[bool, str]:
+        return True, "ok"
+
+
+class SchedulerRepairDispatcher:
+    """Submit a bounded repair child on the existing scheduler path.
+
+    The child inherits the parent's role/tools/permissions (the scheduler
+    enforces no escalation) and receives a finite write scope.  The compact
+    finding context is carried in the child objective; no transcript is
+    passed.  ``spawn_child`` is the existing admission/execution entry point,
+    not a new queue.
+    """
+
+    def __init__(
+        self,
+        scheduler: DynamicChildScheduler,
+        *,
+        repair_tools: Sequence[str] | None = None,
+        repair_permissions: Sequence[str] = ("write",),
+        model: str = "laguna",
+        fallback_model: str = "longcat",
+    ) -> None:
+        self.scheduler = scheduler
+        self.repair_tools = (
+            tuple(repair_tools)
+            if repair_tools is not None
+            else tuple(sorted(_writer_tools()))
+        )
+        self.repair_permissions = tuple(repair_permissions)
+        self.model = model
+        self.fallback_model = fallback_model
+
+    def _objective(self, cycle: Cycle, plan: RepairPlan) -> str:
+        checks = ", ".join(plan.failing_checks) or "unknown"
+        return (
+            "Resolve the exact-head CI/review finding. "
+            f"cycle_id={plan.cycle_id} task_id={cycle.task_id} pr={cycle.pr} "
+            f"head_sha={plan.head_sha} finding_id={plan.finding_id} "
+            f"failing_checks={checks} evidence_sha256={plan.evidence_sha256[0]} "
+            "Use only this bounded finding context and the workspace; do not "
+            "request or include a prior transcript. Make the smallest fix, run "
+            "the repository checks, and leave a new commit. "
+            "Report the new HEAD and the checks run."
+        )
+
+    def submit(
+        self, cycle: Cycle, plan: RepairPlan, proposal: Mapping[str, object]
+    ) -> RepairHandle:
+        del proposal  # admission already happened; this is the execution seam
+        parent_tools = set(cycle.parent_tools)
+        child_tools = tuple(t for t in self.repair_tools if t in parent_tools)
+        if not child_tools:
+            raise RepairSubmitError("no-permitted-repair-tools")
+        child_permissions = tuple(
+            p for p in self.repair_permissions if p in set(cycle.parent_permissions)
+        )
+        if not child_permissions:
+            raise RepairSubmitError("no-permitted-repair-permissions")
+        workspace_key = cycle.workspace.rstrip("/").rsplit("/", 1)[-1] or "workspace"
+        ownership = ChildOwnership(
+            write_scope=(WriteScope("directory", workspace_key),),
+            decision_scope=(),
+            hard_dependencies=(),
+            shared_dependencies=(),
+            integration_owner=cycle.task_id,
+            handoff_ref=f"handoff:{cycle.cycle_id}:{plan.cycle_id[-6:]}",
+        )
+        child_task = self._objective(cycle, plan)
+        proposal_obj = ChildProposal(
+            parent_role=cycle.parent_role,
+            parent_tools=cycle.parent_tools,
+            child_role="writer",
+            child_tools=child_tools,
+            child_task=child_task,
+            child_model=self.model,
+            child_fallback_model=self.fallback_model,
+            parent_permissions=cycle.parent_permissions,
+            child_permissions=child_permissions,
+            worktree_identity=f"{cycle.repo}@{cycle.pr}@{cycle.head_sha[:12]}",
+            ownership=ownership,
+        )
+        node = self.scheduler.spawn_child(cycle.task_id, proposal_obj)
+        if isinstance(node, DenyDecision):
+            raise RepairSubmitError(f"child-denied:{node.reason.value}")
+        try:
+            record = self.scheduler.record_for(node.id)
+        except KeyError as exc:
+            raise RepairSubmitError("child-not-recorded") from exc
+        if record.node.id != node.id or record.node.parent_id != cycle.task_id:
+            raise RepairSubmitError("child-ownership-mismatch")
+        return RepairHandle(
+            repair_id=plan.cycle_id,
+            task_id=node.id,
+            fence=_as_int(record.fencing_token, 0),
+            attempt=_as_int(getattr(record, "attempt", 0), 0),
+            submitted_at=_as_int(getattr(record, "created_at", 0) or _now(), 0),
+        )
+
+    def verify(self, cycle: Cycle, handle: RepairHandle) -> bool:
+        try:
+            record = self.scheduler.record_for(handle.task_id)
+        except KeyError:
+            return False
+        return (
+            record.fencing_token == handle.fence
+            and record.node.parent_id == cycle.task_id
+            and record.state.name.upper() in {"PENDING", "RUNNING"}
+        )
+
+
+class WaitingLedger:
+    """Transactional SQLite ledger.  One connection per instance; use a lock.
+
+    A restart reopens the same file.  ``drain`` reads non-terminal rows and
+    applies already-delivered events; it does not invent events.
+    """
+
+    def __init__(self, path: str | Path, *, clock: Callable[[], int] = _now) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self.path), timeout=30, check_same_thread=False
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=FULL")
+        self._conn.execute("PRAGMA busy_timeout=10000")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._init_schema()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> WaitingLedger:  # noqa: PYI034 - runtime context manager returns self
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS cycles (
+                    cycle_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    pr INTEGER NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    workspace TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    ci_head TEXT,
+                    review_head TEXT,
+                    ci_state TEXT NOT NULL,
+                    review_state TEXT NOT NULL,
+                    active_repair_id TEXT,
+                    repairs_used INTEGER NOT NULL DEFAULT 0,
+                    repeat_count INTEGER NOT NULL DEFAULT 0,
+                    max_repairs INTEGER NOT NULL DEFAULT 3,
+                    budget_remaining INTEGER,
+                    fence INTEGER NOT NULL DEFAULT 0,
+                    parent_role TEXT NOT NULL DEFAULT 'writer',
+                    parent_tools TEXT NOT NULL DEFAULT '[]',
+                    parent_permissions TEXT NOT NULL DEFAULT '[]',
+                    last_event_id TEXT NOT NULL DEFAULT '',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    closed_at INTEGER,
+                    UNIQUE(repo, pr, task_id)
+                );
+                CREATE TABLE IF NOT EXISTS waits (
+                    wait_id TEXT PRIMARY KEY,
+                    cycle_id TEXT NOT NULL REFERENCES cycles(cycle_id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    event_id TEXT NOT NULL DEFAULT '',
+                    evidence_sha256 TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(cycle_id, kind, head_sha)
+                );
+                CREATE TABLE IF NOT EXISTS repairs (
+                    repair_id TEXT PRIMARY KEY,
+                    cycle_id TEXT NOT NULL REFERENCES cycles(cycle_id) ON DELETE CASCADE,
+                    fingerprint TEXT NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    fence INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    submitted_at INTEGER NOT NULL,
+                    takeover_verified INTEGER NOT NULL DEFAULT 0,
+                    evidence_sha256 TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(cycle_id, fingerprint, head_sha, attempt)
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    delivery_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    action TEXT NOT NULL DEFAULT '',
+                    repository TEXT NOT NULL DEFAULT '',
+                    pr INTEGER,
+                    head_sha TEXT,
+                    event_at INTEGER NOT NULL,
+                    received_at INTEGER NOT NULL,
+                    cycle_id TEXT REFERENCES cycles(cycle_id),
+                    state TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    payload_sha256 TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS handoffs (
+                    handoff_id TEXT PRIMARY KEY,
+                    cycle_id TEXT NOT NULL REFERENCES cycles(cycle_id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_cycles_status ON cycles(status);
+                CREATE INDEX IF NOT EXISTS idx_waits_cycle ON waits(cycle_id);
+                CREATE INDEX IF NOT EXISTS idx_repairs_cycle ON repairs(cycle_id);
+                """
+            )
+
+    # ------------------------------------------------------------------ cycle
+    def open_cycle(self, binding: CycleBinding) -> Cycle:
+        if not binding.task_id or not binding.repo or binding.pr <= 0:
+            raise ValueError("invalid cycle binding")
+        if not _HEX40.fullmatch(binding.head_sha):
+            raise ValueError("invalid head sha")
+        if not binding.workspace:
+            raise ValueError("empty workspace")
+        now = self._clock()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM cycles WHERE repo=? AND pr=? AND task_id=?",
+                (binding.repo, binding.pr, binding.task_id),
+            ).fetchone()
+            if row is not None:
+                cycle = self._cycle_from_row(row)
+                if cycle.head_sha == binding.head_sha:
+                    return cycle
+                self._reset_locked(cycle, binding.head_sha, now)
+                row = self._conn.execute(
+                    "SELECT * FROM cycles WHERE cycle_id=?", (cycle.cycle_id,)
+                ).fetchone()
+                return self._cycle_from_row(row)
+            cycle_id = binding.cycle_id or f"cyc-{_digest([binding.repo, binding.pr, binding.task_id, binding.head_sha])[:24]}"
+            self._conn.execute(
+                """
+                INSERT INTO cycles (
+                    cycle_id, task_id, repo, pr, head_sha, workspace, status,
+                    ci_head, review_head, ci_state, review_state, active_repair_id,
+                    repairs_used, repeat_count, max_repairs, budget_remaining, fence,
+                    parent_role, parent_tools, parent_permissions, last_event_id,
+                    last_error, created_at, updated_at, closed_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    cycle_id,
+                    binding.task_id,
+                    binding.repo,
+                    binding.pr,
+                    binding.head_sha,
+                    binding.workspace,
+                    "WAITING_CI",
+                    None,
+                    None,
+                    "PENDING",
+                    "PENDING",
+                    None,
+                    0,
+                    0,
+                    binding.max_repairs,
+                    binding.budget_remaining,
+                    0,
+                    binding.parent_role,
+                    _json(list(binding.parent_tools)),
+                    _json(list(binding.parent_permissions)),
+                    "",
+                    "",
+                    now,
+                    now,
+                    None,
+                ),
+            )
+            self._conn.executemany(
+                "INSERT INTO waits (wait_id, cycle_id, kind, head_sha, state, updated_at) "
+                "VALUES (?,?,?,?, 'WAITING', ?)",
+                [
+                    (
+                        f"wait-{cycle_id}-CI-{binding.head_sha}",
+                        cycle_id,
+                        "CI",
+                        binding.head_sha,
+                        now,
+                    ),
+                    (
+                        f"wait-{cycle_id}-REVIEW-{binding.head_sha}",
+                        cycle_id,
+                        "REVIEW",
+                        binding.head_sha,
+                        now,
+                    ),
+                ],
+            )
+        return self.get_cycle(cycle_id)  # type: ignore[return-value]
+
+    def get_cycle(self, cycle_id: str) -> Cycle | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM cycles WHERE cycle_id=?", (cycle_id,)
+            ).fetchone()
+            return self._cycle_from_row(row) if row is not None else None
+
+    def get_cycle_for_pr(self, repo: str, pr: int) -> Cycle | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM cycles WHERE repo=? AND pr=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (repo, pr),
+            ).fetchone()
+            return self._cycle_from_row(row) if row is not None else None
+
+    def iter_cycles(self, statuses: Sequence[str] | None = None) -> list[Cycle]:
+        if statuses is None:
+            statuses = ("WAITING_CI", "WAITING_REVIEW", "WAITING_REPAIR", "REPAIRING", "VERIFYING")
+        marks = ",".join("?" for _ in statuses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM cycles WHERE status IN ({marks}) ORDER BY created_at, cycle_id",
+                statuses,
+            ).fetchall()
+            return [self._cycle_from_row(row) for row in rows]
+
+    def _cycle_from_row(self, row: sqlite3.Row) -> Cycle:
+        data = dict(row)
+        parent_tools = tuple(json.loads(data.pop("parent_tools") or "[]"))
+        parent_permissions = tuple(json.loads(data.pop("parent_permissions") or "[]"))
+        waits = tuple(
+            Wait(**dict(w))
+            for w in self._conn.execute(
+                "SELECT * FROM waits WHERE cycle_id=? ORDER BY kind, head_sha",
+                (data["cycle_id"],),
+            )
+        )
+        active = None
+        if data.get("active_repair_id"):
+            active = _repair_from_row(
+                self._conn.execute(
+                    "SELECT * FROM repairs WHERE repair_id=?",
+                    (data["active_repair_id"],),
+                ).fetchone()
+            ) if self._conn.execute(
+                "SELECT 1 FROM repairs WHERE repair_id=?",
+                (data["active_repair_id"],),
+            ).fetchone() else None
+        return Cycle(
+            **data,
+            parent_tools=parent_tools,
+            parent_permissions=parent_permissions,
+            waits=waits,
+            active_repair=active,
+        )
+
+    def _reset_locked(self, cycle: Cycle, new_head: str, now: int) -> None:
+        if cycle.active_repair is not None and cycle.active_repair.status in {"SUBMITTED", "RUNNING"}:
+            self._conn.execute(
+                "UPDATE repairs SET status='SUPERSEDED', updated_at=? WHERE repair_id=?",
+                (now, cycle.active_repair.repair_id),
+            )
+        self._conn.execute(
+            "UPDATE cycles SET head_sha=?, status='WAITING_CI', ci_head=NULL, "
+            "review_head=NULL, ci_state='PENDING', review_state='PENDING', "
+            "active_repair_id=NULL, last_error='', repeat_count=0, updated_at=? "
+            "WHERE cycle_id=?",
+            (new_head, now, cycle.cycle_id),
+        )
+        self._conn.execute(
+            "UPDATE waits SET state='STALE', updated_at=? WHERE cycle_id=? AND head_sha<>?",
+            (now, cycle.cycle_id, new_head),
+        )
+        for kind in ("CI", "REVIEW"):
+            self._conn.execute(
+                "INSERT OR IGNORE INTO waits (wait_id, cycle_id, kind, head_sha, state, updated_at) "
+                "VALUES (?,?,?,?, 'WAITING', ?)",
+                (f"wait-{cycle.cycle_id}-{kind}-{new_head}", cycle.cycle_id, kind, new_head, now),
+            )
+
+    def reset_for_head(self, cycle_id: str, new_head: str) -> None:
+        """Bind the cycle to a new exact HEAD (for example synchronize)."""
+        now = self._clock()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM cycles WHERE cycle_id=?", (cycle_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(cycle_id)
+            self._reset_locked(self._cycle_from_row(row), new_head, now)
+
+    def _event_seen(self, delivery_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM events WHERE delivery_id=?", (delivery_id,)
+            ).fetchone() is not None
+
+    # ---------------------------------------------------------------- events
+    def record_event(
+        self,
+        event: Mapping[str, object],
+        *,
+        cycle_id: str | None,
+        state: str,
+        reason: str = "",
+    ) -> str:
+        delivery = event["delivery_id"]
+        if not isinstance(delivery, str) or not delivery:
+            raise ValueError("delivery_id required")
+        payload_sha = _digest(
+            [
+                str(event.get("event_type", "")),
+                str(event.get("action", "")),
+                str(event.get("repository", "")),
+                "" if event.get("pr") is None else str(event["pr"]),
+                "" if event.get("head_sha") is None else str(event["head_sha"]),
+                str(event.get("event_at", "")),
+                str(event.get("received_at", "")),
+            ]
+        )
+        with self._lock, self._conn:
+            try:
+                self._conn.execute(
+                    "INSERT INTO events (delivery_id, event_type, action, repository, pr, "
+                    "head_sha, event_at, received_at, cycle_id, state, reason, payload_sha256) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        delivery,
+                        str(event.get("event_type", "")),
+                        str(event.get("action", "")),
+                        str(event.get("repository", "")),
+                        None if event.get("pr") is None else _as_int(event["pr"], 0),
+                        None if event.get("head_sha") is None else str(event["head_sha"]),
+                        _as_int(event.get("event_at", 0), 0),
+                        _as_int(event.get("received_at", 0), 0),
+                        cycle_id,
+                        state,
+                        reason,
+                        payload_sha,
+                    ),
+                )
+                return "INSERTED"
+            except sqlite3.IntegrityError:
+                return "DUPLICATE"
+
+    def finalize_event(
+        self, delivery_id: str, state: str, reason: str = ""
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE events SET state=?, reason=? WHERE delivery_id=?",
+                (state, reason, delivery_id),
+            )
+
+    # ----------------------------------------------------------------- waits
+    def mark_wait(
+        self,
+        cycle_id: str,
+        kind: str,
+        head_sha: str,
+        state: str,
+        *,
+        event_id: str = "",
+        evidence_sha256: str = "",
+    ) -> None:
+        now = self._clock()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO waits (wait_id, cycle_id, kind, head_sha, state, event_id, "
+                "evidence_sha256, updated_at) VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(cycle_id, kind, head_sha) DO UPDATE SET "
+                "state=excluded.state, event_id=COALESCE(NULLIF(excluded.event_id,''), waits.event_id), "
+                "evidence_sha256=COALESCE(NULLIF(excluded.evidence_sha256,''), waits.evidence_sha256), "
+                "updated_at=excluded.updated_at",
+                (
+                    f"wait-{cycle_id}-{kind}-{head_sha}",
+                    cycle_id,
+                    kind,
+                    head_sha,
+                    state,
+                    event_id,
+                    evidence_sha256,
+                    now,
+                ),
+            )
+            if kind == "CI":
+                self._conn.execute(
+                    "UPDATE cycles SET ci_state=?, ci_head=?, last_event_id=?, updated_at=? "
+                    "WHERE cycle_id=?",
+                    (state, head_sha, event_id, now, cycle_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE cycles SET review_state=?, review_head=?, last_event_id=?, updated_at=? "
+                    "WHERE cycle_id=?",
+                    (state, head_sha, event_id, now, cycle_id),
+                )
+
+    def set_status(self, cycle_id: str, status: str, *, reason: str = "") -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE cycles SET status=?, last_error=?, updated_at=? WHERE cycle_id=?",
+                (status, reason, self._clock(), cycle_id),
+            )
+
+    def record_handoff(
+        self,
+        cycle_id: str,
+        kind: str,
+        head_sha: str,
+        payload: Mapping[str, object],
+    ) -> str:
+        handoff_id = f"ho-{self._clock()}-{digest([cycle_id, kind, head_sha])[:16]}"
+        self._conn.execute(
+            "INSERT INTO handoffs (handoff_id, cycle_id, kind, head_sha, created_at, payload) "
+            "VALUES (?,?,?,?,?,?)",
+            (
+                handoff_id,
+                cycle_id,
+                kind,
+                head_sha,
+                self._clock(),
+                json.dumps(dict(payload), sort_keys=True, default=str),
+            ),
+        )
+        return handoff_id
+
+    def mark_unknown(self, cycle_id: str, reason: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE cycles SET status='UNKNOWN', last_error=?, updated_at=? "
+                "WHERE cycle_id=?",
+                (reason[:500], self._clock(), cycle_id),
+            )
+
+    def mark_blocked(self, cycle_id: str, reason: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE cycles SET status='BLOCKED', last_error=?, updated_at=? "
+                "WHERE cycle_id=?",
+                (reason[:500], self._clock(), cycle_id),
+            )
+
+    def mark_handoff(
+        self, cycle_id: str, kind: str, head_sha: str, payload: Mapping[str, object]
+    ) -> None:
+        handoff_id = (
+            f"ho-{self._clock()}-{_digest([cycle_id, kind, head_sha, payload])[:16]}"
+            f"-{uuid.uuid4().hex[:8]}"
+        )
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO handoffs (handoff_id, cycle_id, kind, head_sha, created_at, payload) "
+                "VALUES (?,?,?,?,?,?)",
+                (
+                    handoff_id,
+                    cycle_id,
+                    kind,
+                    head_sha,
+                    self._clock(),
+                    _json_bytes(payload),
+                ),
+            )
+
+    # ---------------------------------------------------------------- repairs
+    def get_repair(self, repair_id: str) -> RepairRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM repairs WHERE repair_id=?", (repair_id,)
+            ).fetchone()
+            return _repair_from_row(row) if row is not None else None
+
+    def handoffs(self, cycle_id: str) -> list[dict[str, object]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM handoffs WHERE cycle_id=? ORDER BY created_at, handoff_id",
+                (cycle_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def claim_repair(
+        self,
+        cycle_id: str,
+        *,
+        fingerprint: str,
+        head_sha: str,
+        attempt: int,
+        evidence_sha256: str,
+    ) -> RepairRecord | None:
+        now = self._clock()
+        repair_id = f"rep-{_digest([cycle_id, fingerprint, head_sha, attempt])[:32]}"
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM cycles WHERE cycle_id=?", (cycle_id,)
+                ).fetchone()
+                if row is None:
+                    self._conn.rollback()
+                    return None
+                cycle = self._cycle_from_row(row)
+                if cycle.status in _TERM or cycle.active_repair_id is not None:
+                    self._conn.rollback()
+                    return None
+                if cycle.repairs_used >= cycle.max_repairs:
+                    self._conn.rollback()
+                    return None
+                self._conn.execute(
+                    "INSERT INTO repairs (repair_id, cycle_id, fingerprint, head_sha, attempt, "
+                    "status, submitted_at, updated_at) VALUES (?,?,?,?,?,'SUBMITTED',?,?)",
+                    (repair_id, cycle_id, fingerprint, head_sha, attempt, now, now),
+                )
+                self._conn.execute(
+                    "UPDATE cycles SET repairs_used=repairs_used+1, repeat_count=repeat_count+1, "
+                    "active_repair_id=?, status='REPAIRING', updated_at=? WHERE cycle_id=?",
+                    (repair_id, now, cycle_id),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return self.get_repair(repair_id)
+
+    def complete_repair(
+        self,
+        repair_id: str,
+        *,
+        handle: RepairHandle | None = None,
+        status: str = "SUBMITTED",
+        new_head: str | None = None,
+        evidence_sha256: str = "",
+    ) -> None:
+        now = self._clock()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT cycle_id FROM repairs WHERE repair_id=?", (repair_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(repair_id)
+            cycle_id = row["cycle_id"]
+            task_id = handle.task_id if handle is not None else ""
+            fence = handle.fence if handle is not None else 0
+            self._conn.execute(
+                "UPDATE repairs SET task_id=?, fence=?, status=?, takeover_verified=?, "
+                "evidence_sha256=?, updated_at=? WHERE repair_id=?",
+                (
+                    task_id,
+                    fence,
+                    status,
+                    1 if handle is not None else 0,
+                    evidence_sha256,
+                    now,
+                    repair_id,
+                ),
+            )
+            if new_head is not None:
+                self._reset_locked(self.get_cycle(cycle_id), new_head, now)  # type: ignore[arg-type]
+            elif status == "DONE":
+                self._conn.execute(
+                    "UPDATE cycles SET active_repair_id=NULL, status='WAITING_CI', "
+                    "ci_state='PENDING', review_state='PENDING', ci_head=NULL, review_head=NULL, "
+                    "last_error='', updated_at=? WHERE cycle_id=?",
+                    (now, cycle_id),
+                )
+
+    def mark_repair_unknown(self, repair_id: str, reason: str) -> None:
+        now = self._clock()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT cycle_id FROM repairs WHERE repair_id=?", (repair_id,)
+            ).fetchone()
+            if row is None:
+                return
+            self._conn.execute(
+                "UPDATE repairs SET status='UNKNOWN', updated_at=? WHERE repair_id=?",
+                (now, repair_id),
+            )
+            self._conn.execute(
+                "UPDATE cycles SET status='UNKNOWN', last_error=?, updated_at=? "
+                "WHERE cycle_id=?",
+                (reason[:500], now, row["cycle_id"]),
+            )
+
+    def mark_repair_failed(self, repair_id: str, reason: str) -> None:
+        now = self._clock()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT cycle_id FROM repairs WHERE repair_id=?", (repair_id,)
+            ).fetchone()
+            if row is None:
+                return
+            self._conn.execute(
+                "UPDATE repairs SET status='FAILED', updated_at=? WHERE repair_id=?",
+                (now, repair_id),
+            )
+            self._conn.execute(
+                "UPDATE cycles SET status='WAITING_REPAIR', last_error=?, updated_at=? "
+                "WHERE cycle_id=?",
+                (reason[:500], now, row["cycle_id"]),
+            )
+
+    def mark_repair_superseded(self, repair_id: str) -> None:
+        now = self._clock()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE repairs SET status='SUPERSEDED', updated_at=? "
+                "WHERE repair_id=? AND status IN ('SUBMITTED', 'RUNNING')",
+                (now, repair_id),
+            )
+
+
+def _repair_from_row(row: sqlite3.Row) -> RepairRecord:
+    data = dict(row)
+    return RepairRecord(
+        repair_id=data["repair_id"],
+        cycle_id=data["cycle_id"],
+        fingerprint=data["fingerprint"],
+        head_sha=data["head_sha"],
+        attempt=data["attempt"],
+        task_id=data["task_id"],
+        fence=data["fence"],
+        status=data["status"],
+        submitted_at=data["submitted_at"],
+        takeover_verified=bool(data["takeover_verified"]),
+        evidence_sha256=data["evidence_sha256"],
+        updated_at=data["updated_at"],
+    )
+
+
+def _digest(parts: Sequence[object]) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    for part in parts:
+        h.update(_json_bytes(part))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+class RecoveryCoordinator:
+    def __init__(
+        self,
+        ledger: WaitingLedger,
+        *,
+        control: AdmissionControl,
+        usage: ResourceUsage,
+        journal: DecisionJournal,
+        dispatcher: RepairDispatcher,
+        budget: BudgetProbe | None = None,
+        capacity: CapacityProbe | None = None,
+        model: ModelProbe | None = None,
+        acceptance: AcceptanceHook | None = None,
+        clock: Callable[[], int] = _now,
+        allowed_repositories: frozenset[str] = frozenset(),
+    ) -> None:
+        self.ledger = ledger
+        self.control = control
+        self.usage = usage
+        self.journal = journal
+        self.dispatcher = dispatcher
+        self.budget = budget or _DefaultBudget()
+        self.capacity = capacity or _DefaultCapacity()
+        self.model = model or _DefaultModel()
+        self.acceptance = acceptance or NoopAcceptance()
+        self.clock = clock
+        self.allowed_repositories = allowed_repositories
+        self._lock = threading.RLock()
+
+    # ------------------------------------------------------------- public API
+    def handle(self, event: object) -> CycleAction:
+        if not isinstance(event, Mapping):
+            to_record = getattr(event, "to_record", None)
+            if not callable(to_record):
+                return CycleAction("", "REJECTED", "unsupported-event")
+            event = to_record()
+        if not isinstance(event, Mapping):
+            return CycleAction("", "REJECTED", "unsupported-event")
+        delivery = str(event.get("delivery_id", ""))
+        if not delivery:
+            return CycleAction("", "REJECTED", "missing-delivery-id")
+        if not event.get("accepted"):
+            self.ledger.record_event(
+                event, cycle_id=None, state="REJECTED", reason=str(event.get("reason", "rejected"))
+            )
+            return CycleAction("", "REJECTED", str(event.get("reason", "rejected")))
+        repo = str(event.get("repository", ""))
+        pr = event.get("pr")
+        if not repo or not isinstance(pr, int) or pr <= 0:
+            self.ledger.record_event(
+                event, cycle_id=None, state="REJECTED", reason="missing-repository-or-pr"
+            )
+            return CycleAction("", "REJECTED", "missing-repository-or-pr")
+        cycle = self.ledger.get_cycle_for_pr(repo, pr)
+        if cycle is None:
+            self.ledger.record_event(
+                event, cycle_id=None, state="ORPHAN", reason="no-cycle-for-pr"
+            )
+            return CycleAction(cycle_id="", action="ORPHAN", reason="no-cycle-for-pr")
+        if self.ledger._event_seen(delivery):  # type: ignore[attr-defined]
+            self.ledger.finalize_event(delivery, "DUPLICATE", "already-processed")
+            return CycleAction(cycle.cycle_id, "DUPLICATE", "delivery-id-already-seen", cycle=cycle)
+        with self._lock:
+            inserted = self.ledger.record_event(
+                event, cycle_id=cycle.cycle_id, state="RECEIVED"
+            )
+            if inserted == "DUPLICATE":
+                self.ledger.finalize_event(delivery, "DUPLICATE", "race")
+                return CycleAction(cycle.cycle_id, "DUPLICATE", "delivery-id-already-seen", cycle=cycle)
+            try:
+                action = self._apply_signals(cycle, event)
+                self.ledger.finalize_event(delivery, "PROCESSED", "")
+                return action
+            except Exception as exc:  # noqa: BLE001 - fail closed; never a second attempt
+                reason = f"{type(exc).__name__}: {exc}"[:500]
+                try:
+                    self.ledger.finalize_event(delivery, "UNKNOWN", reason)
+                    self.ledger.mark_unknown(cycle.cycle_id, reason)
+                except Exception:  # noqa: BLE001,S110 - bookkeeping must not mask UNKNOWN
+                    pass
+                return CycleAction(cycle.cycle_id, "UNKNOWN", reason, cycle=cycle)
+
+    def drain(self) -> list[CycleAction]:
+        """Re-evaluate non-terminal cycles after a restart.
+
+        This is not a timer or a second scheduler: it is an idempotent read
+        over the durable waiting state.  It never creates a repair for a cycle
+        that has no delivered failure signal.
+        """
+        actions: list[CycleAction] = []
+        for cycle in self.ledger.iter_cycles():
+            if cycle.active_repair_id is not None:
+                repair = self.ledger.get_repair(cycle.active_repair_id)
+                if repair is None:
+                    actions.append(
+                        CycleAction(cycle.cycle_id, "UNKNOWN", "active-repair-missing", cycle=cycle)
+                    )
+                    continue
+                if repair.status == "UNKNOWN":
+                    actions.append(
+                        CycleAction(cycle.cycle_id, "UNKNOWN", repair.status, cycle=cycle)
+                    )
+                    continue
+                actions.append(
+                    CycleAction(cycle.cycle_id, "REPAIRING", "active-repair", cycle=cycle)
+                )
+                continue
+            if cycle.status in {"READY", "COMPLETE", "CLOSED", "BLOCKED", "HUMAN_GATE"}:
+                continue
+            action = self._evaluate(cycle)
+            if action.action in {"READY", "BLOCKED", "HUMAN_GATE"}:
+                actions.append(action)
+        return actions
+
+    # --------------------------------------------------------------- signals
+    def _apply_signals(self, cycle: Cycle, event: Mapping[str, object]) -> CycleAction:
+        signals = event.get("signals")
+        if not isinstance(signals, list):
+            return CycleAction(cycle.cycle_id, "REJECTED", "no-signals", cycle=cycle)
+        last = CycleAction(cycle.cycle_id, "NONE", "no-signals", cycle=cycle)
+        for raw in signals:
+            if not isinstance(raw, Mapping):
+                continue
+            signal = _Signal.from_mapping(raw)
+            if signal is None:
+                continue
+            last = self._apply_signal(cycle, signal, event)
+            fresh = self.ledger.get_cycle(cycle.cycle_id)
+            if fresh is not None:
+                cycle = fresh
+        return last
+
+    def _apply_signal(
+        self, cycle: Cycle, signal: _Signal, event: Mapping[str, object]
+    ) -> CycleAction:
+        event_id = str(event.get("delivery_id", ""))
+        evidence = tuple(signal.evidence_sha256)
+        if signal.kind in {"synchronize", "closed"}:
+            if signal.kind == "synchronize":
+                if signal.head_sha == cycle.head_sha:
+                    return CycleAction(cycle.cycle_id, "NONE", "same-head", cycle=cycle)
+                if cycle.active_repair_id is not None:
+                    self.ledger.mark_repair_superseded(cycle.active_repair_id)
+                self.ledger.reset_for_head(cycle.cycle_id, signal.head_sha)
+                return CycleAction(cycle.cycle_id, "WAIT", "new-head", cycle=self.ledger.get_cycle(cycle.cycle_id))
+            merged = bool(signal.detail == "merged")
+            if merged and self._is_ready(cycle):
+                self.ledger.set_status(cycle.cycle_id, "COMPLETE", reason="merged-ready")
+                self.ledger.mark_handoff(
+                    cycle.cycle_id,
+                    "READY",
+                    cycle.head_sha,
+                    self._ready_payload(cycle),
+                )
+                return CycleAction(cycle.cycle_id, "COMPLETE", "merged-ready", cycle=cycle)
+            self.ledger.set_status(
+                cycle.cycle_id,
+                "COMPLETE" if merged else "CLOSED",
+                reason="closed" + ("-merged" if merged else ""),
+            )
+            return CycleAction(cycle.cycle_id, "CLOSED", "closed", cycle=cycle)
+
+        if signal.kind == "ci_fail":
+            if signal.head_sha != cycle.head_sha:
+                self.ledger.mark_wait(cycle.cycle_id, "CI", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
+                return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=self.ledger.get_cycle(cycle.cycle_id))
+            self.ledger.mark_wait(cycle.cycle_id, "CI", cycle.head_sha, "FAILED", event_id=event_id, evidence_sha256="".join(evidence))
+            return self._ensure_repair(cycle, signal, "CI")
+
+        if signal.kind == "review_fail":
+            if signal.head_sha != cycle.head_sha:
+                self.ledger.mark_wait(cycle.cycle_id, "REVIEW", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
+                return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=self.ledger.get_cycle(cycle.cycle_id))
+            self.ledger.mark_wait(cycle.cycle_id, "REVIEW", cycle.head_sha, "FAILED", event_id=event_id, evidence_sha256="".join(evidence))
+            return self._ensure_repair(cycle, signal, "REVIEW")
+
+        if signal.kind == "ci_pass":
+            if signal.head_sha != cycle.head_sha:
+                if cycle.active_repair_id is not None:
+                    self._complete_repair_for_new_head(cycle, signal.head_sha, evidence, event_id, "CI")
+                    cycle = self.ledger.get_cycle(cycle.cycle_id) or cycle
+                else:
+                    self.ledger.mark_wait(cycle.cycle_id, "CI", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
+                    return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=cycle)
+            self.ledger.mark_wait(cycle.cycle_id, "CI", cycle.head_sha, "PASSED", event_id=event_id, evidence_sha256="".join(evidence))
+            fresh = self.ledger.get_cycle(cycle.cycle_id) or cycle
+            return self._evaluate(fresh)
+
+        if signal.kind == "review_pass":
+            if signal.head_sha != cycle.head_sha:
+                if cycle.active_repair_id is not None:
+                    self._complete_repair_for_new_head(cycle, signal.head_sha, evidence, event_id, "REVIEW")
+                    cycle = self.ledger.get_cycle(cycle.cycle_id) or cycle
+                else:
+                    self.ledger.mark_wait(cycle.cycle_id, "REVIEW", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
+                    return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=cycle)
+            self.ledger.mark_wait(cycle.cycle_id, "REVIEW", cycle.head_sha, "PASSED", event_id=event_id, evidence_sha256="".join(evidence))
+            fresh = self.ledger.get_cycle(cycle.cycle_id) or cycle
+            return self._evaluate(fresh)
+
+        return CycleAction(cycle.cycle_id, "IGNORED", "unhandled-signal", cycle=cycle)
+
+    def _complete_repair_for_new_head(
+        self, cycle: Cycle, new_head: str, evidence: tuple[str, ...], event_id: str, kind: str
+    ) -> None:
+        assert cycle.active_repair_id is not None
+        self.ledger.complete_repair(
+            cycle.active_repair_id,
+            status="DONE",
+            new_head=new_head,
+            evidence_sha256="".join(evidence),
+        )
+        self.ledger.reset_for_head(cycle.cycle_id, new_head)
+        self.ledger.mark_wait(
+            cycle.cycle_id,
+            kind,
+            new_head,
+            "PASSED",
+            event_id=event_id,
+            evidence_sha256="".join(evidence),
+        )
+
+    def _ensure_repair(
+        self, cycle: Cycle, signal: _Signal, source: str
+    ) -> CycleAction:
+        if cycle.status in _TERM and cycle.status != "UNKNOWN":
+            return CycleAction(cycle.cycle_id, "NOOP", "terminal", cycle=cycle)
+        if cycle.status == "UNKNOWN" and cycle.active_repair_id is None:
+            return CycleAction(cycle.cycle_id, "NOOP", "unknown-terminal", cycle=cycle)
+        if cycle.active_repair_id is not None:
+            repair = self.ledger.get_repair(cycle.active_repair_id)
+            if repair is None:
+                self.ledger.mark_unknown(cycle.cycle_id, "active-repair-missing")
+                return CycleAction(cycle.cycle_id, "UNKNOWN", "active-repair-missing", cycle=cycle)
+            if repair.status in {"SUBMITTED", "RUNNING", "VERIFIED"}:
+                return CycleAction(cycle.cycle_id, "REPAIRING", "active-repair", cycle=cycle)
+            if repair.status == "UNKNOWN":
+                self.ledger.mark_unknown(cycle.cycle_id, "active-repair-unknown")
+                return CycleAction(cycle.cycle_id, "UNKNOWN", "active-repair-unknown", cycle=cycle)
+            if repair.status == "FAILED":
+                self.ledger.mark_repair_failed(cycle.active_repair_id, repair.status)
+                return CycleAction(cycle.cycle_id, "REPAIRING", "previous-repair-failed", cycle=cycle)
+            return CycleAction(cycle.cycle_id, "NOOP", "repair-status", cycle=cycle)
+
+        if cycle.repairs_used >= cycle.max_repairs:
+            self.ledger.mark_blocked(cycle.cycle_id, "repair-ceiling")
+            return CycleAction(cycle.cycle_id, "BLOCKED", "repair-ceiling", cycle=cycle)
+        if cycle.repeat_count >= cycle.max_repairs:
+            self.ledger.mark_blocked(cycle.cycle_id, "no-progress-ceiling")
+            return CycleAction(cycle.cycle_id, "BLOCKED", "no-progress-ceiling", cycle=cycle)
+        if self.allowed_repositories and cycle.repo not in self.allowed_repositories:
+            self.ledger.mark_blocked(cycle.cycle_id, "repository-not-authorized")
+            return CycleAction(cycle.cycle_id, "BLOCKED", "repository-not-authorized", cycle=cycle)
+
+        budget_ok, budget_reason = self.budget.check(cycle, signal.finding_id or "", cycle.head_sha)
+        if not budget_ok:
+            self.ledger.mark_blocked(cycle.cycle_id, budget_reason)
+            return CycleAction(cycle.cycle_id, "BLOCKED", budget_reason, cycle=cycle)
+        capacity_ok, capacity_reason = self.capacity.check(cycle)
+        if not capacity_ok:
+            self.ledger.set_status(cycle.cycle_id, "WAITING_REPAIR", reason=capacity_reason)
+            return CycleAction(cycle.cycle_id, "WAIT", capacity_reason, cycle=cycle)
+        model_ok, model_reason = self.model.available()
+        if not model_ok:
+            self.ledger.set_status(cycle.cycle_id, "WAITING_REPAIR", reason=model_reason)
+            return CycleAction(cycle.cycle_id, "WAIT", model_reason, cycle=cycle)
+
+        defect = self._defect(cycle, signal, source)
+        proposal = propose_defect(
+            defect,
+            DefectContext(
+                repository_authorized=(
+                    not self.allowed_repositories
+                    or cycle.repo in self.allowed_repositories
+                ),
+                already_resolved=False,
+                active_repairs=0,
+                repeat_count=cycle.repeat_count,
+                budget_state="OK" if budget_ok else "EXHAUSTED",
+                credentials_state="OK",
+                capacity_ok=capacity_ok,
+                max_repairs=cycle.max_repairs,
+                task_id=cycle.task_id,
+            ),
+            self.control,
+            self.usage,
+            self.journal,
+        )
+        if not proposal.get("eligible"):
+            self.ledger.mark_blocked(cycle.cycle_id, str(proposal.get("reason", "not-eligible")))
+            return CycleAction(cycle.cycle_id, "BLOCKED", str(proposal.get("reason", "not-eligible")), cycle=cycle)
+        if proposal.get("deduplicated"):
+            return CycleAction(cycle.cycle_id, "DEDUPED", "defect-deduplicated", cycle=cycle)
+        admission = proposal.get("admission") or {}
+        if admission.get("denied"):
+            self.ledger.mark_blocked(cycle.cycle_id, str(admission.get("reason", "admission-denied")))
+            return CycleAction(cycle.cycle_id, "BLOCKED", str(admission.get("reason", "admission-denied")), cycle=cycle)
+
+        plan = self._plan(cycle, signal, defect, proposal)
+        claimed = self.ledger.claim_repair(
+            cycle.cycle_id,
+            fingerprint=plan.fingerprint,
+            head_sha=plan.head_sha,
+            attempt=cycle.repairs_used + 1,
+            evidence_sha256="".join(plan.evidence_sha256),
+        )
+        if claimed is None:
+            return CycleAction(cycle.cycle_id, "REPAIRING", "claim-lost", cycle=cycle)
+        try:
+            handle = self.dispatcher.submit(cycle, plan, proposal)
+        except RepairSubmitError as exc:
+            self.ledger.mark_repair_unknown(claimed.repair_id, f"submit:{exc}")
+            return CycleAction(cycle.cycle_id, "UNKNOWN", f"submit:{exc}", cycle=cycle)
+        except Exception as exc:  # noqa: BLE001 - fail closed; no second economic attempt
+            self.ledger.mark_repair_unknown(claimed.repair_id, f"submit:{type(exc).__name__}:{exc}")
+            return CycleAction(cycle.cycle_id, "UNKNOWN", f"submit:{type(exc).__name__}", cycle=cycle)
+        if not self.dispatcher.verify(cycle, handle):
+            self.ledger.mark_repair_unknown(claimed.repair_id, "takeover-unverified")
+            return CycleAction(cycle.cycle_id, "UNKNOWN", "takeover-unverified", cycle=cycle)
+        self.ledger.complete_repair(
+            claimed.repair_id,
+            handle=handle,
+            status="SUBMITTED",
+            evidence_sha256=handle.evidence_sha256 or "".join(plan.evidence_sha256),
+        )
+        fresh = self.ledger.get_cycle(cycle.cycle_id)
+        return CycleAction(
+            cycle.cycle_id,
+            "REPAIR",
+            "repair-submitted",
+            repair_id=claimed.repair_id,
+            cycle=fresh,
+        )
+
+    def _plan(
+        self,
+        cycle: Cycle,
+        signal: _Signal,
+        defect: DefectObservation,
+        proposal: Mapping[str, object],
+    ) -> RepairPlan:
+        del proposal
+        evidence = tuple(signal.evidence_sha256) or (defect.fingerprint,)
+        checks = tuple(
+            part for part in str(signal.detail).replace(";", ",").split(",") if part
+        ) or ("unknown",)
+        inputs: tuple[Mapping[str, object], ...] = (
+            {
+                "cycle_id": cycle.cycle_id,
+                "task_id": cycle.task_id,
+                "pr": cycle.pr,
+                "head_sha": cycle.head_sha,
+                "fingerprint": defect.fingerprint,
+                "finding_id": signal.finding_id or defect.finding_identity,
+                "source": signal.source,
+                "failing_checks": list(checks),
+                "evidence_sha256": list(evidence),
+                "workspace": cycle.workspace,
+                "transcript_included": False,
+            },
+        )
+        objective = (
+            "Resolve the exact-head CI/review finding. "
+            f"cycle_id={cycle.cycle_id} task_id={cycle.task_id} pr={cycle.pr} "
+            f"head_sha={cycle.head_sha} finding_id={signal.finding_id or defect.finding_identity} "
+            f"failing_checks={','.join(checks)} evidence_sha256={evidence[0]} "
+            "Use only this bounded finding context and the workspace; do not request or include a prior transcript. "
+            "Make the smallest fix, run the repository checks, and leave a new commit. "
+            "Report the new HEAD and the checks run."
+        )
+        return RepairPlan(
+            cycle_id=cycle.cycle_id,
+            issue=f"ci-review-{cycle.cycle_id[:16]}",
+            fingerprint=defect.fingerprint,
+            head_sha=cycle.head_sha,
+            finding_id=signal.finding_id or defect.finding_identity,
+            failing_checks=checks,
+            evidence_sha256=evidence,
+            inputs=inputs,
+            objective=objective,
+        )
+
+    def _defect(self, cycle: Cycle, signal: _Signal, source: str) -> DefectObservation:
+        evidence = tuple(signal.evidence_sha256)
+        if source == "REVIEW":
+            return DefectObservation(
+                source=DefectSource.REVIEW_COMMENT,
+                category=DefectCategory.REVIEW_FINDING,
+                repository=cycle.repo,
+                commit_sha=signal.head_sha,
+                ref=f"refs/pull/{cycle.pr}/head",
+                subject=(f"pr-{cycle.pr}", f"review-{signal.finding_id or signal.event_revision}"),
+                observed_at=self.clock(),
+                evidence_sha256=evidence,
+                finding_identity=signal.finding_id or signal.event_revision,
+                workflow="review",
+                check_run_id=signal.finding_id or signal.event_revision,
+                event_revision=signal.event_revision,
+            )
+        return DefectObservation(
+            source=DefectSource.CI_CHECK,
+            category=DefectCategory.VALIDATION_FAILURE,
+            repository=cycle.repo,
+            commit_sha=signal.head_sha,
+            ref=f"refs/pull/{cycle.pr}/head",
+            subject=(f"pr-{cycle.pr}", f"run-{signal.event_revision}"),
+            observed_at=self.clock(),
+            evidence_sha256=evidence,
+            finding_identity=signal.finding_id or signal.event_revision,
+            workflow=signal.workflow or "workflow",
+            check_run_id=signal.check_run_id or signal.event_revision,
+            event_revision=signal.event_revision,
+        )
+
+    def _evaluate(self, cycle: Cycle) -> CycleAction:
+        if cycle.status in _TERM:
+            return CycleAction(cycle.cycle_id, "NOOP", "terminal", cycle=cycle)
+        if cycle.active_repair_id is not None:
+            return CycleAction(cycle.cycle_id, "REPAIRING", "active-repair", cycle=cycle)
+        if cycle.ci_state == "PASSED" and cycle.review_state == "PASSED" and cycle.ci_head == cycle.review_head == cycle.head_sha:
+            self.ledger.set_status(cycle.cycle_id, "READY", reason="ci-and-review-passed")
+            self.ledger.mark_handoff(
+                cycle.cycle_id,
+                "READY",
+                cycle.head_sha,
+                self._ready_payload(cycle),
+            )
+            return CycleAction(cycle.cycle_id, "READY", "ci-and-review-passed", cycle=cycle)
+        # A durable FAILED wait is not a fresh authorization to repair: the
+        # live event that produced it already went through admission and claim.
+        # After a restart, re-emitting from the wait would duplicate an
+        # economic attempt.  The live event path owns repairs.
+        if cycle.ci_state == "FAILED" or cycle.review_state == "FAILED":
+            return CycleAction(cycle.cycle_id, "WAIT", "awaiting-live-failure-signal", cycle=cycle)
+        return CycleAction(cycle.cycle_id, "WAIT", "awaiting-evidence", cycle=cycle)
+
+    def _is_ready(self, cycle: Cycle) -> bool:
+        return (
+            cycle.ci_state == "PASSED"
+            and cycle.review_state == "PASSED"
+            and cycle.ci_head == cycle.review_head == cycle.head_sha
+        )
+
+    def _ready_payload(self, cycle: Cycle) -> dict[str, object]:
+        return {
+            "cycle_id": cycle.cycle_id,
+            "task_id": cycle.task_id,
+            "repo": cycle.repo,
+            "pr": cycle.pr,
+            "head_sha": cycle.head_sha,
+            "ci_head": cycle.ci_head,
+            "review_head": cycle.review_head,
+            "repairs_used": cycle.repairs_used,
+            "repeat_count": cycle.repeat_count,
+            "workspace": cycle.workspace,
+            "merge_authorized": False,
+        }
+
+
+@dataclass(frozen=True)
+class _Signal:
+    kind: str
+    pr: int
+    head_sha: str
+    finding_id: str
+    evidence_sha256: tuple[str, ...]
+    detail: str
+    source: str
+    event_revision: str
+    workflow: str = ""
+    check_run_id: str = ""
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, object]) -> _Signal | None:
+        try:
+            pr_value = value["pr"]
+            if type(pr_value) is not int:
+                return None
+            return cls(
+                kind=str(value["kind"]),
+                pr=pr_value,
+                head_sha=str(value["head_sha"]),
+                finding_id=str(value["finding_id"]),
+                evidence_sha256=tuple(str(x) for x in value.get("evidence_sha256", ())),  # type: ignore[arg-type]
+                detail=str(value.get("detail", "")),
+                source=str(value.get("source", "")),
+                event_revision=str(value["event_revision"]),
+                workflow=str(value.get("workflow", "") or ""),
+                check_run_id=str(value.get("check_run_id", "") or ""),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
