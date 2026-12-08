@@ -1586,3 +1586,17 @@ def test_quota_cache_wrong_type(tmp_path,bad):
 def test_collector_rejects_relative_path():
     from monitoring.collector import collect
     with pytest.raises(ValueError): collect('/bin/false','relative/snapshot.json')
+
+
+def test_metrics_deployment_preserves_strict_tls_and_sandbox():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    installer = (root / "monitoring/deployment/prepare-metrics.sh").read_text()
+    unit = (root / "monitoring/deployment/systemd/herdr-metrics-exporter.service").read_text()
+    assert "keyUsage=critical,keyCertSign,cRLSign" in installer
+    assert "keyUsage=critical,digitalSignature,keyEncipherment" in installer
+    assert "openssl verify -x509_strict -purpose sslserver" in installer
+    assert "--no-control-socket" in unit
+    assert "ProtectSystem=strict" in unit
+    assert "IPAddressDeny=any" in unit
+    assert "IPAddressAllow=10.77.0.4/32" in unit
