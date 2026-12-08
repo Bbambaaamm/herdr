@@ -264,6 +264,65 @@ def test_selects_preferred_role_before_more_headroom(tmp_path):
     assert decision.selected_host_id == "preferred"
 
 
+def test_worker01_prefers_dev_tasks_and_worker02_prefers_storage_tasks(tmp_path):
+    # Offline fixture for the Worker01=development / Worker02=storage split.
+    # Both hosts are eligible for the dev task, but the preferred role order must
+    # keep dev on Worker01 even when the storage host has more headroom.
+    worker01 = _inventory(
+        "worker01",
+        roles=("dev", "execution"),
+        allowed_task_kinds=("dev", "storage"),
+        writable_paths=("/data", "/srv/herdr-data"),
+        available_disk=60 * GIB,
+    )
+    worker02 = _inventory(
+        "worker02",
+        roles=("storage", "execution"),
+        allowed_task_kinds=("dev", "storage"),
+        writable_paths=("/data", "/srv/herdr-data"),
+        available_disk=90 * GIB,
+    )
+    policy = _policy(
+        hosts={
+            "worker01": _host_config(
+                "worker01",
+                roles=("dev", "execution"),
+                allowed_task_kinds=("dev", "storage"),
+            ),
+            "worker02": _host_config(
+                "worker02",
+                roles=("storage", "execution"),
+                allowed_task_kinds=("dev", "storage"),
+            ),
+        },
+        task_kinds={
+            "dev": {
+                "preferred_roles": ["dev", "execution"],
+                "allowed_roles": ["dev", "execution"],
+                "required_writable_paths": ["/data"],
+                "requires_data_locality": False,
+            },
+            "storage": {
+                "preferred_roles": ["storage"],
+                "allowed_roles": ["storage"],
+                "required_writable_paths": ["/srv/herdr-data"],
+                "requires_data_locality": False,
+            },
+        },
+    )
+    policy_path = _write_policy(tmp_path, policy)
+    for task_kind, expected in (("dev", "worker01"), ("storage", "worker02")):
+        decision = select_host(
+            [worker02, worker01],
+            _request(task_kind=task_kind),
+            load_distributed_policy(policy_path),
+            now_epoch=NOW,
+            max_age_seconds=300,
+        )
+        assert decision.status is PlacementStatus.SELECTED
+        assert decision.selected_host_id == expected
+
+
 def test_prefers_data_local_then_cost_then_headroom_then_host_id(tmp_path):
     hosts = [
         _inventory("z-cost", available_disk=50 * GIB),
