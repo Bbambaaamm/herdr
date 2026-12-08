@@ -92,20 +92,30 @@ def event_record(
 class FakeDispatcher:
     def __init__(self, *, verify: bool = True, fail_submit: bool = False) -> None:
         self.submissions: list[tuple[object, RepairPlan, object]] = []
+        self.handles: list[RepairHandle] = []
         self.verify_result = verify
         self.fail_submit = fail_submit
 
-    def submit(self, cycle: object, plan: RepairPlan, proposal: object) -> RepairHandle:
+    def submit(
+        self,
+        cycle: object,
+        plan: RepairPlan,
+        proposal: object,
+        *,
+        repair_id: str | None = None,
+    ) -> RepairHandle:
         if self.fail_submit:
             raise RepairSubmitError("scheduler unavailable")
         self.submissions.append((cycle, plan, proposal))
-        return RepairHandle(
-            repair_id=plan.cycle_id,
+        handle = RepairHandle(
+            repair_id=repair_id or plan.cycle_id,
             task_id=f"child-{len(self.submissions)}",
             fence=100 + len(self.submissions),
             attempt=1,
             submitted_at=NOW,
         )
+        self.handles.append(handle)
+        return handle
 
     def verify(self, cycle: object, handle: RepairHandle) -> bool:
         return self.verify_result
@@ -280,6 +290,17 @@ def test_ci_failure_submits_once_and_dedupes_delivery(tmp_path: Path) -> None:
     active = harness.send("d1b", "ci_fail", HEAD, finding="finding-1")
     assert active.action == "REPAIRING"
     assert len(harness.dispatcher.submissions) == 1
+
+
+def test_execute_returns_claimed_repair_id_in_dispatcher_handle(tmp_path: Path) -> None:
+    dispatcher = FakeDispatcher()
+    harness = Harness(tmp_path, dispatcher=dispatcher)
+    harness.open()
+    action = _run_cycle(harness)
+    assert action.action == "REPAIR"
+    assert action.repair_id is not None
+    assert dispatcher.handles
+    assert dispatcher.handles[-1].repair_id == action.repair_id
 
 
 def test_restart_during_waiting_does_not_resubmit(tmp_path: Path) -> None:
@@ -619,6 +640,13 @@ def test_select_next_issue_uses_dependencies() -> None:
     assert select_next_issue(issues, completed_numbers={1, 2, 3}) is None
 
 
+def test_select_next_issue_accepts_completed_backlog_entry() -> None:
+    from herdr.ci_review_autonomy import BacklogIssue, select_next_issue
+
+    issues = [BacklogIssue(1, completed=True), BacklogIssue(2, dependencies=(1,))]
+    assert select_next_issue(issues) == 2
+
+
 # ---------------------------------------------------------------------------
 # GitHub adapter
 # ---------------------------------------------------------------------------
@@ -873,6 +901,21 @@ def test_adapter_review_structured_and_comment_receipt() -> None:
     assert inert.signals == ()
 
 
+def test_adapter_review_accepts_lowercase_structured_states() -> None:
+    approved = _parse(
+        _review(state="approved"), event_type="pull_request_review.submitted"
+    )
+    assert approved.accepted is True
+    assert approved.signals[0].kind == "review_pass"
+
+    changes = _parse(
+        _review(state="changes_requested"),
+        event_type="pull_request_review.submitted",
+    )
+    assert changes.accepted is True
+    assert changes.signals[0].kind == "review_fail"
+
+
 def test_adapter_ignores_forged_receipt_from_untrusted_reviewer() -> None:
     body = "<!-- herdr-review-receipt " + json.dumps(
         _receipt(reviewer="mallory")
@@ -1066,6 +1109,23 @@ def test_closed_merged_without_exact_head_readiness_is_blocked(tmp_path: Path) -
     assert cycle.status != "COMPLETE"
 
 
+def test_merged_closure_for_different_head_does_not_complete(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    harness.send("ci1", "ci_pass", HEAD)
+    harness.send("rv1", "review_pass", HEAD)
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.status == "READY"
+
+    action = harness.coord.handle(
+        event_record("close-next", "closed", NEXT, detail="merged")
+    )
+    assert action.action == "BLOCKED"
+    assert action.reason == "closed-head-mismatch"
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.status != "COMPLETE"
+
+
 def test_trusted_review_comment_with_receipt_repairs(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     harness.open()
@@ -1162,6 +1222,24 @@ def test_scheduler_repair_dispatcher_builds_bounded_child(tmp_path: Path) -> Non
     assert proposal.worktree_identity != f"{PROJECT}@279@{HEAD[:12]}"
     scope = proposal.ownership.write_scope[0]
     assert (scope.kind, scope.key) == ("directory", ".")
+
+
+def test_scheduler_repair_dispatcher_returns_claimed_repair_id(tmp_path: Path) -> None:
+    stub = _StubScheduler()
+    workspace = tmp_path / "work"
+    workspace.mkdir(parents=True, exist_ok=True)
+    harness = Harness(tmp_path, dispatcher=SchedulerRepairDispatcher(stub))  # type: ignore[arg-type]
+    harness.open()
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    signal = _Signal.from_mapping(
+        event_record("d1", "ci_fail", HEAD, finding="finding-1")["signals"][0]
+    )
+    assert signal is not None
+    defect = harness.coord._defect(cycle, signal, "CI")
+    plan = harness.coord._plan(cycle, signal, defect, {})
+    handle = harness.dispatcher.submit(cycle, plan, {}, repair_id="rep-claimed")
+    assert handle.repair_id == "rep-claimed"
 
 
 def test_scheduler_repair_dispatcher_fails_closed_without_worktree(tmp_path: Path) -> None:
@@ -1288,6 +1366,32 @@ def test_defect_fingerprint_is_stable_across_event_revisions(tmp_path: Path) -> 
     review_second = harness.coord._defect(cycle, review2, "REVIEW")
     assert review_first.fingerprint == review_second.fingerprint
     assert review_first.deduplication_id != review_second.deduplication_id
+
+
+def test_review_defect_subject_is_bounded_for_long_finding_id(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    long_finding = "a" * 128
+    review1 = _Signal.from_mapping(
+        event_record(
+            "d3", "review_fail", HEAD, finding=long_finding, source="REVIEW"
+        )["signals"][0]
+    )
+    assert review1 is not None
+    defect = harness.coord._defect(cycle, review1, "REVIEW")
+    assert len(defect.subject[1]) <= 64
+    assert defect.finding_identity == long_finding
+
+    review2 = _Signal.from_mapping(
+        event_record(
+            "d4", "review_fail", HEAD, finding=long_finding, source="REVIEW"
+        )["signals"][0]
+    )
+    assert review2 is not None
+    second = harness.coord._defect(cycle, review2, "REVIEW")
+    assert second.fingerprint == defect.fingerprint
 
 
 def test_repair_failure_clears_active_slot_for_next_attempt(tmp_path: Path) -> None:

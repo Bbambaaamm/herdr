@@ -146,7 +146,12 @@ def receipt_from_review(
     """
     if not isinstance(review, Mapping) or not isinstance(pull_request, Mapping):
         return None
-    state = review.get("state")
+    raw_state = review.get("state")
+    if not isinstance(raw_state, str):
+        return None
+    # GitHub emits lowercase structured review states; the receipt and
+    # downstream verdicts are canonical uppercase.
+    state = raw_state.strip().upper()
     if state not in _VERDICTS:
         return None
     review_id = review.get("id")

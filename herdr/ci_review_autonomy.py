@@ -86,6 +86,11 @@ def select_next_issue(
     completed = set(completed_numbers)
     for issue in issues:
         if issue.completed or issue.state.lower() not in {"open", "ready"}:
+            # A completed/terminal backlog entry satisfies dependencies even
+            # when the caller did not duplicate it in completed_numbers.
+            completed.add(issue.number)
+    for issue in issues:
+        if issue.completed or issue.state.lower() not in {"open", "ready"}:
             continue
         if issue.number in completed:
             continue
@@ -238,7 +243,12 @@ class RepairUnverifiedError(RuntimeError):
 
 class RepairDispatcher(Protocol):
     def submit(
-        self, cycle: Cycle, plan: RepairPlan, proposal: Mapping[str, object]
+        self,
+        cycle: Cycle,
+        plan: RepairPlan,
+        proposal: Mapping[str, object],
+        *,
+        repair_id: str | None = None,
     ) -> RepairHandle: ...
 
     def verify(self, cycle: Cycle, handle: RepairHandle) -> bool: ...
@@ -340,7 +350,12 @@ class SchedulerRepairDispatcher:
         )
 
     def submit(
-        self, cycle: Cycle, plan: RepairPlan, proposal: Mapping[str, object]
+        self,
+        cycle: Cycle,
+        plan: RepairPlan,
+        proposal: Mapping[str, object],
+        *,
+        repair_id: str | None = None,
     ) -> RepairHandle:
         del proposal  # admission already happened; this is the execution seam
         parent_tools = set(cycle.parent_tools)
@@ -394,7 +409,7 @@ class SchedulerRepairDispatcher:
         if record.node.id != node.id or record.node.parent_id != cycle.task_id:
             raise RepairSubmitError("child-ownership-mismatch")
         return RepairHandle(
-            repair_id=plan.cycle_id,
+            repair_id=repair_id or plan.cycle_id,
             task_id=node.id,
             fence=_as_int(record.fencing_token, 0),
             attempt=_as_int(getattr(record, "attempt", 0), 0),
@@ -1337,15 +1352,24 @@ class RecoveryCoordinator:
                 self.ledger.reset_for_head(cycle.cycle_id, signal.head_sha)
                 return CycleAction(cycle.cycle_id, "WAIT", "new-head", cycle=self.ledger.get_cycle(cycle.cycle_id))
             merged = bool(signal.detail == "merged")
-            if merged and self._is_ready(cycle):
-                self.ledger.set_status(cycle.cycle_id, "COMPLETE", reason="merged-ready")
-                self.ledger.mark_handoff(
-                    cycle.cycle_id,
-                    "READY",
-                    cycle.head_sha,
-                    self._ready_payload(cycle),
-                )
-                return CycleAction(cycle.cycle_id, "COMPLETE", "merged-ready", cycle=cycle)
+            if merged:
+                if signal.head_sha != cycle.head_sha:
+                    self.ledger.mark_blocked(cycle.cycle_id, "closed-head-mismatch")
+                    return CycleAction(
+                        cycle.cycle_id,
+                        "BLOCKED",
+                        "closed-head-mismatch",
+                        cycle=cycle,
+                    )
+                if self._is_ready(cycle):
+                    self.ledger.set_status(cycle.cycle_id, "COMPLETE", reason="merged-ready")
+                    self.ledger.mark_handoff(
+                        cycle.cycle_id,
+                        "READY",
+                        cycle.head_sha,
+                        self._ready_payload(cycle),
+                    )
+                    return CycleAction(cycle.cycle_id, "COMPLETE", "merged-ready", cycle=cycle)
             if merged:
                 self.ledger.mark_blocked(
                     cycle.cycle_id, "merged-without-exact-head-readiness"
@@ -1481,7 +1505,9 @@ class RecoveryCoordinator:
                 return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=fresh)
             return CycleAction(cycle.cycle_id, "REPAIRING", "claim-lost", cycle=fresh or cycle)
         try:
-            handle = self.dispatcher.submit(cycle, plan, proposal)
+            handle = self.dispatcher.submit(
+                cycle, plan, proposal, repair_id=claimed.repair_id
+            )
         except RepairSubmitError as exc:
             self.ledger.mark_repair_unknown(claimed.repair_id, f"submit:{exc}")
             return CycleAction(cycle.cycle_id, "UNKNOWN", f"submit:{exc}", cycle=cycle)
@@ -1562,13 +1588,20 @@ class RecoveryCoordinator:
         # the same check on the same head is the same defect).
         stable_finding = signal.finding_id or signal.event_revision
         if source == "REVIEW":
+            # A review finding id is an untrusted contract value and may be
+            # up to 128 characters; the subject token is limited to 64.
+            # Keep the full value in finding_identity (semantic fingerprint)
+            # and use a bounded stable hash in the subject.
+            import hashlib
+
+            review_subject = f"review-{hashlib.sha256(stable_finding.encode()).hexdigest()[:16]}"
             return DefectObservation(
                 source=DefectSource.REVIEW_COMMENT,
                 category=DefectCategory.REVIEW_FINDING,
                 repository=cycle.repo,
                 commit_sha=signal.head_sha,
                 ref=f"refs/pull/{cycle.pr}/head",
-                subject=(f"pr-{cycle.pr}", f"review-{stable_finding}"),
+                subject=(f"pr-{cycle.pr}", review_subject),
                 observed_at=self.clock(),
                 evidence_sha256=evidence,
                 finding_identity=stable_finding,
