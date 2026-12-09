@@ -1963,6 +1963,19 @@ class RecoveryCoordinator:
                 self.ledger.mark_wait(cycle.cycle_id, "CI", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
                 return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=self.ledger.get_cycle(cycle.cycle_id))
             if not self._record_ci_check(cycle, signal, "FAILED"):
+                fresh = self.ledger.get_cycle(cycle.cycle_id)
+                if (
+                    fresh is not None
+                    and fresh.head_sha == cycle.head_sha
+                    and fresh.ci_state == "FAILED"
+                    and fresh.active_repair_id is None
+                    and fresh.status not in _TERM
+                ):
+                    # A crash can commit the result but leave the repair
+                    # unclaimed.  Resume the repair for the same execution;
+                    # claim_repair's active-repair guard keeps the replay
+                    # idempotent when a repair is already in flight.
+                    return self._ensure_repair(fresh, signal, "CI")
                 return CycleAction(
                     cycle.cycle_id, "NOOP", "superseded-ci-execution", cycle=cycle
                 )
@@ -1974,6 +1987,17 @@ class RecoveryCoordinator:
                 self.ledger.mark_wait(cycle.cycle_id, "REVIEW", signal.head_sha, "STALE", event_id=event_id, evidence_sha256="".join(evidence))
                 return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=self.ledger.get_cycle(cycle.cycle_id))
             if not self._record_review_check(cycle, signal, "FAILED"):
+                fresh = self.ledger.get_cycle(cycle.cycle_id)
+                if (
+                    fresh is not None
+                    and fresh.head_sha == cycle.head_sha
+                    and fresh.review_state == "FAILED"
+                    and fresh.active_repair_id is None
+                    and fresh.status not in _TERM
+                ):
+                    # Same crash window for review decisions: the result is
+                    # durable, but the repair was never claimed.  Resume it.
+                    return self._ensure_repair(fresh, signal, "REVIEW")
                 return CycleAction(
                     cycle.cycle_id, "NOOP", "superseded-review-execution", cycle=cycle
                 )

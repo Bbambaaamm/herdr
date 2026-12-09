@@ -1787,6 +1787,46 @@ def test_commit_ready_commits_when_current_states_pass(tmp_path: Path) -> None:
     assert len(ledger.handoffs("cycle-279")) == 1
 
 
+def test_replayed_ci_failure_resumes_missing_repair(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    # Simulate a crash after the failed result was committed but before the
+    # repair was claimed, and before the delivery was marked PROCESSED.
+    assert harness.ledger.record_ci_check(
+        "cycle-279", head_sha=HEAD, finding_id="finding-1", state="FAILED",
+        evidence_sha256="e", check_run_id="101", run_attempt=1,
+    )
+    action = harness.send(
+        "d101", "ci_fail", HEAD, finding="finding-1",
+        check_run_id="101", run_attempt=1,
+    )
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    assert cycle.ci_state == "FAILED"
+    assert cycle.active_repair_id is not None
+    assert len(harness.dispatcher.submissions) >= 1
+    assert action.action in {"REPAIR", "REPAIRING"}
+
+
+def test_replayed_review_failure_resumes_missing_repair(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    assert harness.ledger.record_review_check(
+        "cycle-279", head_sha=HEAD, finding_id="finding-review-1",
+        state="FAILED", evidence_sha256="e", check_run_id="200", run_attempt=1,
+    )
+    action = harness.send(
+        "rv100", "review_fail", HEAD, finding="finding-review-1",
+        check_run_id="200", run_attempt=1,
+    )
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    assert cycle.review_state == "FAILED"
+    assert cycle.active_repair_id is not None
+    assert len(harness.dispatcher.submissions) >= 1
+    assert action.action in {"REPAIR", "REPAIRING"}
+
+
 def test_adapter_check_suite_without_embedded_runs_uses_aggregate() -> None:
     success = _check_suite(conclusion="success")
     del success["check_suite"]["check_runs"]
