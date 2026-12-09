@@ -9,6 +9,7 @@ from pathlib import Path
 from contextlib import contextmanager
 import pytest
 from herdr.child_ownership import ChildOwnership,WriteScope,OwnershipError
+from herdr.ci_review_autonomy import repair_write_scopes
 from herdr.owned_write_mounts import OwnedWritePins
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -239,3 +240,18 @@ def test_actual_namespace_rejects_same_device_mount_crossings(tmp_path,scope):
         capture_output=True,text=True,timeout=20)
     assert done.returncode==0,done.stderr
     assert (foreign/"file.py").read_text()=="foreign"
+
+
+def test_repair_scopes_exclude_git_control_paths(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x\n", encoding="utf-8")
+    (tmp_path / ".git").write_text("gitdir: ../.git/worktrees/child\n", encoding="utf-8")
+    scopes = repair_write_scopes(str(tmp_path))
+    assert any((scope.kind, scope.key) == ("directory", "src") for scope in scopes)
+    assert all(scope.key != "." for scope in scopes)
+    assert not any(".git" in scope.key.split("/") for scope in scopes)
+    ownership = ChildOwnership(scopes, (), (), (), "parent", "handoff")
+    with pin(tmp_path) as root, OwnedWritePins(ownership, root):
+        pass
+    with pin(tmp_path) as root, pytest.raises((OwnershipError, OSError, ValueError)):
+        OwnedWritePins(contract(("directory", ".")), root)

@@ -14,6 +14,8 @@ import time
 import unittest
 from pathlib import Path
 
+from herdr import autonomy_gate
+
 SCRIPT = Path(__file__).resolve().parents[2] / "agent-stack" / "bin" / "agent-github-intake"
 
 
@@ -28,6 +30,13 @@ def load_module():
 class GitHubIntakeTests(unittest.TestCase):
     def setUp(self):
         self.intake = load_module()
+        # Deterministic memory fixture: the existing capacity tests must not
+        # depend on the host /proc observations.  The parser tests below use
+        # the original function with controlled /proc payloads.
+        self.memory_headroom_blocker = autonomy_gate.memory_headroom_blocker
+        memory = patch("herdr.autonomy_gate.memory_headroom_blocker", lambda: None)
+        memory.start()
+        self.addCleanup(memory.stop)
         # Explicit ample-capacity IO fixture, never the test host disk.
         self.capacity = SimpleNamespace(f_frsize=1, f_bavail=10 * 1024**3)
         capacity = patch("herdr.autonomy_gate.os.statvfs", lambda _: self.capacity, create=True)
@@ -845,6 +854,32 @@ class GitHubIntakeTests(unittest.TestCase):
                 self.assertEqual(self.api_calls, [])
                 self.assertEqual(self.intake.STATE.read_bytes(), before)
                 self.assertEqual(list(self.intake.PENDING.iterdir()), [])
+
+    def _memory_blocker(self, meminfo: str, pressure: str) -> str | None:
+        def fake_open(path, *args, **kwargs):
+            if path == "/proc/meminfo":
+                return io.StringIO(meminfo)
+            if path == "/proc/pressure/memory":
+                return io.StringIO(pressure)
+            raise AssertionError(path)
+
+        with patch("builtins.open", fake_open):
+            return self.memory_headroom_blocker()
+
+    def test_memory_headroom_is_fail_closed(self):
+        ample = "MemAvailable: 16777216 kB\n"
+        cases = [
+            ("full avg10=0.00\n", None),
+            ("full avg10=0.25\n", "autonomy_memory_pressure_full"),
+            ("full avg10=-0.25\n", "autonomy_memory_pressure_unavailable"),
+            ("full avg10=nan\n", "autonomy_memory_pressure_unavailable"),
+            ("full avg10=inf\n", "autonomy_memory_pressure_unavailable"),
+            ("", "autonomy_memory_pressure_unavailable"),
+            ("full avg10=abc\n", "autonomy_memory_capacity_unavailable"),
+        ]
+        for pressure, expected in cases:
+            with self.subTest(pressure=pressure):
+                self.assertEqual(self._memory_blocker(ample, pressure), expected)
 
     def test_direct_queue_capacity_denial_precedes_consume_and_preserves_task_and_history_bytes(self):
         consumer = self.herdr_consumer()
