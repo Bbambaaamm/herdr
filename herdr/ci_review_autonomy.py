@@ -85,9 +85,10 @@ def select_next_issue(
     """
     completed = set(completed_numbers)
     for issue in issues:
-        if issue.completed or issue.state.lower() not in {"open", "ready"}:
-            # A completed/terminal backlog entry satisfies dependencies even
-            # when the caller did not duplicate it in completed_numbers.
+        if issue.completed or issue.state.lower() in {"closed", "merged"}:
+            # Only explicit completion evidence or explicitly supported
+            # terminal states satisfy dependencies.  A non-open but
+            # nonterminal state (in_progress/blocked/waiting) does not.
             completed.add(issue.number)
     eligible = [
         issue.number
@@ -1551,12 +1552,22 @@ class WaitingLedger:
             if new_head is not None:
                 self._reset_locked(self.get_cycle(cycle["cycle_id"]), new_head, now)  # type: ignore[arg-type]
             elif status == "DONE":
-                self._conn.execute(
-                    "UPDATE cycles SET active_repair_id=NULL, status='WAITING_CI', "
-                    "ci_state='PENDING', review_state='PENDING', ci_head=NULL, "
-                    "review_head=NULL, last_error='', updated_at=? WHERE cycle_id=?",
-                    (now, row["cycle_id"]),
-                )
+                if _terminal_state(cycle) is not None:
+                    # A terminal closure (e.g. an unmerged PR) wins over a
+                    # late completion: detach the repair without reopening
+                    # the lifecycle.
+                    self._conn.execute(
+                        "UPDATE cycles SET active_repair_id=NULL, updated_at=? "
+                        "WHERE cycle_id=?",
+                        (now, row["cycle_id"]),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE cycles SET active_repair_id=NULL, status='WAITING_CI', "
+                        "ci_state='PENDING', review_state='PENDING', ci_head=NULL, "
+                        "review_head=NULL, last_error='', updated_at=? WHERE cycle_id=?",
+                        (now, row["cycle_id"]),
+                    )
 
     def mark_repair_unknown(self, repair_id: str, reason: str) -> None:
         now = self._clock()

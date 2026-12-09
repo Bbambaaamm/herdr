@@ -1336,6 +1336,47 @@ def test_closed_merged_completes_and_unmerged_closes(tmp_path: Path) -> None:
     assert harness2.ledger.get_cycle("cycle-279").status == "CLOSED"  # type: ignore[union-attr]
 
 
+def test_unmerged_closure_preserves_terminal_cycle_during_active_repair(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    assert _run_cycle(harness).action == "REPAIR"
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.status == "REPAIRING"
+
+    unmerged = _parse(
+        {
+            "action": "closed",
+            "repository": {"full_name": PROJECT},
+            "pull_request": {
+                "number": 279,
+                "head": {"sha": HEAD},
+                "merged": False,
+                "updated_at": "2026-12-07T12:00:00Z",
+                "closed_at": "2026-12-07T12:00:00Z",
+            },
+        },
+        event_type="pull_request",
+        delivery="close-repair-1",
+    )
+    assert harness.coord.handle(unmerged.to_record()).action == "CLOSED"
+    assert harness.ledger.get_cycle("cycle-279").status == "CLOSED"  # type: ignore[union-attr]
+
+    # A late verified completion must not reopen the closed lifecycle.
+    _done(harness)
+    cycle = harness.ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    assert cycle.status == "CLOSED"
+    assert cycle.active_repair_id is None
+
+
+def test_select_next_issue_does_not_treat_in_progress_as_completed() -> None:
+    issues = [
+        BacklogIssue(10, state="in_progress"),
+        BacklogIssue(20, dependencies=(10,)),
+    ]
+    assert select_next_issue(issues) is None
+
+
 def test_closed_merged_without_exact_head_readiness_is_blocked(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     harness.open()
