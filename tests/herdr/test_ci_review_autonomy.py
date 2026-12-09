@@ -1787,6 +1787,43 @@ def test_commit_ready_commits_when_current_states_pass(tmp_path: Path) -> None:
     assert len(ledger.handoffs("cycle-279")) == 1
 
 
+def test_commit_ready_restores_ready_after_waiting_repair(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    ledger = harness.ledger
+    assert ledger.record_ci_check(
+        "cycle-279", head_sha=HEAD, finding_id="check-a", state="PASSED",
+        evidence_sha256="e", check_run_id="100", run_attempt=1,
+    )
+    assert ledger.record_review_check(
+        "cycle-279", head_sha=HEAD, finding_id="finding-review-1", state="PASSED",
+        evidence_sha256="e", check_run_id="200", run_attempt=1,
+    )
+    ready = ledger.commit_ready("cycle-279", HEAD, "ACCEPTED", "{}", "handoff-0")
+    assert ready.status == "READY"
+
+    # A newer failure moves the accepted head to WAITING_REPAIR (repair
+    # capacity unavailable), then a passing execution on the same head
+    # supersedes the failure but leaves the durable status stale.
+    assert ledger.record_ci_check(
+        "cycle-279", head_sha=HEAD, finding_id="check-b", state="FAILED",
+        evidence_sha256="e2", check_run_id="101", run_attempt=1,
+    )
+    ledger.set_status("cycle-279", "WAITING_REPAIR", reason="repair-capacity")
+    assert ledger.record_ci_check(
+        "cycle-279", head_sha=HEAD, finding_id="check-b", state="PASSED",
+        evidence_sha256="e3", check_run_id="201", run_attempt=1,
+    )
+
+    restored = ledger.commit_ready("cycle-279", HEAD, "ACCEPTED", "{}", "handoff-1")
+    assert restored.status == "READY"
+    persisted = ledger.get_cycle("cycle-279")
+    assert persisted is not None
+    assert persisted.status == "READY"
+    assert persisted.active_repair_id is None
+    assert ledger.get_ready_decision("cycle-279", HEAD) is not None
+
+
 def test_replayed_ci_failure_resumes_missing_repair(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     harness.open()

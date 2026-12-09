@@ -1242,12 +1242,38 @@ class WaitingLedger:
                     if str(existing["head_sha"]) != head_sha:
                         self._conn.rollback()
                         raise RuntimeError("ready decision is bound to a different head")
-                    existing_cycle = self.get_cycle(cycle_id)
-                    if existing_cycle is None:
+                    if current["status"] != "READY":
+                        # A newer failure can move an accepted head to
+                        # WAITING_REPAIR (e.g. repair capacity was
+                        # unavailable).  Once the current evidence passes
+                        # again, restore durable READY in this same
+                        # transaction instead of returning a stale status.
+                        self._conn.execute(
+                            "UPDATE cycles SET status='READY', active_repair_id=NULL, "
+                            "updated_at=? WHERE cycle_id=? AND head_sha=?",
+                            (now, cycle_id, head_sha),
+                        )
+                    handoff_id = str(existing["handoff_id"] or "")
+                    if handoff_id:
+                        handoff = self._conn.execute(
+                            "SELECT 1 FROM handoffs WHERE handoff_id=?",
+                            (handoff_id,),
+                        ).fetchone()
+                        if handoff is None:
+                            self._conn.execute(
+                                "INSERT OR IGNORE INTO handoffs "
+                                "(handoff_id, cycle_id, kind, head_sha, created_at, payload) "
+                                "VALUES (?,?,?,?,?,?)",
+                                (handoff_id, cycle_id, "READY", head_sha,
+                                 str(existing["created_at"] or now),
+                                 str(existing["acceptance_json"] or "")),
+                            )
+                    fresh_cycle = self.get_cycle(cycle_id)
+                    if fresh_cycle is None:
                         self._conn.rollback()
                         raise RuntimeError(f"cycle {cycle_id} vanished during ready commit")
                     self._conn.commit()
-                    return existing_cycle
+                    return fresh_cycle
                 self._conn.execute(
                     "INSERT INTO ready_decisions "
                     "(cycle_id, head_sha, decision, acceptance_json, handoff_id, created_at) "
