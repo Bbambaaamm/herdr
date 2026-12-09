@@ -12,7 +12,7 @@ import hmac
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Mapping, cast
 
 import pytest
 
@@ -578,6 +578,63 @@ def test_claim_repair_rejects_stale_head(tmp_path: Path) -> None:
     assert cycle is not None and cycle.repairs_used == 0
 
 
+def test_claim_repair_rejects_superseded_failure_execution(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    ledger = harness.ledger
+    assert ledger.record_ci_check(
+        "cycle-279", head_sha=HEAD, finding_id="check-a", state="FAILED",
+        evidence_sha256="e", check_run_id="101", run_attempt=1,
+    )
+    # A newer successful execution for the same finding supersedes it while
+    # admission/capacity probes were running; the old failure must not claim.
+    assert ledger.record_ci_check(
+        "cycle-279", head_sha=HEAD, finding_id="check-a", state="PASSED",
+        evidence_sha256="e2", check_run_id="201", run_attempt=1,
+    )
+    assert (
+        ledger.claim_repair(
+            "cycle-279",
+            fingerprint="fp-stale",
+            head_sha=HEAD,
+            attempt=1,
+            evidence_sha256="e",
+            failing_finding_id="check-a",
+            failing_check_run_id="101",
+            failing_run_attempt=1,
+            failing_source="CI",
+        )
+        is None
+    )
+    cycle = ledger.get_cycle("cycle-279")
+    assert cycle is not None
+    assert cycle.repairs_used == 0
+    assert cycle.active_repair_id is None
+
+
+def test_claim_repair_accepts_current_failure_execution(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.open()
+    ledger = harness.ledger
+    assert ledger.record_ci_check(
+        "cycle-279", head_sha=HEAD, finding_id="check-a", state="FAILED",
+        evidence_sha256="e", check_run_id="101", run_attempt=1,
+    )
+    claimed = ledger.claim_repair(
+        "cycle-279",
+        fingerprint="fp-current",
+        head_sha=HEAD,
+        attempt=1,
+        evidence_sha256="e",
+        failing_finding_id="check-a",
+        failing_check_run_id="101",
+        failing_run_attempt=1,
+        failing_source="CI",
+    )
+    assert claimed is not None
+    assert claimed.repair_id is not None
+
+
 def test_synchronize_does_not_repair_and_supersedes_repair(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     harness.open()
@@ -804,29 +861,33 @@ def _check_suite(
     runs: list[dict[str, object]] | None = None,
     pr: int = 279,
     suite_id: int = 321,
+    app: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
+    suite: dict[str, object] = {
+        "id": suite_id,
+        "head_sha": head,
+        "conclusion": conclusion,
+        "started_at": "2026-12-07T11:59:00Z",
+        "completed_at": "2026-12-07T12:00:00Z",
+        "pull_requests": [{"number": pr, "head": {"sha": head}}],
+        "check_runs": runs
+        if runs is not None
+        else [
+            {
+                "id": 1,
+                "name": "test",
+                "head_sha": head,
+                "conclusion": "success",
+                "app": {"slug": "github-actions"},
+            }
+        ],
+    }
+    if app is not None:
+        suite["app"] = app
     return {
         "action": "completed",
         "repository": {"full_name": PROJECT},
-        "check_suite": {
-            "id": suite_id,
-            "head_sha": head,
-            "conclusion": conclusion,
-            "started_at": "2026-12-07T11:59:00Z",
-            "completed_at": "2026-12-07T12:00:00Z",
-            "pull_requests": [{"number": pr, "head": {"sha": head}}],
-            "check_runs": runs
-            if runs is not None
-            else [
-                {
-                    "id": 1,
-                    "name": "test",
-                    "head_sha": head,
-                    "conclusion": "success",
-                    "app": {"slug": "github-actions"},
-                }
-            ],
-        },
+        "check_suite": suite,
     }
 
 
@@ -1014,6 +1075,27 @@ def test_adapter_check_suite_without_runs_uses_stable_definition_across_suite_id
     assert failing.signals[0].finding_id == good.signals[0].finding_id
     assert failing.signals[0].check_run_id == "100"
     assert good.signals[0].check_run_id == "200"
+
+
+def test_adapter_check_suite_without_runs_includes_emitting_app() -> None:
+    failing = _parse(
+        _check_suite(suite_id=100, conclusion="failure", runs=[], app={"slug": "scanner"}),
+        event_type="check_suite",
+    )
+    good = _parse(
+        _check_suite(suite_id=200, conclusion="success", runs=[], app={"slug": "tests"}),
+        event_type="check_suite",
+    )
+    assert [s.kind for s in failing.signals] == ["ci_fail"]
+    assert [s.kind for s in good.signals] == ["ci_pass"]
+    assert failing.signals[0].finding_id != good.signals[0].finding_id
+
+    # The same emitting app with a new suite ID remains one aggregate.
+    same_app = _parse(
+        _check_suite(suite_id=300, conclusion="success", runs=[], app={"slug": "scanner"}),
+        event_type="check_suite",
+    )
+    assert same_app.signals[0].finding_id == failing.signals[0].finding_id
 
 
 def test_adapter_review_structured_and_comment_receipt() -> None:

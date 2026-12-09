@@ -1415,6 +1415,10 @@ class WaitingLedger:
         head_sha: str,
         attempt: int,
         evidence_sha256: str,
+        failing_finding_id: str | None = None,
+        failing_check_run_id: str = "",
+        failing_run_attempt: int = 1,
+        failing_source: str = "CI",
     ) -> RepairRecord | None:
         now = self._clock()
         repair_id = f"rep-{_digest([cycle_id, fingerprint, head_sha, attempt])[:32]}"
@@ -1437,6 +1441,24 @@ class WaitingLedger:
                 if cycle.repairs_used >= cycle.max_repairs:
                     self._conn.rollback()
                     return None
+                if failing_finding_id is not None:
+                    # Revalidate inside the claim transaction: a newer
+                    # execution may have superseded the triggering failure
+                    # while admission/capacity probes were running.
+                    table = "review_checks" if failing_source == "REVIEW" else "ci_checks"
+                    failure_row = self._conn.execute(
+                        f"SELECT state, check_run_id, run_attempt FROM {table} "
+                        "WHERE cycle_id=? AND head_sha=? AND finding_id=?",
+                        (cycle_id, head_sha, failing_finding_id),
+                    ).fetchone()
+                    if (
+                        failure_row is None
+                        or failure_row["state"] != "FAILED"
+                        or str(failure_row["check_run_id"] or "") != failing_check_run_id
+                        or int(failure_row["run_attempt"] or 1) != failing_run_attempt
+                    ):
+                        self._conn.rollback()
+                        return None
                 self._conn.execute(
                     "INSERT INTO repairs (repair_id, cycle_id, fingerprint, head_sha, attempt, "
                     "status, submitted_at, updated_at) VALUES (?,?,?,?,?,'SUBMITTED',?,?)",
@@ -2174,6 +2196,10 @@ class RecoveryCoordinator:
             head_sha=plan.head_sha,
             attempt=cycle.repairs_used + 1,
             evidence_sha256="".join(plan.evidence_sha256),
+            failing_finding_id=signal.finding_id,
+            failing_check_run_id=signal.check_run_id,
+            failing_run_attempt=max(1, signal.run_attempt),
+            failing_source=source,
         )
         if claimed is None:
             fresh = self.ledger.get_cycle(cycle.cycle_id)

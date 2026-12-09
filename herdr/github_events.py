@@ -371,7 +371,14 @@ def _suite_definition(repo: str, suite: Mapping[str, Any]) -> str:
         workflow_name = str(workflow.get("name") or workflow.get("path") or "")
     else:
         workflow_name = str(workflow or "")
-    return _stable_definition(repo, "check-suite", workflow_name, suite.get("name") or "")
+    app = suite.get("app")
+    if isinstance(app, Mapping):
+        app_identity = str(app.get("slug") or app.get("name") or app.get("id") or "")
+    else:
+        app_identity = str(app or "")
+    return _stable_definition(
+        repo, "check-suite", app_identity, workflow_name, suite.get("name") or ""
+    )
 
 
 def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: int,
