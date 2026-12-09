@@ -727,6 +727,13 @@ def test_select_next_issue_uses_dependencies() -> None:
     assert select_next_issue(issues, completed_numbers={1, 2, 3}) is None
 
 
+def test_select_next_issue_uses_lowest_number_regardless_of_input_order() -> None:
+    from herdr.ci_review_autonomy import BacklogIssue, select_next_issue
+
+    issues = [BacklogIssue(20), BacklogIssue(10)]
+    assert select_next_issue(issues) == 10
+
+
 def test_select_next_issue_accepts_completed_backlog_entry() -> None:
     from herdr.ci_review_autonomy import BacklogIssue, select_next_issue
 
@@ -989,6 +996,24 @@ def test_adapter_check_suite_splits_failing_checks_and_ignores_success() -> None
     ok = _parse(suite, event_type="check_suite")
     assert ok.accepted is True
     assert [s.kind for s in ok.signals] == ["ci_pass"]
+
+
+def test_adapter_check_suite_without_runs_uses_stable_definition_across_suite_ids() -> None:
+    failing = _parse(
+        _check_suite(suite_id=100, conclusion="failure", runs=[]),
+        event_type="check_suite",
+    )
+    good = _parse(
+        _check_suite(suite_id=200, conclusion="success", runs=[]),
+        event_type="check_suite",
+    )
+    assert failing.accepted is True
+    assert good.accepted is True
+    assert [s.kind for s in failing.signals] == ["ci_fail"]
+    assert [s.kind for s in good.signals] == ["ci_pass"]
+    assert failing.signals[0].finding_id == good.signals[0].finding_id
+    assert failing.signals[0].check_run_id == "100"
+    assert good.signals[0].check_run_id == "200"
 
 
 def test_adapter_review_structured_and_comment_receipt() -> None:

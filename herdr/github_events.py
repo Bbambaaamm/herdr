@@ -364,6 +364,16 @@ def _check_run_signal(
     )
 
 
+def _suite_definition(repo: str, suite: Mapping[str, Any]) -> str:
+    """Stable suite identity independent of the execution (suite) ID."""
+    workflow = suite.get("workflow")
+    if isinstance(workflow, Mapping):
+        workflow_name = str(workflow.get("name") or workflow.get("path") or "")
+    else:
+        workflow_name = str(workflow or "")
+    return _stable_definition(repo, "check-suite", workflow_name, suite.get("name") or "")
+
+
 def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: int,
                head: str, now: int) -> tuple[NormalizedSignal, ...]:
     if event_type == "workflow_run.completed":
@@ -419,7 +429,7 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
                 signals.append(signal)
         if signals:
             return tuple(signals)
-        definition = _stable_definition(repo, "check-suite", suite.get("id"), suite.get("name") or "")
+        definition = _suite_definition(repo, suite)
         evidence = _evidence("check_suite", suite_id, head, "success")
         return (NormalizedSignal(
             kind="ci_pass", pr=pr, head_sha=head, finding_id=definition,
@@ -431,8 +441,7 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
               and r.get("conclusion") in _CI_FAILURES]
     if not failed:
         if conclusion in _CI_FAILURES:
-            definition = _stable_definition(repo, "check-suite", suite.get("id"),
-                                           suite.get("name") or "")
+            definition = _suite_definition(repo, suite)
             suite_id = str(suite.get("id") or "")
             if not suite_id:
                 return ()

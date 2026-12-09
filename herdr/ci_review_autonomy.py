@@ -89,14 +89,15 @@ def select_next_issue(
             # A completed/terminal backlog entry satisfies dependencies even
             # when the caller did not duplicate it in completed_numbers.
             completed.add(issue.number)
-    for issue in issues:
-        if issue.completed or issue.state.lower() not in {"open", "ready"}:
-            continue
-        if issue.number in completed:
-            continue
-        if all(dep in completed for dep in issue.dependencies):
-            return issue.number
-    return None
+    eligible = [
+        issue.number
+        for issue in issues
+        if not issue.completed
+        and issue.state.lower() in {"open", "ready"}
+        and issue.number not in completed
+        and all(dep in completed for dep in issue.dependencies)
+    ]
+    return min(eligible) if eligible else None
 
 
 def _now() -> int:
