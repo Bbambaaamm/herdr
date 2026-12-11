@@ -116,3 +116,33 @@ def test_actual_peer_request_ceiling_requires_a_bound_host_budget(tmp_path,budge
         assert factory.budget_authority.audit_log._path.read_bytes()==original
     finally:
         left.close();right.close()
+
+
+@pytest.mark.parametrize("mismatch", [None, "fence", "grant", "receipt", "absent_claim", "revoked"])
+def test_gateway_peer_requires_exact_live_claim(tmp_path, mismatch):
+    from tests.herdr.test_security import grant as make_grant
+    grant = make_grant(tmp_path)
+    owner, _ = owner_for(SimpleNamespace(authorize_invocation=None), grant)
+    receipt = owner.launch._published_bootstrap_receipt
+    receipt.identity = grant.identity.to_json()
+    checks = []
+
+    def live_claim():
+        checks.append(True)
+        if mismatch == "revoked" and len(checks) == 2:
+            raise PolicyDenied("fixture_claim_revoked")
+
+    if mismatch != "absent_claim":
+        owner.case_live_guard = live_claim
+    identity = grant.identity.to_json()
+    if mismatch == "fence":
+        identity["fencing_token"] += 1
+    if mismatch == "receipt":
+        receipt.identity["task_id"] = "other-task"
+    request = {"op": "gateway-executor-check", "identity": identity,
+               "grant_sha256": "0"*64 if mismatch == "grant" else grant.hash}
+    left, right = socket.socketpair()
+    with left, right:
+        right.sendall(json.dumps(request).encode() + b"\n")
+        assert dispatch_work_connection(owner, left)
+        assert right.recv(128) == (b"denied\n" if mismatch else b"gateway-peer-ok\n")

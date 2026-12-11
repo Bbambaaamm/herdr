@@ -66,6 +66,19 @@ class WorkAuthorityClient:
             raise PolicyDenied("work_authority_unavailable") from exc
         return True
 
+    def verify_gateway_executor(self, identity, grant_sha256):
+        """Check the calling process against the live host claim, without reserving work."""
+        require(type(identity) is InvocationIdentity, "gateway invocation identity required")
+        frame = canonical({"op": "gateway-executor-check", "identity": identity.to_json(),
+                           "grant_sha256": grant_sha256}) + b"\n"
+        require(len(frame) <= 8192, "gateway executor frame exceeds bound")
+        try:
+            reply = _work_response(frame, max_bytes=128, timeout_seconds=5)
+        except (OSError, TimeoutError) as exc:
+            raise PolicyDenied("gateway_executor_unavailable") from exc
+        if reply != b"gateway-peer-ok\n":
+            raise PolicyDenied("gateway_executor_unbound")
+
     def effect(self,identity,grant_sha256,action,payload):
         from .evidence import EvidenceError
         try:
@@ -299,7 +312,20 @@ def _dispatch_work_connection(owner, connection):
         if case_guard is not None:
             require(callable(case_guard), "canonical case guard invalid")
             case_guard()
-        if request.get("op") == "work-sdk-observation":
+        if request.get("op") == "gateway-executor-check":
+            require(set(request) == {"op", "identity", "grant_sha256"}
+                    and callable(case_guard), "live gateway claim required")
+            require(canonical(request["identity"]) == canonical(owner.launch.identity.to_json())
+                    and dict(receipt.identity) == owner.launch.identity.to_json()
+                    and owner.launch.grant.identity == owner.launch.identity,
+                    "gateway bootstrap identity changed")
+            require(inspect_peer(pid) == peer, "gateway executor changed")
+            owner.launch.mount.verify_mounted(pid, owner.launch.sealed)
+            case_guard()
+            require(owner.launch.grant.is_active(), "gateway grant expired")
+            require_work_time()
+            connection.sendall(b"gateway-peer-ok\n")
+        elif request.get("op") == "work-sdk-observation":
             from .sdk_observation import validate_observation
             require(set(request) == {"op", "identity", "grant_sha256", "observation"},
                     "closed SDK observation request required")
