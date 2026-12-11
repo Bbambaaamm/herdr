@@ -210,3 +210,14 @@
  }
  IDENTITY_ENV = {
      "consumer": "HERDR_POLICY_CONSUMER", "agent_id": "HERDR_POLICY_AGENT_ID",
+--- a/agent-stack/bin/agent-herdr-host-entrypoint
++++ b/agent-stack/bin/agent-herdr-host-entrypoint
+@@ -33,7 +33,7 @@
+     snapshot = _tree(definition, immutable=True).freeze(Path(policy["storage"]), ())
+     snapshot.close()
+ hermes = next(row for row in policy["runtime"] if row["target"] != str(PYTHON_TARGET))
+-site = Path(hermes["source"]) / "venv/lib/python3.11/site-packages"
++site = Path(hermes["source"]) / "venv/lib/python3.14/site-packages"
+ require(site.is_dir() and site.resolve(strict=True) == site,
+         "approved host dependency directory required")
+ # The isolated Python has no Hermes venv dependencies by default. Add only
