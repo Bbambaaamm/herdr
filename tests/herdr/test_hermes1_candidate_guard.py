@@ -37,6 +37,7 @@ def test_exact_candidate_canonical_guard_no_provider(tmp_path, monkeypatch):
 
     import model_tools
     from tools import calls
+    from tools.connectors import dispatch as connector_dispatch
     from herdr.hermes_guard import install_hermes_guard
 
     target = tmp_path / "allowed.txt"
@@ -81,6 +82,10 @@ def test_exact_candidate_canonical_guard_no_provider(tmp_path, monkeypatch):
         )
         assert "HERDR_SECURITY_DENIED" in str(denied)
         assert target.read_text() == "allowed-content\n"
+        connector_denied = connector_dispatch.dispatch_connector_call(
+            "connectors__x__y", {}, "call-1", turn_id="turn-1", task_id="task",
+        )
+        assert "HERDR_SECURITY_DENIED[connector_turn_binding_required]" in connector_denied
     finally:
         installation.uninstall()
     assert calls.handle_function_call is original

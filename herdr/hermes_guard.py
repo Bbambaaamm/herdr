@@ -1360,6 +1360,10 @@ def install_hermes_guard(guard: InvocationGuard, *, private_sdk_policy=None,
         task_id: str | None = None,
     ) -> Any:
         try:
+            if surface.get("candidate_hermes_1"):
+                if cli_invocation_binding is None:
+                    raise PolicyDenied("connector_turn_binding_required")
+                cli_invocation_binding.caller_turn_id(turn_id)
             canonical = guard.canonical_tool(name)
             digest = _call_digest(canonical, arguments)
             already = _AUTHORIZED_CALL.get()

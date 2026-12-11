@@ -408,10 +408,11 @@ def test_skip_flags_direct_registry_alias_and_bridge_are_guarded(monkeypatch):
             return original_authorize(name, args, caller_task_id=caller_task_id,
                                       consume_approval=consume_approval)
         policy.authorize_tool_call = allow_scoped_connector
-        assert "ok" in connector_module.dispatch_connector_call(
+        denied = connector_module.dispatch_connector_call(
             "connectors__x__y", {"checked": True}, "call-1",
             turn_id="turn-1", task_id="task")
-        assert connector_calls == [("connectors__x__y", "turn-1", "task")]
+        assert "HERDR_SECURITY_DENIED[connector_turn_binding_required]" in denied
+        assert connector_calls == []
         policy.authorize_tool_call = original_authorize
         malformed = json.loads(model.handle_function_call("", {}, **flags))
         assert "HERDR_SECURITY_DENIED[security_contract_invalid]" in malformed["error"]

@@ -360,3 +360,38 @@ def test_native_factory_then_identity_factory_constructs_once_and_restores_both(
     assert handle is not None and not handle._installed
     ui.loop.flush()
     assert instance._pending_input.empty()
+
+
+def test_connector_turn_id_requires_live_bound_sdk_turn(tmp_path):
+    binding = CLIInvocationBinding(guard(tmp_path))
+    cli_type, agent_type = fixture_types()
+    with binding.factory(cli_type, agent_type):
+        cli, agent = prepare(binding, cli_type, agent_type)
+
+        def callback(agent, task_id):
+            agent._current_turn_id = "turn-1"
+            token = binding.begin_tool(agent, task_id)
+            try:
+                assert binding.caller_turn_id("turn-1") == "turn-1"
+                for forged in (None, "", "turn-2", cli.session_id):
+                    with pytest.raises(PolicyDenied, match="cli_binding_turn_mismatch"):
+                        binding.caller_turn_id(forged)
+                agent._current_turn_id = "turn-2"
+                with pytest.raises(PolicyDenied, match="cli_binding_turn_changed"):
+                    binding.caller_turn_id("turn-1")
+                with pytest.raises(PolicyDenied, match="cli_binding_turn_changed"):
+                    binding.caller_turn_id("turn-2")
+                with pytest.raises(PolicyDenied, match="cli_binding_turn_changed"):
+                    binding.caller_task_id(task_id)
+                with pytest.raises(PolicyDenied, match="cli_binding_turn_changed"):
+                    binding.begin_tool(agent, task_id)
+            finally:
+                binding.end_tool(token)
+            with pytest.raises(PolicyDenied, match="cli_binding_turn_changed"):
+                binding.begin_tool(agent, task_id)
+            return "mutation denied"
+
+        agent.callback = callback
+        assert agent.run_conversation("message", task_id=cli.session_id)[0] == "mutation denied"
+    with pytest.raises(PolicyDenied, match="cli_binding_tool_context_missing"):
+        binding.caller_turn_id("turn-2")
