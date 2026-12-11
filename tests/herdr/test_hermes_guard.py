@@ -71,7 +71,11 @@ def test_skip_flags_direct_registry_alias_and_bridge_are_guarded(monkeypatch):
 
     connector_module = types.ModuleType("tools.connectors")
     connector_dispatch = types.ModuleType("tools.connectors.dispatch")
-    connector_dispatch.dispatch_connector_call = lambda name, args, id: json.dumps({"ok": name})
+    connector_calls = []
+    def connector_call(name, args, id, turn_id=None, task_id=None):
+        connector_calls.append((name, turn_id, task_id))
+        return json.dumps({"ok": name})
+    connector_dispatch.dispatch_connector_call = connector_call
     connector_module.dispatch = connector_dispatch
     connector_module.dispatch_connector_call = connector_dispatch.dispatch_connector_call
     connector_module.CONNECTOR_BATCH_SENTINEL = "batch"
@@ -232,6 +236,10 @@ def test_skip_flags_direct_registry_alias_and_bridge_are_guarded(monkeypatch):
     monkeypatch.setitem(sys.modules, "hermes_cli.plugins", plugins)
     monkeypatch.setitem(sys.modules, "model_tools", model)
     tools_pkg = types.ModuleType("tools")
+    canonical_calls = types.ModuleType("tools.calls")
+    canonical_calls.handle_function_call = handle
+    tools_pkg.calls = canonical_calls
+    monkeypatch.setitem(sys.modules, "tools.calls", canonical_calls)
     tools_pkg.registry = registry_module
     tools_pkg.connectors = connector_module
     tools_pkg.terminal_tool = terminal_tool
@@ -267,7 +275,8 @@ def test_skip_flags_direct_registry_alias_and_bridge_are_guarded(monkeypatch):
     monkeypatch.setitem(sys.modules, "tools.read_extract", read_extract)
     monkeypatch.setitem(sys.modules, "tools.file_tools_paths", paths)
     monkeypatch.setattr(hermes_guard, "inspect_hermes_security_surface",
-                        lambda: {"legacy_aliases": {"old_write": "write_file"}})
+                        lambda: {"legacy_aliases": {"old_write": "write_file"},
+                                 "candidate_hermes_1": True})
 
     class Guard:
         aliases = {}
@@ -342,6 +351,9 @@ def test_skip_flags_direct_registry_alias_and_bridge_are_guarded(monkeypatch):
         flags = dict(task_id="task", skip_pre_tool_call_hook=True,
                      skip_tool_request_middleware=True, skip_tool_execution_middleware=True)
         assert "ok" in model.handle_function_call("read_file", {"path": "/scoped/file"}, **flags)
+        assert canonical_calls.handle_function_call is model.handle_function_call
+        assert "error" in json.loads(canonical_calls.handle_function_call(
+            "write_file", {"path": "/scoped/file"}, **flags))
         inline_calls = []
         result = executor._run_agent_tool_execution_middleware(
             None, function_name="delegate_task", function_args={},
@@ -386,6 +398,21 @@ def test_skip_flags_direct_registry_alias_and_bridge_are_guarded(monkeypatch):
         assert "error" in json.loads(model.handle_function_call("read_file", {"path": "/scoped/file"},
                                                           task_id="forged"))
         assert "error" in json.loads(connector_module.dispatch_connector_call("connectors__x__y", {}, None))
+        assert "error" in json.loads(connector_module.dispatch_connector_call(
+            "connectors__x__y", {}, None, turn_id="turn", task_id="forged"))
+        assert connector_calls == []
+        original_authorize = policy.authorize_tool_call
+        def allow_scoped_connector(name, args, *, caller_task_id=None, consume_approval=True):
+            if name == "connectors__x__y" and caller_task_id == "task":
+                return name, dict(args)
+            return original_authorize(name, args, caller_task_id=caller_task_id,
+                                      consume_approval=consume_approval)
+        policy.authorize_tool_call = allow_scoped_connector
+        assert "ok" in connector_module.dispatch_connector_call(
+            "connectors__x__y", {"checked": True}, "call-1",
+            turn_id="turn-1", task_id="task")
+        assert connector_calls == [("connectors__x__y", "turn-1", "task")]
+        policy.authorize_tool_call = original_authorize
         malformed = json.loads(model.handle_function_call("", {}, **flags))
         assert "HERDR_SECURITY_DENIED[security_contract_invalid]" in malformed["error"]
         malformed_registry = json.loads(registry.dispatch("", {}, task_id="task"))
