@@ -27,6 +27,9 @@ from .private_profile_namespace import PrivateSDKPolicy
 from .security import InvocationGuard, PolicyDenied
 
 SDK_TUI_SHA256 = "9cdbe471c0121ec08f76769108537f82d5a81094501ff4ba164302c7dff426a9"
+SDK_TUI_HERMES1_SHA256 = "9482c69d57012ce89cde72b5e73c6f2257eac316fffe6f57e5f2d99ba5b4c744"
+SDK_ENTER_BURST_HERMES1_SHA256 = "e2feff147d95603249103aee3157d76fa5cb56f5aeb7bf75037cdeb758a66ce0"
+SDK_BACKTRACK_HERMES1_SHA256 = "89a30e7bea1a1a4264d1b53d4c4f0e20aed2e333a22a88a1a1c96980a1e17f15"
 _SDK_MODULE = "hermes_cli.cli_tui_mixin"
 _METHODS = ("_tui_handle_paste", "_tui_handle_enter", "_tui_on_text_changed")
 _OVERLAYS = (
@@ -123,22 +126,42 @@ def _surface(instance):
     _need(type(instance).__name__ == "HermesCLI" and type(instance).__module__ == "cli",
           "native_cli_instance_required")
     originals = {}
+    observed_tui_hash = None
     for name in (*_METHODS, "_tui_build_key_bindings"):
         method = getattr(instance, name, None)
         _need(inspect.ismethod(method) and method.__self__ is instance,
               "native_cli_sdk_surface_changed")
         fn = method.__func__
-        _need(fn.__module__ == _SDK_MODULE and fn.__name__ == name,
-              "native_cli_sdk_surface_changed")
+        _need(fn.__name__ == name, "native_cli_sdk_surface_changed")
         path = inspect.getsourcefile(fn)
-        _need(path is not None and Path(path).is_file()
-              and hashlib.sha256(Path(path).read_bytes()).hexdigest() == SDK_TUI_SHA256,
+        _need(path is not None and Path(path).is_file(),
               "native_cli_sdk_surface_changed")
+        digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        if name == "_tui_build_key_bindings" and observed_tui_hash == SDK_TUI_HERMES1_SHA256:
+            _need(fn.__module__ == "hermes_cli.cli_backtrack"
+                  and digest == SDK_BACKTRACK_HERMES1_SHA256,
+                  "native_cli_sdk_surface_changed")
+        else:
+            _need(fn.__module__ == _SDK_MODULE
+                  and digest in (SDK_TUI_SHA256, SDK_TUI_HERMES1_SHA256)
+                  and (observed_tui_hash is None or observed_tui_hash == digest),
+                  "native_cli_sdk_surface_changed")
+            observed_tui_hash = digest
         if name in _METHODS:
             originals[name] = method
     module = sys.modules.get(_SDK_MODULE)
     window = getattr(module, "_RAPID_INPUT_ENTER_WINDOW_S", None)
     _need(type(window) is float and window == 0.05, "native_cli_sdk_surface_changed")
+    if observed_tui_hash == SDK_TUI_HERMES1_SHA256:
+        helper = sys.modules.get("hermes_cli.cli_enter_burst")
+        helper_path = getattr(helper, "__file__", None)
+        _need(helper is not None and getattr(module, "_enter_burst", None) is helper
+              and helper_path is not None and Path(helper_path).is_file()
+              and hashlib.sha256(Path(helper_path).read_bytes()).hexdigest()
+              == SDK_ENTER_BURST_HERMES1_SHA256
+              and getattr(helper, "RAPID_INPUT_ENTER_WINDOW_S", None) == window
+              and getattr(helper, "BURST_END_QUIET_S", None) == 0.25,
+              "native_cli_sdk_surface_changed")
     return originals, window
 
 

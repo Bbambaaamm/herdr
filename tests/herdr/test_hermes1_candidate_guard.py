@@ -85,3 +85,33 @@ def test_exact_candidate_canonical_guard_no_provider(tmp_path, monkeypatch):
         installation.uninstall()
     assert calls.handle_function_call is original
     assert model_tools.handle_function_call is original
+
+
+def test_exact_candidate_tui_surface_and_burst_pin_no_provider(monkeypatch):
+    root_value = os.environ.get("HERDR_HERMES_CANDIDATE_ROOT")
+    if not root_value or sys.version_info < (3, 14):
+        pytest.skip("exact Hermes 1.0 candidate and Python 3.14 are required")
+    root = Path(root_value).resolve(strict=True)
+    assert observe_candidate(root, CANDIDATE_COMMIT).status == "MATCHED_UNATTESTED"
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("network or child process forbidden")
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.syspath_prepend(str(root))
+
+    import cli
+    from herdr import hermes_terminal_transport as transport
+    from herdr.security import PolicyDenied
+
+    instance = object.__new__(cli.HermesCLI)
+    originals, window = transport._surface(instance)
+    assert set(originals) == set(transport._METHODS)
+    assert window == 0.05
+
+    monkeypatch.setattr(transport, "SDK_ENTER_BURST_HERMES1_SHA256", "0" * 64)
+    with pytest.raises(PolicyDenied, match="native_cli_sdk_surface_changed"):
+        transport._surface(instance)
