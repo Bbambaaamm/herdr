@@ -1,0 +1,212 @@
+--- a/agent-stack/bin/agent-hermes-policy-stage1
++++ b/agent-stack/bin/agent-hermes-policy-stage1
+@@ -23,13 +23,13 @@
+ BUNDLE_PATH = Path("/run/herdr-policy/grant.bundle.json")
+ POLICY_CODE_ROOT = Path("/run/herdr/policy-code")
+ HERMES_ROOT = Path("/home/agentops/.hermes/hermes-agent")
+-PYTHON_ROOT = Path("/home/agentops/.local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu")
+-PYTHON_PATH = PYTHON_ROOT / "bin/python3.11"
++PYTHON_ROOT = Path("/usr/local")
++PYTHON_PATH = PYTHON_ROOT / "bin/python3.14"
+ STAGE0_PYTHON = Path("/usr/bin/python3")
+ STAGE2 = POLICY_CODE_ROOT / "agent-stack/bin/agent-hermes-policy-run"
+-PYTHON_SHA256 = "1e761eb19d6f2594ab8dc64bd99ad4e1753589f3bf1ec199e4eef3aaa21e3930"
+-PYTHON_STDLIB_SHA256 = "330e97044fcb6873bc76ab37b63bfcd8c9a081d64d285adea164d3f72b548c2e"
+-PYTHON_RUNTIME_TREE_SHA256 = "d35e6083e474e8d049bad69c46bd84d97c8d4cfc650bcf32fce44e2e6299f0ef"
++PYTHON_SHA256 = "30a7def0b3e8d24a36d3829202717542bef124c0a40608b2232b7c837b271bc9"
++PYTHON_STDLIB_SHA256 = "68ff7d06ebd70edcb9d3d843852bd89d1ef4cd2b1eddc1f46021fabd663fca83"
++PYTHON_RUNTIME_TREE_SHA256 = "70b046c3b98a5f31bcd4482fe8d22e8ccf8eaa997607bc204c33f4b6aa54fc5d"
+ PROOF_VERSION = "herdr-policy-bootstrap-1"
+ PROOF_AUTHORITY = "herdr-host-frozen-tree"
+ PROOF_ENV = "HERDR_POLICY_STAGE1_PROOF_SHA256"
+@@ -334,11 +334,11 @@
+ 
+ def _verify_pinned_startup_imports() -> None:
+     # These audit-known absent paths can redirect Python prefix/ZIP startup.
+-    for path in (PYTHON_ROOT/"lib/python311.zip",PYTHON_ROOT/"pyvenv.cfg",PYTHON_ROOT/"bin/pyvenv.cfg"):
++    for path in (PYTHON_ROOT/"lib/python314.zip",PYTHON_ROOT/"pyvenv.cfg",PYTHON_ROOT/"bin/pyvenv.cfg"):
+         if os.path.lexists(path): _fail("unaudited Python startup override")
+     if _tree_manifest_digest(PYTHON_ROOT)!=PYTHON_RUNTIME_TREE_SHA256:
+         _fail("audited complete Python runtime tree differs before interpreter exec")
+-    if _stdlib_import_digest(PYTHON_ROOT/"lib/python3.11")!=PYTHON_STDLIB_SHA256:
++    if _stdlib_import_digest(PYTHON_ROOT/"lib/python3.14")!=PYTHON_STDLIB_SHA256:
+         _fail("audited pinned stdlib differs before interpreter exec")
+ 
+ 
+--- a/agent-stack/bin/agent-hermes-policy-run
++++ b/agent-stack/bin/agent-hermes-policy-run
+@@ -34,19 +34,19 @@
+ POLICY_CODE_ROOT = Path("/run/herdr/policy-code")
+ BOOTSTRAP_STAGE1 = POLICY_CODE_ROOT / "agent-stack/bin/agent-hermes-policy-stage1"
+ HERMES_ROOT = Path("/home/agentops/.hermes/hermes-agent")
+-HERMES_HEAD = "candidate-b54a131be69f0918690847fb345a491c1c437317"
+-HERMES_SOURCE_SHA256 = "b54a131be69f0918690847fb345a491c1c4373176b02beb64ed803b17ad103d6"
+-HERMES_INVENTORY_PATH = POLICY_CODE_ROOT / "herdr/hermes_source_inventory.json"
+-HERMES_INVENTORY_SHA256 = "784ba1664a432ac0b2f8392dee4a95d14ead2b37053dc2f4de3dff3604a80756"
++HERMES_HEAD = "dd1d2c5a9f5223db85695d82e005114468aa7584"
++HERMES_SOURCE_SHA256 = "ec5bcb23a368d0eb9f04c25222a8a07115afe7e05205ef4a55f692b3a3f7e84e"
++HERMES_INVENTORY_PATH = POLICY_CODE_ROOT / "integrations/hermes-patches/h1-gateway-source-inventory.json"
++HERMES_INVENTORY_SHA256 = "647243141255d516953edf16e7c18bdd975d010b9957f97f8774309be86bde2c"
+ MAX_HERMES_INVENTORY = 1_048_576
+-PYTHON_PATH = Path("/home/agentops/.local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu/bin/python3.11")
++PYTHON_PATH = Path("/usr/local/bin/python3.14")
+ PYTHON_ROOT = PYTHON_PATH.parents[1]
+-PYTHON_SHA256 = "1e761eb19d6f2594ab8dc64bd99ad4e1753589f3bf1ec199e4eef3aaa21e3930"
+-PYTHON_STDLIB_SHA256 = "330e97044fcb6873bc76ab37b63bfcd8c9a081d64d285adea164d3f72b548c2e"
+-SITE_SHA256 = "61bbcc21c6f429974c9e6d10258a93056b439cb3a4afd5548e112694f5e0fea0"
++PYTHON_SHA256 = "30a7def0b3e8d24a36d3829202717542bef124c0a40608b2232b7c837b271bc9"
++PYTHON_STDLIB_SHA256 = "68ff7d06ebd70edcb9d3d843852bd89d1ef4cd2b1eddc1f46021fabd663fca83"
++SITE_SHA256 = "de3b9760231a5c266af1ea70b188e4ce3b6ab25c47e7d07a1063bc46ad1c845f"
+ _INTERPRETER_FD_ENV = "HERDR_VERIFIED_PYTHON_FD"
+-_SOURCE_EXECUTOR = f"hermes:0.21.5:sha256:{HERMES_SOURCE_SHA256}"
+-HERMES_EXECUTOR = "hermes:0.21.5:sha256:" + hashlib.sha256(
++_SOURCE_EXECUTOR = f"hermes:0.0.0:sha256:{HERMES_SOURCE_SHA256}"
++HERMES_EXECUTOR = "hermes:1.0.gateway-bootstrap:sha256:" + hashlib.sha256(
+     b"herdr-hermes-executor-v2\0" + bytes.fromhex(HERMES_SOURCE_SHA256)
+     + bytes.fromhex(PYTHON_SHA256) + bytes.fromhex(PYTHON_STDLIB_SHA256)
+     + bytes.fromhex(SITE_SHA256)
+@@ -418,7 +418,7 @@
+             text = str(candidate)
+             if text not in trusted:
+                 trusted.append(text)
+-    site = hermes_root / "venv/lib/python3.11/site-packages"
++    site = hermes_root / "venv/lib/python3.14/site-packages"
+     sys.path[:] = [str(policy_code_root.resolve()), str(hermes_root.resolve()), str(site), *trusted]
+ 
+ 
+@@ -460,7 +460,7 @@
+ def _verify_runtime(hermes_root: Path) -> None:
+     """Stage two: recheck the inherited ELF and closed import surface."""
+     _require_startup_pycache_prefix()
+-    if not sys.flags.isolated or not sys.flags.no_site or sys.version_info[:2] != (3, 11):
++    if not sys.flags.isolated or not sys.flags.no_site or sys.version_info[:2] != (3, 14):
+         raise SystemExit("audited Python requires isolated no-site startup")
+     try:
+         fd = _startup_descriptor(_INTERPRETER_FD_ENV, retire=True)
+@@ -480,8 +480,8 @@
+                 os.close(fd)
+             except OSError:
+                 pass
+-    site = hermes_root / "venv/lib/python3.11/site-packages"
+-    if _digest_site_packages(PYTHON_ROOT / "lib/python3.11") != PYTHON_STDLIB_SHA256:
++    site = hermes_root / "venv/lib/python3.14/site-packages"
++    if _digest_site_packages(PYTHON_ROOT / "lib/python3.14") != PYTHON_STDLIB_SHA256:
+         raise SystemExit("audited Python standard library differs from executor pin")
+     if _digest_site_packages(site) != SITE_SHA256:
+         raise SystemExit("venv import surface differs from executor pin")
+@@ -888,45 +888,21 @@
+     elif authenticated_reference is not None:
+         raise SystemExit("unexpected host reference bootstrap response")
+ 
+-    cli_binding = None
+-    use_cli_identity = (private_sdk_policy is not None and len(hermes_args) >= 3
+-                        and hermes_args[0] in ("-p", "--profile") and hermes_args[2] == "chat")
+-    if reference_binding is not None and not use_cli_identity:
+-        raise SystemExit("host reference requires canonical guarded CLI entry")
+-    if use_cli_identity:
+-        binding_module = importlib.import_module("herdr.hermes_cli_identity")
+-        _require_module_origin(binding_module, policy_code_root, "herdr.hermes_cli_identity")
+-        cli_binding = binding_module.CLIInvocationBinding(guard)
+-        guard_module.install_hermes_guard(
+-            guard, private_sdk_policy=private_sdk_policy, cli_invocation_binding=cli_binding)
+-    elif private_sdk_policy is None:
+-        guard_module.install_hermes_guard(guard)
+-    else:
+-        guard_module.install_hermes_guard(guard, private_sdk_policy=private_sdk_policy)
+-
+-    # Hermes consumes profile flags while its CLI module is imported.
+-    # Set the approved argv first and retain the module's consumed argv.
+-    sys.argv = [str(hermes_root / "hermes"), *hermes_args]
+-    hermes_main_module = importlib.import_module("hermes_cli.main")
+-    _require_module_origin(hermes_main_module, hermes_root, "hermes_cli.main")
+-    native_transport = nullcontext()
+-    if private_sdk_policy is not None:
+-        transport_module = importlib.import_module("herdr.hermes_terminal_transport")
+-        _require_module_origin(transport_module, policy_code_root, "herdr.hermes_terminal_transport")
+-        cli_module = importlib.import_module("cli")
+-        _require_module_origin(cli_module, hermes_root, "cli")
+-        native_transport = transport_module.native_cli_transport_factory(
+-            cli_module.HermesCLI, guard, private_sdk_policy=private_sdk_policy)
+-    identity_transport = nullcontext()
+-    if cli_binding is not None:
+-        agent_module = importlib.import_module("run_agent")
+-        _require_module_origin(agent_module, hermes_root, "run_agent")
+-        identity_transport = cli_binding.factory(cli_module.HermesCLI, agent_module.AIAgent,
+-                                                 host_reference=reference_binding)
+-    _configure_ephemeral_sdk_state(hermes_root)
+-    with _native_hermes_process_label(), native_transport, identity_transport:
+-        result = hermes_main_module.main()
+-    return 0 if result is None else int(result)
++    if (private_sdk_policy is None or reference_binding is None
++            or bootstrap_proof.get("schema_version") != "herdr-policy-bootstrap-3"
++            or hermes_args != ["-p", private_sdk_policy.profile_name, "--protected-h1-gateway-init"]
++            or grant.runtime_assurance.network_access != security_module.NetworkAccess.NONE
++            or grant.scope.max_cost_microusd != 0 or grant.scope.tools or grant.process.enabled):
++        raise SystemExit("H1 requires the signed offline constructor-only case")
++    _require_private_sdk_tmp()
++    guard_module.install_hermes_guard(guard, private_sdk_policy=private_sdk_policy)
++    gateway = importlib.import_module("gateway.session_execution")
++    _require_module_origin(gateway, hermes_root, "gateway.session_execution")
++    with _native_hermes_process_label():
++        agent = gateway.GatewaySessionAgentMixin.initialize_herdr_executor(guard, reference_binding)
++        if agent.client is not None or agent.tools:
++            raise SystemExit("H1 offline constructor exposed unexpected effects")
++    return 0
+ 
+ 
+ def main() -> int:
+--- a/agent-stack/bin/agent_durable_sandbox.py
++++ b/agent-stack/bin/agent_durable_sandbox.py
+@@ -529,7 +529,7 @@
+         Path("/run/herdr/policy-code"),
+         Path("/run/herdr-bootstrap"),
+         root / "hermes-agent",
+-        home / ".local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu",
++        Path("/usr/local"),
+         workspace,
+     }
+     approved_file_targets = {
+@@ -565,7 +565,7 @@
+                          if op in ("--bind-fd", "--ro-bind-fd")
+                          and value == [str(mapping[item["fd"]][0]), str(target)])
+         if (target in {Path("/run/herdr/policy-code"), Path("/run/herdr-bootstrap"),
+-                      root / "hermes-agent", home / ".local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu",
++                      root / "hermes-agent", Path("/usr/local"),
+                       Path("/run/herdr-policy/grant.bundle.json"),
+                       Path("/run/herdr-policy/bootstrap-authority.sock")}
+             or re.fullmatch(r"/home/agentops/\.local/(?:bin/[^/]+|share/uv/tools/.+)", str(target))):
+--- a/herdr/credential_isolation.py
++++ b/herdr/credential_isolation.py
+@@ -371,7 +371,7 @@
+                 and not re.fullmatch(r"/home/agentops/tmp/hermes-[^/]+/results", target)
+                 and target not in {
+                     "/run/herdr/policy-code", "/home/agentops/.hermes/hermes-agent",
+-                    "/home/agentops/.local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu",
++                    "/usr/local",
+                 }):
+                 return False
+         else:
+--- a/herdr/host_bootstrap.py
++++ b/herdr/host_bootstrap.py
+@@ -28,8 +28,8 @@
+ SHIM_SOURCE = "agent-stack/policy-bin/hermes"
+ STAGE1_SOURCE = "agent-stack/bin/agent-hermes-policy-stage1"
+ STAGE2_SOURCE = "agent-stack/bin/agent-hermes-policy-run"
+-PYTHON_TARGET = Path("/home/agentops/.local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu")
+-PYTHON_EXECUTABLE = "bin/python3.11"
++PYTHON_TARGET = Path("/usr/local")
++PYTHON_EXECUTABLE = "bin/python3.14"
+ 
+ 
+ def _require(ok, message):
+--- a/herdr/policy_launch.py
++++ b/herdr/policy_launch.py
+@@ -29,7 +29,7 @@
+ MAX_MOUNT_INFO = 1_048_576
+ RUNTIME_TARGETS = {
+     Path("/home/agentops/.hermes/hermes-agent"),
+-    Path("/home/agentops/.local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu"),
++    Path("/usr/local"),
+ }
+ IDENTITY_ENV = {
+     "consumer": "HERDR_POLICY_CONSUMER", "agent_id": "HERDR_POLICY_AGENT_ID",
