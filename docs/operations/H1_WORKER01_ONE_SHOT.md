@@ -37,3 +37,15 @@ observe termination of its pinned process. Retain the identity, grant hash,
 PID, start ticks, exit code and cleanup state. A lost reply or incomplete
 cleanup requires reconciliation in the original custody. Never clear a marker
 or submit a second run to obtain a receipt.
+
+The reserved root task is h1-worker01-03414499dd0d1986968b2393d44275d0.
+On its original dispatcher admission the reviewed worker reads the root-owned
+/etc/herdr/h1-worker01-enrollment.json. It must bind the current boot, the
+original publication record, purpose, exact task ID and canonical SHA-256 of
+the admitted task excluding only the dispatcher nonce, parent PID, handshake
+and claimed-at timestamp. The worker spends its one opportunity under the
+existing queue lock, before allocating the normal root attempt. It persists
+the ownership epoch in the canonical running task and returns to the operator.
+An existing claim file, changed enrollment or interrupted write requires
+reconciliation. The durable running task is the controller's original input.
+No prompt, pane delivery or routing action is part of this worker path.

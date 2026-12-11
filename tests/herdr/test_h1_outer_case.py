@@ -114,13 +114,59 @@ def test_external_variant_matches_published_source_and_wires_only_root(tmp_path)
 
 def test_code_only_composition_cannot_substitute_sdk_or_other_code():
     from herdr.runtime_publication import _manifest_sha256
-    files = {outer.BRIDGE: outer.ORIGINAL_BRIDGE, "unchanged": "a"*64}
+    files = {outer.BRIDGE: outer.ORIGINAL_BRIDGE, outer.WORKER: outer.ORIGINAL_WORKER, "unchanged": "a"*64}
     old = {"trees": {"code": {"manifest_sha256": _manifest_sha256(files)},
                      "hermes": {"manifest_sha256": "b"*64}, "python": {"manifest_sha256": "c"*64}}}
-    files.update({outer.BRIDGE: outer.OUTER_BRIDGE,
+    files.update({outer.BRIDGE: outer.OUTER_BRIDGE, outer.WORKER: outer.CLAIM_WORKER,
                   "herdr/h1_outer_case.py": hashlib.sha256(Path(outer.__file__).read_bytes()).hexdigest()})
     outer.require_outer_composition(files, old, old)
     with pytest.raises(SecurityError):
         outer.require_outer_composition(dict(files, unchanged="d"*64), old, old)
     with pytest.raises(SecurityError):
         outer.require_outer_composition(files, old, {"trees": dict(old["trees"], hermes={"manifest_sha256": "e"*64})})
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_actual_worker_claim_before_delivery_and_replay(tmp_path, monkeypatch, interrupt):
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    import json
+    from herdr import host_configuration
+
+    repo = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(repo / "agent-stack/bin"))
+    loader = SourceFileLoader("h1_claim_test_worker", str(repo / outer.WORKER))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    worker = importlib.util.module_from_spec(spec)
+    loader.exec_module(worker)
+    assert hashlib.sha256(Path(loader.path).read_bytes()).hexdigest() == outer.CLAIM_WORKER
+    monkeypatch.setattr(worker, "ROOT", tmp_path)
+    monkeypatch.setattr(worker, "RESULTS", tmp_path / "results")
+    monkeypatch.setattr(worker, "decide_model_route", lambda *_: pytest.fail("ordinary delivery"))
+    monkeypatch.setattr(outer.os, "uname", lambda: SimpleNamespace(nodename="herdr-worker-01"))
+    monkeypatch.setattr(outer.os, "geteuid", lambda: 1001)
+    original = {"repo": "Bbambaaamm/herdr", "id": outer.TASK, "max_attempts": 1}
+    path = tmp_path / "running" / (outer.TASK + ".json")
+    path.parent.mkdir()
+    worker.write_json(path, original)
+    enrollment = {"purpose": outer.PURPOSE, "task_id": outer.TASK, "publication": outer.RECORD_HASH,
+                  "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                  "task_sha256": hashlib.sha256(canonical_json_bytes(original)).hexdigest()}
+    monkeypatch.setattr(host_configuration, "_read_configuration", lambda p: enrollment if p == outer.ENROLLMENT else None)
+    if interrupt:
+        def crash(_task):
+            raise InterruptedError
+        monkeypatch.setattr(worker, "prepare_attempt", crash)
+        with pytest.raises(InterruptedError):
+            worker._main_with_epoch(path)
+    else:
+        assert worker._main_with_epoch(path) == 0
+        claimed = json.loads(path.read_bytes())
+        assert claimed["ownership_epoch"] == {"version": 1, "fencing_token": 1, "run_token": claimed["run_token"]}
+        with pytest.raises(SecurityError):
+            worker._main_with_epoch(path)
+        assert json.loads(path.read_bytes()) == claimed
+    # Even loss/restoration of the pre-claim task cannot spend twice.
+    worker.write_json(path, original)
+    with pytest.raises(FileExistsError):
+        worker._main_with_epoch(path)

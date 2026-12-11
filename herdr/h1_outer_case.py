@@ -19,6 +19,11 @@ CONSUMER = "github:Bbambaaamm/herdr"
 
 
 BRIDGE = "agent-stack/bin/offline-case-host-entry"
+WORKER = "agent-stack/bin/agent-task-worker"
+ORIGINAL_WORKER = "bb47d11f7defda6bdfeb9b9ea7948e92e31ce84fac22f3a083d4032e70696c42"
+CLAIM_WORKER = "0e6e2e7d75a6da2f07e6c8bb9062aa36c38a42472be4bbed9163d9b695b225d2"
+TASK = "h1-worker01-03414499dd0d1986968b2393d44275d0"
+ENROLLMENT = Path("/etc/herdr/h1-worker01-enrollment.json")
 ORIGINAL_BRIDGE = "72ce972510bed9b9b7d50c40288921d2573226d05c4500080b55f0f517d489a9"
 OUTER_BRIDGE = "c51f07220446cd48b059fdd2034ff55269e49fdb3d37dee94ccdf86b46a968bb"
 
@@ -32,9 +37,53 @@ def require_outer_composition(files, original, effective):
     require(baseline.get(BRIDGE) == OUTER_BRIDGE and
             baseline.pop("herdr/h1_outer_case.py", None) == hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "reviewed operator module and H1 outer bridge required")
+    require(baseline.get(WORKER) == CLAIM_WORKER, "reviewed H1 claim worker required")
+    baseline[WORKER] = ORIGINAL_WORKER
     baseline[BRIDGE] = ORIGINAL_BRIDGE
     require(_manifest_sha256(baseline) == original["trees"]["code"]["manifest_sha256"],
             "unrelated code change in H1 composition")
+
+
+def handoff_worker_claim(root, path, task, allocate, persist):
+    """Called under the real worker loop lock, before pane or model routing."""
+    from . import host_configuration as host
+
+    require(os.uname().nodename.split(".")[0] == "herdr-worker-01" and os.geteuid() == 1001,
+            "H1 claim requires Worker01 service identity")
+    require(path == root / "running" / (TASK + ".json") and task["id"] == TASK
+            and task.get("repo") == "Bbambaaamm/herdr" and not task.get("parent_task_id"),
+            "wrong H1 canonical root task")
+    enrollment = host._read_configuration(ENROLLMENT)
+    # Only the dispatcher's transport challenge/receipt and timestamp can change
+    # after review of the pending task and before its first worker entry.
+    projection = {k: v for k, v in task.items() if k not in
+                  ("dispatch_admission", "dispatch_admission_nonce", "dispatch_admission_parent_pid",
+                   "dispatch_claimed_at")}
+    require(enrollment == {"purpose": PURPOSE, "task_id": TASK, "publication": RECORD_HASH,
+                           "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                           "task_sha256": hashlib.sha256(canonical_json_bytes(projection)).hexdigest()},
+            "protected H1 enrollment differs; reconcile existing handoff")
+    require(task.get("max_attempts") == 1 and not any(task.get(k) for k in
+            ("run_token", "execution_session", "ownership_epoch", "fencing_token", "attempt_state")),
+            "H1 requires a fresh attempt")
+    # Spend before allocation. An interrupted or replayed handoff stays held,
+    # even when the dispatcher presents the original pending bytes again.
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(".h1-worker01-03414499-claim", os.O_CREAT | os.O_EXCL | os.O_WRONLY |
+                     os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    allocate(task)
+    require(task["ownership_epoch"] == {"version": 1, "run_token": task["run_token"],
+            "fencing_token": task["fencing_token"]}, "missing canonical ownership epoch")
+    persist(path, task)
+    return 0
 
 
 def operator_request():
@@ -64,6 +113,7 @@ def operator_request():
     selector = host._read_configuration("/etc/herdr/offline-case-host.json")
     identity = grant.identity.to_json()
     require(policy["host_uid"] == selector["host_uid"] == 1001
+            and selector["task_id"] == TASK
             and type(selector["fencing_token"]) is int
             and all(selector[k] == identity[k] for k in ("task_id", "run_token", "fencing_token"))
             and selector["host_policy_sha256"] == issuer["host_policy_sha256"],
