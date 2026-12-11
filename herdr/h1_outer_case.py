@@ -21,7 +21,7 @@ CONSUMER = "github:Bbambaaamm/herdr"
 BRIDGE = "agent-stack/bin/offline-case-host-entry"
 WORKER = "agent-stack/bin/agent-task-worker"
 ORIGINAL_WORKER = "bb47d11f7defda6bdfeb9b9ea7948e92e31ce84fac22f3a083d4032e70696c42"
-CLAIM_WORKER = "0e6e2e7d75a6da2f07e6c8bb9062aa36c38a42472be4bbed9163d9b695b225d2"
+CLAIM_WORKER = "06afc1ffb5d6d18ea00bf614107600ae286ee5d266813c75a3c6b96c06cc3d9d"
 TASK = "h1-worker01-03414499dd0d1986968b2393d44275d0"
 ENROLLMENT = Path("/etc/herdr/h1-worker01-enrollment.json")
 ORIGINAL_BRIDGE = "72ce972510bed9b9b7d50c40288921d2573226d05c4500080b55f0f517d489a9"
@@ -44,7 +44,11 @@ def require_outer_composition(files, original, effective):
             "unrelated code change in H1 composition")
 
 
-def handoff_worker_claim(root, path, task, allocate, persist):
+MARKER = ".h1-worker01-03414499-claim"
+TASK_ROOT = Path("/home/agentops/.local/state/agent-stack/tasks")
+
+
+def handoff_worker_claim(root, path, task, challenge, allocate, persist):
     """Called under the real worker loop lock, before pane or model routing."""
     from . import host_configuration as host
 
@@ -53,6 +57,12 @@ def handoff_worker_claim(root, path, task, allocate, persist):
     require(path == root / "running" / (TASK + ".json") and task["id"] == TASK
             and task.get("repo") == "Bbambaaamm/herdr" and not task.get("parent_task_id"),
             "wrong H1 canonical root task")
+    from .canonical_case_claim import claimed_root_identity
+    from .policy_launch import process_start_ticks
+    ack = task.get("dispatch_admission")
+    require(isinstance(challenge, str) and ack == {"nonce": challenge, "pid": os.getpid(),
+            "start_ticks": process_start_ticks(os.getpid()), "parent_pid": os.getppid()},
+            "original dispatcher challenge required")
     enrollment = host._read_configuration(ENROLLMENT)
     # Only the dispatcher's transport challenge/receipt and timestamp can change
     # after review of the pending task and before its first worker entry.
@@ -70,20 +80,62 @@ def handoff_worker_claim(root, path, task, allocate, persist):
     # even when the dispatcher presents the original pending bytes again.
     directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fd = os.open(".h1-worker01-03414499-claim", os.O_CREAT | os.O_EXCL | os.O_WRONLY |
+        fd = os.open(MARKER, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
                      os.O_NOFOLLOW, 0o600, dir_fd=directory)
-        try:
+        with os.fdopen(fd, "wb") as stream:
             os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.fsync(directory)
+            os.fsync(directory)
+            allocate(task)
+            require(task["ownership_epoch"] == {"version": 1, "run_token": task["run_token"],
+                    "fencing_token": task["fencing_token"]}, "missing canonical ownership epoch")
+            persist(path, task)
+            receipt = {"enrollment_sha256": hashlib.sha256(canonical_json_bytes(enrollment)).hexdigest(),
+                       "identity": claimed_root_identity(task).to_json(), "dispatch_admission": ack}
+            stream.write(canonical_json_bytes(receipt))
+            stream.flush()
+            os.fchmod(fd, 0o400)
+            os.fsync(fd)
     finally:
         os.close(directory)
-    allocate(task)
-    require(task["ownership_epoch"] == {"version": 1, "run_token": task["run_token"],
-            "fencing_token": task["fencing_token"]}, "missing canonical ownership epoch")
-    persist(path, task)
     return 0
+
+
+def verify_claim_receipt(root, identity):
+    from . import host_configuration as host
+    from offline_case.case import parse, pinned_bytes
+    import stat
+
+    require(Path(root) == TASK_ROOT, "original worker task store required")
+    marker = TASK_ROOT / MARKER
+    for parent in marker.parents:
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, 1001)
+                and not info.st_mode & 0o022, "untrusted claim ancestry")
+    before = marker.lstat()
+    require(stat.S_ISREG(before.st_mode) and before.st_uid == 1001
+            and stat.S_IMODE(before.st_mode) == 0o400, "incomplete worker claim")
+    raw = pinned_bytes(marker, maximum=4096)
+    after = marker.lstat()
+    require((before.st_ino, before.st_dev, before.st_ctime_ns) ==
+            (after.st_ino, after.st_dev, after.st_ctime_ns),
+            "claim changed during observation")
+    receipt = parse(raw, 4096)
+    enrollment = host._read_configuration(ENROLLMENT)
+    validate_claim_receipt(receipt, enrollment, identity)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def validate_claim_receipt(receipt, enrollment, identity):
+    ack = receipt.get("dispatch_admission")
+    require(enrollment.get("purpose") == PURPOSE and enrollment.get("task_id") == TASK
+            and enrollment.get("publication") == RECORD_HASH
+            and enrollment.get("boot_id") == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            and isinstance(ack, dict) and set(ack) == {"nonce", "pid", "start_ticks", "parent_pid"}
+            and all(type(ack[k]) is int and ack[k] > 0 for k in ("pid", "start_ticks", "parent_pid"))
+            and isinstance(ack["nonce"], str) and len(ack["nonce"]) == 32
+            and receipt == {"dispatch_admission": ack, "identity": identity,
+                "enrollment_sha256": hashlib.sha256(canonical_json_bytes(enrollment)).hexdigest()},
+            "H1 claim differs from enrollment or original grant")
 
 
 def operator_request():
@@ -118,8 +170,9 @@ def operator_request():
             and all(selector[k] == identity[k] for k in ("task_id", "run_token", "fencing_token"))
             and selector["host_policy_sha256"] == issuer["host_policy_sha256"],
             "protected selector differs from H1 grant")
+    claim_sha = verify_claim_receipt(policy["task_store_root"], identity)
     _, source, loaded, program = measured_confinement()
-    return {"purpose": PURPOSE, "worker_source_sha256": source, "loaded_policy_sha256": loaded,
+    return {"purpose": PURPOSE, "claim_sha256": claim_sha, "worker_source_sha256": source, "loaded_policy_sha256": loaded,
             "filter_sha256": program, "host": "herdr-worker-01", "original_publication_sha256": RECORD_HASH,
             "publication_sha256": effective["record_sha256"],
             "policy_sha256": issuer["host_policy_sha256"],

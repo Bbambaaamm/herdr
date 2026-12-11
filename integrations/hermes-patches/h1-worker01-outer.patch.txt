@@ -290,7 +290,7 @@
      prefix = "/opt/agent-platform/herdr-offline-03414499dd0d1986"
      lines = ["#include <tunables/global>", "profile " + OPERATOR_PROFILE + " flags=(attach_disconnected) {",
 -        "  #include <abstractions/base>", "  capability sys_ptrace,", "  capability dac_read_search,", "  capability chown,",
-+        "  #include <abstractions/base>", "  /opt/herdr-h1-worker01-outer-9300bde6/code/ r,", "  /opt/herdr-h1-worker01-outer-9300bde6/code/** r,", "  /opt/herdr-h1-worker01-outer-9300bde6/publication.json r,", "  /opt/herdr-h1-worker01-9300bde6/publication.json r,", "  capability sys_ptrace,", "  capability dac_read_search,", "  capability chown,",
++        "  #include <abstractions/base>", "  /home/agentops/.local/state/agent-stack/tasks/.h1-worker01-03414499-claim r,", "  /opt/herdr-h1-worker01-outer-9300bde6/code/ r,", "  /opt/herdr-h1-worker01-outer-9300bde6/code/** r,", "  /opt/herdr-h1-worker01-outer-9300bde6/publication.json r,", "  /opt/herdr-h1-worker01-9300bde6/publication.json r,", "  capability sys_ptrace,", "  capability dac_read_search,", "  capability chown,",
          "  network unix stream,", "  deny capability sys_admin,", "  deny mount,", "  deny userns,",
          "  ptrace (read) peer=**,",
 -        "  deny change_profile,", "  /usr/bin/python3.14 rix,", "  /usr/bin/systemctl rix,\n  /usr/bin/systemd-run rix,",
@@ -362,10 +362,11 @@
    /etc/herdr/** r,
 --- a/overlays/operator-profile.apparmor
 +++ b/overlays/operator-profile.apparmor
-@@ -1,6 +1,10 @@
+@@ -1,6 +1,11 @@
  #include <tunables/global>
  profile herdr-offline-operator-03414499dd0d1986 flags=(attach_disconnected) {
    #include <abstractions/base>
++  /home/agentops/.local/state/agent-stack/tasks/.h1-worker01-03414499-claim r,
 +  /opt/herdr-h1-worker01-outer-9300bde6/code/ r,
 +  /opt/herdr-h1-worker01-outer-9300bde6/code/** r,
 +  /opt/herdr-h1-worker01-outer-9300bde6/publication.json r,

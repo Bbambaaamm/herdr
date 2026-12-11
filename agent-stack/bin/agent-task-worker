@@ -2265,13 +2265,14 @@ def _main_with_epoch(task_path: Path) -> int:
         task = json.loads(task_path.read_text(encoding="utf-8"))
         if terminal_unknown_hold(task):
             return 0
+        challenge = task.get("dispatch_admission_nonce")
         acknowledge_dispatch_admission(task_path, task)
         task_id = str(task["id"])
 
         # Reserved root task: every entry, including recovery, ends here.
         if task_id == "h1-worker01-03414499dd0d1986968b2393d44275d0" or task_path.stem == "h1-worker01-03414499dd0d1986968b2393d44275d0":
             from herdr.h1_outer_case import handoff_worker_claim
-            return handoff_worker_claim(ROOT, task_path, task, prepare_attempt, write_json)
+            return handoff_worker_claim(ROOT, task_path, task, challenge, prepare_attempt, write_json)
 
         if task.get("verification_resolution") == "needs_replan":
             return 0
