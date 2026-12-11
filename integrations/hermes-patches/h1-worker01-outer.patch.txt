@@ -1,5 +1,23 @@
 --- a/offline_case/admission.py
 +++ b/offline_case/admission.py
+@@ -18,7 +18,7 @@
+ SOCKET = Path("/run/herdr-offline-host-03414499dd0d1986/control.sock")
+ HOST_UNIT = "herdr-offline-host-03414499dd0d1986.service"
+ HOST_SCRIPT = Path("/opt/agent-platform/herdr-offline-03414499dd0d1986/offline_case/host_service.py")
+-HOST_ENTRY = Path("/opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/agent-stack/bin/agent-herdr-host-entrypoint")
++HOST_ENTRY = Path("/opt/herdr-h1-worker01-outer-9300bde6/code/agent-stack/bin/agent-herdr-host-entrypoint")
+ HOST_TARGET = "agent-stack/bin/offline-case-host-entry"
+ HOST_UID = 1001
+ MAX_PACKET = 16384
+@@ -158,7 +158,7 @@
+                 Path(selector["host_executable"]).is_absolute() and
+                 selector["host_unit_fragment"] == "/etc/systemd/system/" + HOST_UNIT and
+                 selector["build_sha256"] == sha(canonical(build)) and
+-                selector["host_entry_sha256"] == build["core_files"]["agent-stack/bin/agent-herdr-host-entrypoint"] and
++                selector["host_entry_sha256"] == policy["code"]["files"]["agent-stack/bin/agent-herdr-host-entrypoint"] and
+                 selector["host_script_sha256"] == build["files"]["offline_case/host_service.py"] and
+                 selector["host_unit_sha256"] == build["files"]["units/" + HOST_UNIT] and
+                 selector["host_unit_sha256"] == sha(render_host_unit(policy)) and
 @@ -211,14 +211,8 @@
          self._pump().perform(self.pending_unit, binding)
          return self._call("bind_cgroup", binding, identity=list(identity))
@@ -19,6 +37,15 @@
      def started(self, binding): return self._call("started", binding)
 --- a/offline_case/case.py
 +++ b/offline_case/case.py
+@@ -35,7 +35,7 @@
+ BASELINE_INDEX = "c44b4461ef15b3b9e4ef98f98f19d05d6df189f9df0aa8958471a18a8218a49f"
+ RUNTIME_INDEX = "b90fda83a05f04e5b555d6a6faf91c6d425decf37f2503b0cfe36dccf5b4c54a"
+ CORE_BASE_INDEX = "07341cbd524b30d42a4e06d105ae9c174b185fd7988ceb9c7010acd7db3406a5"
+-EXECUTOR = "hermes:0.21.5:sha256:2595bcb2445260b5783865c876ed4f0f03ab3e6cc99c84e29ad39e1008dade88"
++EXECUTOR = "hermes:1.0.gateway-bootstrap:sha256:a7fd71ae047b5fa9fcd4bd729731194c34f2ad8f0dd91b1a60fd5a20908b634a"
+ DEADLINE = 1793810588
+ REQUIRED_FREE = 10 * 1024**3 + 256 * 1024**2 + 128 * 1024**2
+ BUDGET = {"attempts": 1, "case_seconds": 1800, "work_seconds": 900,
 @@ -141,10 +141,13 @@
  
  
@@ -54,6 +81,17 @@
              "authority expired or outside case window")
      require(type(free) is int and free >= REQUIRED_FREE, "fresh ROOT capacity insufficient")
      require(type(boot) is str and bool(boot) and a["boot_id"] == boot,
+@@ -310,8 +314,8 @@
+ 
+ def plan(build: dict) -> dict:
+     return {"status": "DATA_ONLY_UNISSUED", "nonce": NONCE, "case_unit": CASE,
+-            "cleanup_unit": CLEANUP, "cleanup_timer": TIMER, "deadline": DEADLINE,
+-            "required_free_bytes": REQUIRED_FREE, "budget": BUDGET,
++            "cleanup_unit": CLEANUP, "cleanup_timer": TIMER, "deadline": None,
++            "required_free_bytes": REQUIRED_FREE, "budget": dict(BUDGET, managed_children=0, depth=1, fanout=0, fixture_http=0),
+             "build_sha256": sha(canonical(build)), "authority": "NOT_PRESENT"}
+ 
+ 
 @@ -332,6 +336,8 @@
          now = int(self.clock())
          validate_authority(a, build, now=now, free=self.host.capacity(),
@@ -112,10 +150,14 @@
      action.add_argument("--cleanup", action="store_true")
      parser.add_argument("--build", type=Path)
      parser.add_argument("--root", type=Path)
-@@ -41,6 +42,10 @@
+@@ -39,8 +40,12 @@
+     build = parse(pinned_bytes(build_path, root_owned=True), 262144)
+     validate_build(build, root, baseline=baseline, root_owned=True, installed=True)
      import sys
-     sys.path.insert(0, str(OWN_ROOT / "composed-core"))
-     sys.path.insert(0, str(OWN_ROOT / "composed-core/agent-stack/bin"))
+-    sys.path.insert(0, str(OWN_ROOT / "composed-core"))
+-    sys.path.insert(0, str(OWN_ROOT / "composed-core/agent-stack/bin"))
++    sys.path.insert(0, '/opt/herdr-h1-worker01-outer-9300bde6/code')
++    sys.path.insert(0, '/opt/herdr-h1-worker01-outer-9300bde6/code/agent-stack/bin')
 +    if args.confirm_h1_authority_sha256:
 +        from herdr.h1_outer_case import publish_approval
 +        publish_approval(args.confirm_h1_authority_sha256)
@@ -195,6 +237,13 @@
          authority.get('nonce') == NONCE and authority.get('build_sha256') == sha(canonical(build)) and
          type(used) is dict and set(used) == {'nonce','challenge','boot_id','authority_sha256','build_sha256'} and
          used['nonce'] == NONCE and used['challenge'] == authority['challenge'] and
+@@ -262,5 +262,5 @@
+     build=parse(pinned_bytes(BASE/'integration-manifest.json',root_owned=True),262144)
+     validate_build(build,BASE,baseline=BASE/'accepted-source',root_owned=True,installed=True)
+     import sys
+-    sys.path[:0]=[str(BASE/'composed-core'),str(BASE/'composed-core/agent-stack/bin')]
++    sys.path[:0]=['/opt/herdr-h1-worker01-outer-9300bde6/code','/opt/herdr-h1-worker01-outer-9300bde6/code/agent-stack/bin']
+     return OuterLifecycle(build).expire()
 --- a/offline_case/publication.py
 +++ b/offline_case/publication.py
 @@ -10,8 +10,8 @@
@@ -236,8 +285,12 @@
      return ("[Unit]\nDescription=Finite offline root " + ("cleanup" if cleanup else "operator") +
          "\nRequires=herdr-offline-cleanup-03414499dd0d1986.timer\nAfter=herdr-offline-cleanup-03414499dd0d1986.timer"
          "\n[Service]\nType=oneshot\nUser=root\nGroup=root\nAppArmorProfile=" + OPERATOR_PROFILE +
-@@ -103,8 +103,8 @@
-         "  #include <abstractions/base>", "  capability sys_ptrace,", "  capability dac_read_search,", "  capability chown,",
+@@ -100,11 +100,11 @@
+         roots += ["  " + str(source) + "/ r,", "  " + str(source) + "/** mr,"]
+     prefix = "/opt/agent-platform/herdr-offline-03414499dd0d1986"
+     lines = ["#include <tunables/global>", "profile " + OPERATOR_PROFILE + " flags=(attach_disconnected) {",
+-        "  #include <abstractions/base>", "  capability sys_ptrace,", "  capability dac_read_search,", "  capability chown,",
++        "  #include <abstractions/base>", "  /opt/herdr-h1-worker01-outer-9300bde6/code/ r,", "  /opt/herdr-h1-worker01-outer-9300bde6/code/** r,", "  /opt/herdr-h1-worker01-outer-9300bde6/publication.json r,", "  /opt/herdr-h1-worker01-9300bde6/publication.json r,", "  capability sys_ptrace,", "  capability dac_read_search,", "  capability chown,",
          "  network unix stream,", "  deny capability sys_admin,", "  deny mount,", "  deny userns,",
          "  ptrace (read) peer=**,",
 -        "  deny change_profile,", "  /usr/bin/python3.14 rix,", "  /usr/bin/systemctl rix,\n  /usr/bin/systemd-run rix,",
@@ -276,9 +329,51 @@
              "command": [x.decode() for x in expected], "cgroup": cgroup[0],
              "unit_sha256": sha(pinned_bytes(Path("/etc/systemd/system") / unit, root_owned=True)),
              "build_sha256": sha(canonical(build))}
+--- a/overlays/host-profile.apparmor
++++ b/overlays/host-profile.apparmor
+@@ -2,6 +2,10 @@
+ abi <abi/5.0>,
+ profile herdr-offline-controller-03414499dd0d1986 flags=(attach_disconnected,mediate_deleted) {
+   audit deny capability,
++  /opt/herdr-h1-worker01-outer-9300bde6/code/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/code/** r,
++  /opt/herdr-h1-worker01-outer-9300bde6/publication.json r,
++  /opt/herdr-h1-worker01-9300bde6/publication.json r,
+   audit deny mount,
+   audit deny umount,
+   audit deny pivot_root,
+@@ -16,13 +20,13 @@
+   audit deny network inet,
+   audit deny network inet6,
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/** rix,
+-  /opt/herdr/releases/p0-5035d92-test/python/** rmix,
++  /opt/herdr-h1-worker01-outer-9300bde6/python/** rmix,
+   # /** grants descendants, not these roots opened for source inventory.
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/ r,
+-  /opt/herdr/releases/p0-5035d92-test/python/ r,
+-  /opt/herdr/releases/p0-5035d92-test/hermes/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/python/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/hermes/ r,
+   # Original ApprovedImmutableTree inventories the pinned SDK as data.
+-  /opt/herdr/releases/p0-5035d92-test/hermes/** r,
++  /opt/herdr-h1-worker01-outer-9300bde6/hermes/** r,
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/native/herdr rix,
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/host-profile/** r,
+   /etc/herdr/** r,
 --- a/overlays/operator-profile.apparmor
 +++ b/overlays/operator-profile.apparmor
-@@ -10,11 +10,11 @@
+@@ -1,6 +1,10 @@
+ #include <tunables/global>
+ profile herdr-offline-operator-03414499dd0d1986 flags=(attach_disconnected) {
+   #include <abstractions/base>
++  /opt/herdr-h1-worker01-outer-9300bde6/code/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/code/** r,
++  /opt/herdr-h1-worker01-outer-9300bde6/publication.json r,
++  /opt/herdr-h1-worker01-9300bde6/publication.json r,
+   capability sys_ptrace,
+   capability dac_read_search,
+   capability chown,
+@@ -10,11 +14,11 @@
    deny userns,
    ptrace (read) peer=**,
    deny change_profile,
@@ -293,6 +388,19 @@
    /usr/lib/x86_64-linux-gnu/** mr,
    /lib/x86_64-linux-gnu/** mr,
    /run/systemd/private rw,
+@@ -78,8 +82,8 @@
+   /sys/fs/cgroup/system.slice/herdr-offline*-03414499dd0d1986.service/ r,
+   /sys/fs/cgroup/system.slice/herdr-offline*-03414499dd0d1986.service/{cgroup.procs,cgroup.events} r,
+   /sys/fs/cgroup/system.slice/herdr-offline*-03414499dd0d1986.service/cgroup.kill w,
+-  /opt/herdr/releases/p0-5035d92-test/python/ r,
+-  /opt/herdr/releases/p0-5035d92-test/python/** mr,
+-  /opt/herdr/releases/p0-5035d92-test/hermes/ r,
+-  /opt/herdr/releases/p0-5035d92-test/hermes/** mr,
++  /opt/herdr-h1-worker01-outer-9300bde6/python/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/python/** mr,
++  /opt/herdr-h1-worker01-outer-9300bde6/hermes/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/hermes/** mr,
+ }
 --- a/units/herdr-offline-03414499dd0d1986.service
 +++ b/units/herdr-offline-03414499dd0d1986.service
 @@ -18,4 +18,4 @@
@@ -317,6 +425,17 @@
  ReadWritePaths=/var/lib/herdr-offline-03414499dd0d1986 /var/lib/herdr-offline-observer-03414499dd0d1986/contexts /sys/kernel/security/apparmor /sys/fs/cgroup/system.slice
 -ExecStart=/usr/bin/python3.14 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.outer_lifecycle import main; main()'
 +ExecStart=/usr/bin/python3.13 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.outer_lifecycle import main; main()'
+--- a/units/herdr-offline-host-03414499dd0d1986.service
++++ b/units/herdr-offline-host-03414499dd0d1986.service
+@@ -6,7 +6,7 @@
+ User=1001
+ Group=1001
+ AppArmorProfile=herdr-offline-controller-03414499dd0d1986
+-ExecStart=/opt/herdr/releases/p0-5035d92-test/python/bin/python3.11 -I -B /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/agent-stack/bin/agent-herdr-host-entrypoint agent-stack/bin/offline-case-host-entry
++ExecStart=/opt/herdr-h1-worker01-outer-9300bde6/python/bin/python3.14 -I -B /opt/herdr-h1-worker01-outer-9300bde6/code/agent-stack/bin/agent-herdr-host-entrypoint agent-stack/bin/offline-case-host-entry
+ RuntimeMaxSec=1800
+ TimeoutStopSec=30
+ Restart=no
 --- a/units/herdr-offline-operator-03414499dd0d1986.service
 +++ b/units/herdr-offline-operator-03414499dd0d1986.service
 @@ -24,4 +24,4 @@

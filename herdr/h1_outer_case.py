@@ -20,7 +20,7 @@ CONSUMER = "github:Bbambaaamm/herdr"
 
 BRIDGE = "agent-stack/bin/offline-case-host-entry"
 ORIGINAL_BRIDGE = "72ce972510bed9b9b7d50c40288921d2573226d05c4500080b55f0f517d489a9"
-OUTER_BRIDGE = "9fc44d29d0fe283883ced2c516da3702106a1bd24f8dfddfb948812a5183f3ab"
+OUTER_BRIDGE = "c51f07220446cd48b059fdd2034ff55269e49fdb3d37dee94ccdf86b46a968bb"
 
 
 def require_outer_composition(files, original, effective):
@@ -52,7 +52,10 @@ def operator_request():
     effective = validate_publication_record(host._read_configuration(binding["record_path"]),
                                             expected_version=binding["version"],
                                             expected_approval_sha256=binding["approval_sha256"])
-    require(policy["private_launch"].get("self_observation") == MODE
+    require(binding["version"] == "herdr-h1-worker01-outer-9300bde6"
+            and binding["record_path"] == "/opt/herdr-h1-worker01-outer-9300bde6/publication.json"
+            and policy["code"]["source"] == "/opt/herdr-h1-worker01-outer-9300bde6/code"
+            and policy["private_launch"].get("self_observation") == MODE
             and "agent-stack/bin/offline-case-host-entry" in issuer["entrypoints"],
             "issuer must authorize the published H1 controller")
     require_outer_composition(policy["code"]["files"], record, effective)
