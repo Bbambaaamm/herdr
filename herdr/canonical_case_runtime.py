@@ -35,7 +35,7 @@ class LiveLaunch:
     pane: str
     marker: str
     workspace: Path
-    result: Path
+    result: Path | None
     policy: Path
     ticket: object = None
     sandbox_pid: int | None = None
@@ -231,12 +231,22 @@ class CanonicalCaseRuntime:
         profile = launch.private_profile_snapshot
         # Retains original model selection check even though this case sends no
         # prompt and has zero external effects. Never invokes profile refresh here.
-        reviewed_root_model_arguments(work, profile)
-        completion = store_for(self.parts["root"], task).read("plan", digest(binding(task)))
-        preflight_handoff(work, launch, completion, require_slot=False)
-        result = reserve_empty_result(self.parts["root"] / "results" / (task["id"] + ".json"),
-                                      identity, task["idempotency_key"])
-        launch.bind_result_slot(result, task["idempotency_key"])
+        from herdr.h1_issuer import CAPABILITY, require_bootstrap_scope
+        constructor = CAPABILITY in launch.grant.scope.capabilities
+        if constructor:
+            require_bootstrap_scope(launch.grant)
+            require(not task["parent_tools"] and not task["parent_permissions"]
+                    and launch.bootstrap_self_observation == "authenticated-root-kernel-v1",
+                    "H1 requires the original zero-tool v3 case")
+            launch.verify_private_result_reservation()
+            result = None
+        else:
+            reviewed_root_model_arguments(work, profile)
+            completion = store_for(self.parts["root"], task).read("plan", digest(binding(task)))
+            preflight_handoff(work, launch, completion, require_slot=False)
+            result = reserve_empty_result(self.parts["root"] / "results" / (task["id"] + ".json"),
+                                          identity, task["idempotency_key"])
+            launch.bind_result_slot(result, task["idempotency_key"])
         from herdr.canonical_case_claim import task_session_identity
         _, marker = task_session_identity(task)
         policy = self.io.sandbox.frozen_policy()
@@ -244,7 +254,7 @@ class CanonicalCaseRuntime:
                            work=work, prepared_grant_sha256=launch.grant.hash)
         work.workspace_pin = launch.mount.private_workspace_pin
         launch.prepare_private_command(lambda: self.io.sandbox.command(entry.workspace,
-            self.io.real_binary, writable=(result,), policy=policy, policy_mount=launch.mount,
+            self.io.real_binary, writable=() if constructor else (result,), policy=policy, policy_mount=launch.mount,
             admission_root=self.parts["root"], root_workspace_writable=False,
             pinned_worktree=launch.mount.private_workspace_pin,
             private_profile_snapshot=profile, hermes_profile=profile.name))
@@ -289,6 +299,13 @@ class CanonicalCaseRuntime:
         entry.sandbox_pid, entry.attestation = pid, attestation
         lifetime = capture_namespace_lifetime(pid)
         self._record(entry.role + "-namespace", lifetime)
+        if entry.role == "root" and entry.result is None:
+            from herdr.h1_issuer import require_bootstrap_scope
+            require_bootstrap_scope(entry.launch.grant)
+            entry.launch.verify_private_result_reservation()
+            entry.launch.mount.bootstrap.case_live_guard = self._births
+            self._save_launch(entry, "sealed")
+            return
         if entry.role == "root":
             self._bind_root_work(entry, proof)
         else:
@@ -344,10 +361,22 @@ class CanonicalCaseRuntime:
 
     def run(self, budget, phase):
         self._births()
-        require(budget == BUDGET and phase in {"root", "child-ticket", "child-seal", "ingress"},
+        require(phase in {"root", "child-ticket", "child-seal", "ingress"},
                 "foreign run budget or phase")
         require(self._read("root-prepared") is not None and self._read("case-cgroup") is not None,
                 "root preparation and exact owned unit required")
+        root = self._live("root")
+        from herdr.h1_issuer import CAPABILITY
+        if CAPABILITY in root.launch.grant.scope.capabilities:
+            from herdr.h1_issuer import require_bootstrap_scope
+            require_bootstrap_scope(root.launch.grant)
+            expected = {**BUDGET, "managed_children": 0, "depth": 1, "fanout": 0, "fixture_http": 0}
+            require(phase == "root" and set(self.live) == {"root"} and root.result is None
+                    and budget == expected and all(type(v) is int for v in budget.values()),
+                    "H1 requires its constructor-only budget and ROOT phase")
+            self._intent("case-run-intent", {"binding": self.binding})
+            return self._run_h1(root)
+        require(budget == BUDGET and root.result is not None, "foreign work budget or result")
         if phase == "root":
             self._intent("case-run-intent", {"binding": self.binding})
             root = self._live("root")
@@ -375,6 +404,68 @@ class CanonicalCaseRuntime:
             "parent_dependency": "NOT_ESTABLISHED", "E2E184": "NOT_ESTABLISHED"}
         self._record("case-finished", result)
         return result
+
+    def _run_h1(self, entry):
+        from contextlib import ExitStack
+        from threading import Lock
+        import select
+        from herdr.policy_launch import process_start_ticks, verify_retained_policy_evidence
+        from herdr.h1_issuer import STAGE_TWO, require_bootstrap_scope
+        launch = entry.launch
+        require_bootstrap_scope(launch.grant)
+        require(launch.sealed is not None and entry.result is None and entry.role == "root",
+                "sealed H1 ROOT required")
+        self._require_offline_sdk_config(launch.private_profile_snapshot)
+        launch.verify_private_result_reservation()
+        with ExitStack() as stack:
+            lock = Lock()
+            peer = {}
+            closed = False
+
+            def continuation(proof):
+                with lock:
+                    require(not closed and not peer, "H1 continuation already closed or consumed")
+                    self._births()
+                    receipt = launch._bootstrap_receipt
+                    fd = os.pidfd_open(receipt.peer_pid)
+                    stack.callback(os.close, fd)
+                    require(process_start_ticks(receipt.peer_pid) == receipt.process_start_ticks
+                            and receipt.identity == entry.identity.to_json() and receipt.stage2_sha256 == STAGE_TWO
+                            and proof["grant_sha256"] == launch.grant.hash
+                            and os.readlink(f"/proc/{receipt.peer_pid}/ns/net") != os.readlink("/proc/self/ns/net"),
+                            "H1 original offline SDK peer required")
+                    verify_retained_policy_evidence(proof, identity=entry.identity,
+                            pid=entry.sandbox_pid, attestation=entry.attestation)
+                    self._record("root-continuation", proof)
+                    peer.update(fd=fd, pid=receipt.peer_pid, start_ticks=receipt.process_start_ticks)
+                    return True
+
+            def peer_exited(*, timeout_seconds):
+                with lock:
+                    require("fd" in peer, "missing authenticated H1 continuation")
+                    poll = select.poll()
+                    poll.register(peer["fd"], select.POLLIN)
+                    return any(events & select.POLLIN for _, events in poll.poll(int(timeout_seconds * 1000)))
+
+            launch.set_continuation_sink(continuation)
+            try:
+                self._births()
+                launch.arm_bootstrap()
+                answer = self.io.sandbox.start_sandbox_agent(self.io.invoke, entry.pane, entry.marker,
+                    entry.sandbox_pid, entry.identity.agent_id,
+                    ["-p", launch.private_profile_snapshot.name, "--protected-h1-gateway-init"],
+                    verify_boundary=lambda: self.io.verify_boundary(entry, entry.sandbox_pid),
+                    bootstrap_peer=peer_exited, timeout_seconds=60, constructor_only=True)
+                require(answer == {"exit": 0, "peer_exited": True} and peer,
+                        "authenticated constructor result missing")
+            finally:
+                with lock:
+                    closed = True
+            result = {"binding": self.binding, "identity": entry.identity.to_json(),
+                      "grant_sha256": launch.grant.hash, "pid": peer["pid"], "start_ticks": peer["start_ticks"],
+                      "outcome": "H1_GATEWAY_INITIALIZED_AND_EXITED", "exit": 0}
+            self._record("h1-constructor-exit", result)
+            return result
 
     def _exercise_ingress(self, entry):
         """Actual SDK prompt -> guarded Unix ingress -> canonical fixture I/O."""
@@ -553,7 +644,7 @@ class CanonicalCaseRuntime:
     def _save_launch(self, entry, phase):
         record = {"binding": self.binding, "role": entry.role, "identity": entry.identity.to_json(),
             "pane_id": entry.pane, "marker": entry.marker, "workspace": str(entry.workspace),
-            "result_slot": str(entry.result), "grant_sha256": entry.launch.grant.hash,
+            "result_slot": str(entry.result) if entry.result is not None else None, "grant_sha256": entry.launch.grant.hash,
             "prepared_grant_sha256": entry.prepared_grant_sha256,
             "sandbox_pid": entry.sandbox_pid, "attestation": entry.attestation,
             "plan_sha256": entry.launch.mount.private_mount_plan.sha256}
