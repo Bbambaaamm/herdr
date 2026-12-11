@@ -1,0 +1,126 @@
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
+import time
+
+import pytest
+
+from herdr import h1_outer_case as outer
+from herdr.security import SecurityError, canonical_json_bytes
+
+
+@pytest.fixture
+def case(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools/offline_case_source"))
+    from offline_case import case as native, custody as store
+
+    selector = {"task_id": "issue-53", "run_token": "run", "fencing_token": 7}
+    now = int(time.time())
+    approval = dict(purpose=outer.PURPOSE, identity=dict(selector), boot_id="test-boot",
+                    grant_sha256="b" * 64, not_before=now - 3, expires_at=now + 180,
+                    selector_sha256=hashlib.sha256(canonical_json_bytes(selector)).hexdigest())
+    budget = dict(native.BUDGET, managed_children=0, depth=1, fanout=0, fixture_http=0)
+    authority = dict(purpose="H1_WORKER01_ONE_CONSTRUCTOR", boot_id="test-boot", not_before=now-3, deadline=now+180, budget=budget,
+                     h1_approval=approval)
+    binding = dict(boot_id="test-boot", nonce=native.NONCE, authority_sha256=native.sha(native.canonical(authority)))
+    records = {store.ATTEMPT: binding}
+    state = {"phase": "START_INTENT", "binding": binding}
+
+    class Custody:
+        def __init__(self, path): assert path == outer.CUSTODY
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def authority(self): return authority
+        def state(self): return state
+        def _read(self, key): return records[key]
+        def _publish(self, key, value, *, exclusive):
+            assert exclusive
+            if key in records:
+                raise FileExistsError(key)
+            records[key] = value
+
+    monkeypatch.setattr(store, "RootCustody", Custody)
+    monkeypatch.setattr(outer, "operator_request", lambda: dict(approval))
+    result = dict(binding=binding, identity=dict(selector), grant_sha256="b" * 64,
+                  pid=123, start_ticks=321, outcome="H1_GATEWAY_INITIALIZED_AND_EXITED", exit=0)
+    calls = []
+
+    def rpc(operation, actual, *, phase, budget):
+        assert outer.INTENT in records and operation == "run" and phase == "root" and actual == binding
+        calls.append(phase)
+        return result
+
+    client = SimpleNamespace(selector=selector, _call=rpc)
+    return SimpleNamespace(run=lambda: outer.run_root_phase(client, binding, budget), client=client,
+                           approval=approval, budget=budget, result=result, calls=calls, records=records,
+                           state=state)
+
+
+def test_one_root_and_no_resend(case):
+    assert case.run() == case.result
+    with pytest.raises(FileExistsError): case.run()
+    assert case.calls == ["root"]
+
+
+def test_lost_reply_is_spent(case):
+    def interrupted(*args, **kwargs):
+        raise TimeoutError
+    case.client._call = interrupted
+    with pytest.raises(TimeoutError): case.run()
+    with pytest.raises(FileExistsError): case.run()
+
+
+@pytest.mark.parametrize("change", ["expired", "child", "fixture", "fence", "state"])
+def test_denied_before_send_intent(case, change):
+    if change == "expired": case.approval["expires_at"] = 0
+    if change == "child": case.budget["managed_children"] = 1
+    if change == "fixture": case.budget["fixture_http"] = False
+    if change == "fence": case.client.selector["fencing_token"] += 1
+    if change == "state": case.state["phase"] = "FENCE_INTENT"
+    with pytest.raises(SecurityError): case.run()
+    assert outer.INTENT not in case.records and not case.calls
+
+
+@pytest.mark.parametrize("key,value", [("pid", True), ("start_ticks", 0), ("grant_sha256", "d"*64),
+                                        ("exit", False), ("outcome", "STARTED")])
+def test_unproven_exit_cannot_complete(case, key, value):
+    case.result[key] = value
+    with pytest.raises(SecurityError): case.run()
+    assert outer.INTENT in case.records and "h1-9300bde6-exit.json" not in case.records
+
+
+def test_external_variant_matches_published_source_and_wires_only_root(tmp_path):
+    import ast
+    import shutil
+    import subprocess
+    repo = Path(__file__).resolve().parents[2]
+    source = repo / "tools/offline_case_source/offline_case"
+    for folder in ("offline_case", "units", "overlays"):
+        shutil.copytree(source.parent / folder, tmp_path / folder)
+    patch = repo / "integrations/hermes-patches/h1-worker01-outer.patch.txt"
+    subprocess.run(["git", "apply", "--ignore-space-change", str(patch)], cwd=tmp_path, check=True)
+    for name in ("admission", "case", "driver", "native", "publisher", "outer_lifecycle"):
+        ast.parse((tmp_path / "offline_case" / (name + ".py")).read_text())
+    scope = {}
+    tree = ast.parse((tmp_path / "offline_case/admission.py").read_text())
+    client = next(c for c in tree.body if isinstance(c, ast.ClassDef) and c.name == "NativeAdmission")
+    run = next(f for f in client.body if isinstance(f, ast.FunctionDef) and f.name == "run")
+    exec(compile(ast.Module(body=[run], type_ignores=[]), "<composed admission>", "exec"), scope)
+    from unittest.mock import patch as replace_method
+    with replace_method("herdr.h1_outer_case.run_root_phase", return_value={"exit": 0}) as handoff:
+        assert scope["run"]("client", "binding", "budget") == {"exit": 0}
+        handoff.assert_called_once_with("client", "binding", "budget")
+
+
+def test_code_only_composition_cannot_substitute_sdk_or_other_code():
+    from herdr.runtime_publication import _manifest_sha256
+    files = {outer.BRIDGE: outer.ORIGINAL_BRIDGE, "unchanged": "a"*64}
+    old = {"trees": {"code": {"manifest_sha256": _manifest_sha256(files)},
+                     "hermes": {"manifest_sha256": "b"*64}, "python": {"manifest_sha256": "c"*64}}}
+    files.update({outer.BRIDGE: outer.OUTER_BRIDGE,
+                  "herdr/h1_outer_case.py": hashlib.sha256(Path(outer.__file__).read_bytes()).hexdigest()})
+    outer.require_outer_composition(files, old, old)
+    with pytest.raises(SecurityError):
+        outer.require_outer_composition(dict(files, unchanged="d"*64), old, old)
+    with pytest.raises(SecurityError):
+        outer.require_outer_composition(files, old, {"trees": dict(old["trees"], hermes={"manifest_sha256": "e"*64})})
