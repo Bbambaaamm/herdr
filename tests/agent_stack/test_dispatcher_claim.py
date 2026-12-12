@@ -205,3 +205,20 @@ def test_withheld_dispatch_does_not_publish_unsafe_task_identity(capacity_dispat
     assert {p: p.read_bytes() for p in f.retained} == f.retained
     assert not list((f.root / "running").iterdir())
     f.host.assert_not_called();f.spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("reserved_name,reserved_id", [(True, True), (True, False), (False, True)])
+def test_worker01_h1_never_reaches_local_dispatch(capacity_dispatch, reserved_name, reserved_id):
+    fixture = capacity_dispatch
+    fixture.capacity.f_bavail = 10737418241
+    reserved = dispatcher.WORKER01_H1_TASK
+    path = fixture.pending.parent / ((reserved if reserved_name else "alias") + ".json")
+    payload = json.dumps({"id": reserved if reserved_id else "alias", "priority": 0}).encode()
+    path.write_bytes(payload)
+
+    assert dispatcher.due_tasks() == [fixture.pending]
+    assert dispatcher.launch(path) == 1
+    assert path.read_bytes() == payload
+    assert not list(dispatcher.RUNNING.iterdir())
+    fixture.host.assert_not_called()
+    fixture.spawn.assert_not_called()

@@ -16,6 +16,7 @@ HOME = Path("/home/agentops")
 BIN = Path(__file__).resolve().parent
 WORKER = BIN / "agent-task-worker"
 sys.path.insert(0, str(BIN.parents[1]))
+from herdr.h1_outer_case import TASK as WORKER01_H1_TASK
 from herdr.host_configuration import host_entrypoint_command
 from herdr.launch_environment import sanitize_environment, IMMUTABLE_HOST_STARTUP_TIMEOUT_SECONDS
 from herdr.policy_launch import process_start_ticks
@@ -104,13 +105,17 @@ def worker_running() -> bool:
             os.close(fd)
         os.close(directory)
 
+def requires_worker01_route(path: Path, task: dict) -> bool:
+    return path.stem == WORKER01_H1_TASK or task.get("id") == WORKER01_H1_TASK
+
+
 def due_tasks() -> list[Path]:
     current = datetime.now(timezone.utc)
     due: list[tuple[int, datetime, Path]] = []
     for path in sorted(PENDING.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if terminal_unknown_hold(data):
+            if requires_worker01_route(path, data) or terminal_unknown_hold(data):
                 continue
             when = parse_time(data.get("not_before"))
             priority = int(data.get("priority", 50))
@@ -227,6 +232,9 @@ def await_dispatch_admission(proc, running, claimed, nonce, parent_pid) -> int:
 
 def _launch_with_epoch(path: Path) -> int:
     task = json.loads(path.read_text(encoding="utf-8"))
+    if requires_worker01_route(path, task):
+        log("refuse local H1 dispatch: protected Worker01 handoff required")
+        return 1
     if terminal_unknown_hold(task):
         return 1
     # Recheck inside the existing ownership epoch: selection is not a capacity
