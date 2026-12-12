@@ -222,3 +222,18 @@ def test_worker01_h1_never_reaches_local_dispatch(capacity_dispatch, reserved_na
     assert not list(dispatcher.RUNNING.iterdir())
     fixture.host.assert_not_called()
     fixture.spawn.assert_not_called()
+
+
+def test_local_dispatch_refuses_path_alias_to_reserved_task(capacity_dispatch):
+    from herdr.h1_outer_case import TASK
+
+    fixture = capacity_dispatch
+    assert TASK == dispatcher.WORKER01_H1_TASK
+    fixture.capacity.f_bavail = 10737418241
+    path = fixture.pending.parent / "alias.json"
+    payload = json.dumps({"id": "./" + TASK}).encode()
+    path.write_bytes(payload)
+    assert dispatcher.due_tasks() == [fixture.pending]
+    assert dispatcher.launch(path) == 1
+    assert path.read_bytes() == payload
+    fixture.spawn.assert_not_called()
