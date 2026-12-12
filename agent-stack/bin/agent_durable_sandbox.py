@@ -873,6 +873,7 @@ def command(
         "--dev", "/dev",
         *(["--unshare-user"] if private_profile_mounts else []),
         "--unshare-pid",
+        *(["--unshare-net"] if getattr(policy_mount, "sdk_bootstrap_only", False) else []),
         *(["--disable-userns", "--cap-drop", "ALL"] if private_profile_mounts else []),
         *(["--die-with-parent"] if admission_root is not None else []),
         "--tmpfs", "/tmp",
@@ -1179,7 +1180,7 @@ def _authenticated_agent_instance(receipt, sandbox_pid, marker, agent_name):
 
 def start_sandbox_agent(invoke, pane_id: str, marker: str, sandbox_pid: int,
                         agent_name: str, hermes_args: list[str], *,
-                        verify_boundary, bootstrap_peer, timeout_seconds=60.0) -> dict:
+                        verify_boundary, bootstrap_peer, timeout_seconds=60.0, constructor_only=False) -> dict:
     """Launch the fixed guarded Hermes entry once inside an attested owned pane.
 
     Native agent.start requires a bare host shell and rejects an existing bwrap
@@ -1200,6 +1201,12 @@ def start_sandbox_agent(invoke, pane_id: str, marker: str, sandbox_pid: int,
     # The sealed bootstrap authorizes a child of the registered shell.
     # Replacing that shell with exec makes the stage-one peer ineligible.
     command = shlex.join(["/run/herdr/policy-code/agent-stack/policy-bin/hermes", *hermes_args])
+    if constructor_only:
+        if len(hermes_args) != 3 or hermes_args[::2] != ["-p", "--protected-h1-gateway-init"]:
+            raise RuntimeError("H1 requires the fixed constructor selector")
+        receipt_line = "HERDR_H1_EXIT_ZERO_" + secrets.token_hex(24)
+        encoded = "".join(f"\\x{byte:02x}" for byte in receipt_line.encode("ascii"))
+        command += " && builtin printf '%b\\n' '" + encoded + "'"
     if len(command.encode("utf-8")) >= 4096:
         raise RuntimeError("durable_agent_launch_invalid")
     deadline = time.monotonic() + timeout_seconds
@@ -1265,6 +1272,19 @@ def start_sandbox_agent(invoke, pane_id: str, marker: str, sandbox_pid: int,
     if current["terminal_id"] != terminal_id or current.get("agent") is not None:
         raise RuntimeError("durable_agent_pane_changed")
     acknowledged(["pane", "run", pane_id, command], timeout_seconds=min(10.0, remaining()))
+    if constructor_only:
+        reply = invoke(["pane", "wait-output", pane_id, "--regex", "^" + receipt_line + "$",
+                        "--source", "recent-unwrapped", "--lines", "40", "--timeout",
+                        str(max(1, int(remaining() * 1000)))], timeout_seconds=remaining())
+        match = (reply or {}).get("result") or {}
+        read = match.get("read") or {}
+        if (match.get("type") != "output_matched" or match.get("pane_id") != pane_id
+                or match.get("matched_line") != receipt_line or read.get("pane_id") != pane_id
+                or receipt_line not in read.get("text", "").splitlines()
+                or pane()["terminal_id"] != terminal_id or bootstrap_peer(timeout_seconds=remaining()) is not True):
+            raise RuntimeError("H1 normal exit and authenticated termination required")
+        boundary()
+        return {"exit": 0, "peer_exited": True}
     while True:
         boundary()
         current = pane()

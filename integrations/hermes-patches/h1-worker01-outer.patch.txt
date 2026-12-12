@@ -1,0 +1,447 @@
+--- a/offline_case/admission.py
++++ b/offline_case/admission.py
+@@ -18,7 +18,7 @@
+ SOCKET = Path("/run/herdr-offline-host-03414499dd0d1986/control.sock")
+ HOST_UNIT = "herdr-offline-host-03414499dd0d1986.service"
+ HOST_SCRIPT = Path("/opt/agent-platform/herdr-offline-03414499dd0d1986/offline_case/host_service.py")
+-HOST_ENTRY = Path("/opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/agent-stack/bin/agent-herdr-host-entrypoint")
++HOST_ENTRY = Path("/opt/herdr-h1-worker01-outer-9300bde6/code/agent-stack/bin/agent-herdr-host-entrypoint")
+ HOST_TARGET = "agent-stack/bin/offline-case-host-entry"
+ HOST_UID = 1001
+ MAX_PACKET = 16384
+@@ -158,7 +158,7 @@
+                 Path(selector["host_executable"]).is_absolute() and
+                 selector["host_unit_fragment"] == "/etc/systemd/system/" + HOST_UNIT and
+                 selector["build_sha256"] == sha(canonical(build)) and
+-                selector["host_entry_sha256"] == build["core_files"]["agent-stack/bin/agent-herdr-host-entrypoint"] and
++                selector["host_entry_sha256"] == policy["code"]["files"]["agent-stack/bin/agent-herdr-host-entrypoint"] and
+                 selector["host_script_sha256"] == build["files"]["offline_case/host_service.py"] and
+                 selector["host_unit_sha256"] == build["files"]["units/" + HOST_UNIT] and
+                 selector["host_unit_sha256"] == sha(render_host_unit(policy)) and
+@@ -211,14 +211,8 @@
+         self._pump().perform(self.pending_unit, binding)
+         return self._call("bind_cgroup", binding, identity=list(identity))
+     def run(self, binding, budget):
+-        self._pump().perform(self._call("run", binding, budget=budget, phase="root"), binding)
+-        self._pump().perform(self._call("run", binding, budget=budget, phase="child-ticket"), binding)
+-        ready = self._call("run", binding, budget=budget, phase="child-seal")
+-        require(type(ready) is dict and ready == {
+-            "binding": binding, "outcome": "BOOTSTRAP_CONTINUATION_ONLY",
+-            "root": True, "managed_children": 1},
+-            "guarded child bootstrap continuation unknown")
+-        return self._call("run", binding, budget=budget, phase="ingress")
++        from herdr.h1_outer_case import run_root_phase
++        return run_root_phase(self, binding, budget)
+     def fence(self, binding): return self._call("fence", binding)
+     def fenced(self, binding): return self._call("fenced", binding)
+     def started(self, binding): return self._call("started", binding)
+--- a/offline_case/case.py
++++ b/offline_case/case.py
+@@ -35,7 +35,7 @@
+ BASELINE_INDEX = "c44b4461ef15b3b9e4ef98f98f19d05d6df189f9df0aa8958471a18a8218a49f"
+ RUNTIME_INDEX = "b90fda83a05f04e5b555d6a6faf91c6d425decf37f2503b0cfe36dccf5b4c54a"
+ CORE_BASE_INDEX = "07341cbd524b30d42a4e06d105ae9c174b185fd7988ceb9c7010acd7db3406a5"
+-EXECUTOR = "hermes:0.21.5:sha256:2595bcb2445260b5783865c876ed4f0f03ab3e6cc99c84e29ad39e1008dade88"
++EXECUTOR = "hermes:1.0.gateway-bootstrap:sha256:a7fd71ae047b5fa9fcd4bd729731194c34f2ad8f0dd91b1a60fd5a20908b634a"
+ DEADLINE = 1793810588
+ REQUIRED_FREE = 10 * 1024**3 + 256 * 1024**2 + 128 * 1024**2
+ BUDGET = {"attempts": 1, "case_seconds": 1800, "work_seconds": 900,
+@@ -141,10 +141,13 @@
+ 
+ 
+ def _authority_bindings(a: dict, build: dict) -> None:
+-    require(type(a) is dict and set(a) == AUTH_KEYS, "unknown authority schema")
++    require(type(a) is dict and set(a) == AUTH_KEYS | {"h1_approval"}, "unknown authority schema")
+     require(type(a["schema"]) is int and a["schema"] == 2 and
+-            a["purpose"] == "SINGLE_OFFLINE_PHYSICAL_CASE",
++            a["purpose"] == "H1_WORKER01_ONE_CONSTRUCTOR",
+             "unissued or legacy authority")
++    require(type(a["h1_approval"]) is dict and type(a["not_before"]) is int and
++            type(a["deadline"]) is int and 0 < a["deadline"] - a["not_before"] <= 1500,
++            "finite H1 operator approval required")
+     expected = {"operator_profile": OPERATOR_PROFILE,
+         "operator_source_sha256": build["files"]["overlays/operator-profile.apparmor"], "nonce": NONCE, "case_unit": CASE, "cleanup_unit": CLEANUP,
+         "cleanup_timer": TIMER, "profile": PROFILE, "profile_source_sha256": PROFILE_SOURCE,
+@@ -153,7 +156,8 @@
+         "host_profile_source_sha256": build["files"]["overlays/host-profile.apparmor"],
+         "preparer": PREP, "prep_source_sha256": PREP_SOURCE,
+         "baseline_sha256": BASELINE, "baseline_state_sha256": BASELINE_STATE,
+-        "executor": EXECUTOR, "budget": BUDGET, "deadline": DEADLINE,
++        "executor": "hermes:1.0.gateway-bootstrap:sha256:a7fd71ae047b5fa9fcd4bd729731194c34f2ad8f0dd91b1a60fd5a20908b634a",
++        "budget": dict(BUDGET, managed_children=0, depth=1, fanout=0, fixture_http=0),
+         "build_sha256": sha(canonical(build)),
+         "driver_sha256": build["files"]["offline_case/driver.py"],
+         "payload_sha256": build["files"]["offline_case/payload.py"]}
+@@ -179,7 +183,7 @@
+     """Original live capacity/time gate remains mandatory for every new birth."""
+     _authority_bindings(a, build)
+     require(type(a["not_before"]) is int and type(now) is int and
+-            a["not_before"] <= now and now + BUDGET["case_seconds"] <= DEADLINE,
++            a["not_before"] <= now and now + BUDGET["work_seconds"] <= a["deadline"],
+             "authority expired or outside case window")
+     require(type(free) is int and free >= REQUIRED_FREE, "fresh ROOT capacity insufficient")
+     require(type(boot) is str and bool(boot) and a["boot_id"] == boot,
+@@ -310,8 +314,8 @@
+ 
+ def plan(build: dict) -> dict:
+     return {"status": "DATA_ONLY_UNISSUED", "nonce": NONCE, "case_unit": CASE,
+-            "cleanup_unit": CLEANUP, "cleanup_timer": TIMER, "deadline": DEADLINE,
+-            "required_free_bytes": REQUIRED_FREE, "budget": BUDGET,
++            "cleanup_unit": CLEANUP, "cleanup_timer": TIMER, "deadline": None,
++            "required_free_bytes": REQUIRED_FREE, "budget": dict(BUDGET, managed_children=0, depth=1, fanout=0, fixture_http=0),
+             "build_sha256": sha(canonical(build)), "authority": "NOT_PRESENT"}
+ 
+ 
+@@ -332,6 +336,8 @@
+         now = int(self.clock())
+         validate_authority(a, build, now=now, free=self.host.capacity(),
+                            boot=self.host.boot_id())
++        from herdr.h1_outer_case import require_case_approval, operator_request
++        require_case_approval(a, operator_request(), now)
+         inputs = self.host.root_inputs()
+         require(type(inputs) is dict and set(inputs) == {"profile_source", "observer_source", "prep_source", "host_profile_source", "operator_source", "config",
+                 "projection", "runtime", "host_selector"} and all(type(x) is bytes and x for x in inputs.values()),
+@@ -357,7 +363,7 @@
+             # trusted preparation can allocate a holder. The fixed nonce
+             # marker also lets the cleanup entrypoint recover this binding
+             # if the driver dies before publishing another state.
+-            self.host.arm_cleanup(CLEANUP, TIMER, DEADLINE, binding)
++            self.host.arm_cleanup(CLEANUP, TIMER, a["deadline"], binding)
+             require(self.host.cleanup_armed(TIMER, binding) is True,
+                     "independent cleanup not armed")
+             self.custody.save({"phase": "ARMED", "binding": binding})
+@@ -390,24 +396,20 @@
+                                "host_loaded_sha256": a["host_compiled_sha256"],
+                                "enforce": True, "observed": True},
+                     "loaded kernel policy unproven")
+-            require(int(self.clock()) < DEADLINE, "case deadline reached")
++            require(int(self.clock()) < a["deadline"], "case deadline reached")
+             self.custody.save({"phase": "START_INTENT", "binding": binding})
+             if hasattr(self.custody, "suspend"):
+                 self.custody.suspend()
+                 try:
+-                    result = self.host.start_case(CASE, binding, BUDGET)
++                    result = self.host.start_case(CASE, binding, a["budget"])
+                 finally:
+                     self.custody.resume()
+             else:
+-                result = self.host.start_case(CASE, binding, BUDGET)
++                result = self.host.start_case(CASE, binding, a["budget"])
+             require(self.custody.state() == {"phase": "START_INTENT", "binding": binding},
+                     "independent cleanup raced worker completion")
+-            require(result == {"binding": binding, "completed": True,
+-                               "root": True, "managed_children": 1,
+-                               "outcome": "SDK_GUARDED_FIXTURE_INGRESS_ONLY",
+-                               "semantic_child_acceptance": "NOT_ESTABLISHED",
+-                               "parent_dependency": "NOT_ESTABLISHED", "E2E184": "NOT_ESTABLISHED"},
+-                    "case guarded-ingress result unknown")
++            require(result == self.custody._read("h1-9300bde6-exit.json"),
++                    "missing retained original constructor exit receipt")
+             self.custody.save({"phase": "FINISHED", "binding": binding})
+             return result
+         finally:
+--- a/offline_case/driver.py
++++ b/offline_case/driver.py
+@@ -18,6 +18,7 @@
+     action = parser.add_mutually_exclusive_group(required=True)
+     action.add_argument("--dry-run", action="store_true")
+     action.add_argument("--execute", action="store_true")
++    action.add_argument("--confirm-h1-authority-sha256")
+     action.add_argument("--cleanup", action="store_true")
+     parser.add_argument("--build", type=Path)
+     parser.add_argument("--root", type=Path)
+@@ -39,8 +40,12 @@
+     build = parse(pinned_bytes(build_path, root_owned=True), 262144)
+     validate_build(build, root, baseline=baseline, root_owned=True, installed=True)
+     import sys
+-    sys.path.insert(0, str(OWN_ROOT / "composed-core"))
+-    sys.path.insert(0, str(OWN_ROOT / "composed-core/agent-stack/bin"))
++    sys.path.insert(0, '/opt/herdr-h1-worker01-outer-9300bde6/code')
++    sys.path.insert(0, '/opt/herdr-h1-worker01-outer-9300bde6/code/agent-stack/bin')
++    if args.confirm_h1_authority_sha256:
++        from herdr.h1_outer_case import publish_approval
++        publish_approval(args.confirm_h1_authority_sha256)
++        return 0
+     with custody_type(OWN_CUSTODY) as custody:
+         # The root observer talks to a separate, kernel-identified UID 1001
+         # host process.  Constructing the client cannot mint a grant or start
+--- a/offline_case/host_service.py
++++ b/offline_case/host_service.py
+@@ -32,9 +32,9 @@
+ 
+ class RejectedRequest(Denied):
+     """A pre-dispatch protocol rejection cannot have changed canonical state."""
+-DRIVER_COMMAND = (b"/usr/bin/python3.14", b"-I", b"-B", b"-c",
++DRIVER_COMMAND = (b"/usr/bin/python3.13", b"-I", b"-B", b"-c",
+     b'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.driver import main; main(["--execute"])')
+-CLEANUP_COMMAND = (b"/usr/bin/python3.14", b"-I", b"-B", b"-c",
++CLEANUP_COMMAND = (b"/usr/bin/python3.13", b"-I", b"-B", b"-c",
+     b'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.driver import main; main(["--cleanup"])')
+ 
+ 
+@@ -144,10 +144,10 @@
+             "exe_sha256", "command", "cgroup", "unit_sha256", "build_sha256"} and
+             caller["schema"] == "canonical-case-root-caller-1" and caller["pid"] == pid and
+             caller["start_ticks"] == ticks and caller["label"] == OPERATOR_LABEL and
+-            caller["exe"] == "/usr/bin/python3.14" and caller["command"] == [x.decode() for x in command] and
++            caller["exe"] == "/usr/bin/python3.13" and caller["command"] == [x.decode() for x in command] and
+             caller["cgroup"] == cgroup[0] and caller["build_sha256"] == sha(canonical(build)) and
+             caller["boot_id"] == _process_read(Path("/proc/sys/kernel/random/boot_id"), 128).decode().strip() and
+-            caller["exe_sha256"] == sha(pinned_bytes(Path("/usr/bin/python3.14"), root_owned=True)) and
++            caller["exe_sha256"] == sha(pinned_bytes(Path("/usr/bin/python3.13"), root_owned=True)) and
+             caller["unit_sha256"] == build["files"]["units/" + unit],
+             "exact root-owned caller projection changed")
+     require(sha(pinned_bytes(ROOT / "offline_case/driver.py", root_owned=True)) ==
+--- a/offline_case/native.py
++++ b/offline_case/native.py
+@@ -252,7 +252,7 @@
+                 "independent cleanup timer must preexist attempt consumption")
+ 
+     def arm_cleanup(self, cleanup, timer, deadline, binding):
+-        require((cleanup, timer, deadline) == (CLEANUP, TIMER, DEADLINE), "foreign cleanup")
++        require((cleanup, timer) == (CLEANUP, TIMER) and type(deadline) is int, "foreign cleanup")
+         require(self.io.unit(TIMER, "ActiveState") == "active",
+                 "independent timer vanished after attempt consumption")
+         from .outer_lifecycle import OuterLifecycle
+@@ -315,7 +315,7 @@
+                 "enforce": True, "observed": True}
+ 
+     def start_case(self, unit, binding, budget):
+-        require(unit == CASE and budget == BUDGET and
++        require(unit == CASE and budget == dict(BUDGET, managed_children=0, depth=1, fanout=0, fixture_http=0) and
+                 self.io.unit(CASE, "ActiveState") == "inactive", "foreign or active case")
+         require(self.fragment_sha256 is not None and
+                 self.io.owned(CLAIM) is None and self.io.owned(BOUND) is None,
+--- a/offline_case/outer_lifecycle.py
++++ b/offline_case/outer_lifecycle.py
+@@ -22,11 +22,11 @@
+ BASE = Path(INSTALL_ROOT)
+ EXPIRY = 'herdr-offline-expire-03414499dd0d1986.service'
+ MONO = 'herdr-offline-expiry-monotonic-03414499dd0d1986'
+-COMMAND = ('/usr/bin/python3.14', '-I', '-B', '-c',
++COMMAND = ('/usr/bin/python3.13', '-I', '-B', '-c',
+     'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.outer_lifecycle import main; main()')
+ 
+ 
+-HOST_COMMAND_PINS = {"/usr/bin/systemctl":"6394f5e8df92878184de9d4dfb7ac242471cb09daf89d23be4e81ae17e9c03b2","/usr/bin/systemd-run":"03a68bafb0ebc0f5eff41cbdf3cbbdf126a3bb87e21140f9147bf78edce36d88","/usr/sbin/apparmor_parser":"11e9595527b8bb5b775709e4626ec69dc682585760ec7c6d0b045e759f1c0df2","/usr/bin/python3.14":"52e0a13e60a981d8c4b6478be2ba5176f69da07948a056bf49cf6f077e30cb41"}
++HOST_COMMAND_PINS = {"/usr/bin/systemctl":"848c70d7e2c2f43f4f93287897ac8946e8eda45e7daa5f2975d9728071856b1a","/usr/bin/systemd-run":"fb8ee22411b3c0cdd56547df9915f387a5d5c7af3e05bbfe5332fda220d4732b","/usr/sbin/apparmor_parser":"4a7dda265275dd26cd8d771b54d78c2958c842933fc698286581d4230811386d","/usr/bin/python3.13":"889c603f0d17cb54060951bcf4c4f9b8c9ebd9e52b392c70209bbb9755d797d9"}
+ 
+ 
+ def verify_host_commands():
+@@ -45,7 +45,7 @@
+     used = parse(reader(ROOT/('used-'+NONCE+'.json'), root_owned=True))
+     state = parse(reader(ROOT/'state.json', root_owned=True))
+     boot = read_boot() if read_boot is not None else Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+-    require(authority.get('schema') == 2 and authority.get('purpose') == 'SINGLE_OFFLINE_PHYSICAL_CASE' and
++    require(authority.get('schema') == 2 and authority.get('purpose') == 'H1_WORKER01_ONE_CONSTRUCTOR' and
+         authority.get('nonce') == NONCE and authority.get('build_sha256') == sha(canonical(build)) and
+         type(used) is dict and set(used) == {'nonce','challenge','boot_id','authority_sha256','build_sha256'} and
+         used['nonce'] == NONCE and used['challenge'] == authority['challenge'] and
+@@ -262,5 +262,5 @@
+     build=parse(pinned_bytes(BASE/'integration-manifest.json',root_owned=True),262144)
+     validate_build(build,BASE,baseline=BASE/'accepted-source',root_owned=True,installed=True)
+     import sys
+-    sys.path[:0]=[str(BASE/'composed-core'),str(BASE/'composed-core/agent-stack/bin')]
++    sys.path[:0]=['/opt/herdr-h1-worker01-outer-9300bde6/code','/opt/herdr-h1-worker01-outer-9300bde6/code/agent-stack/bin']
+     return OuterLifecycle(build).expire()
+--- a/offline_case/publication.py
++++ b/offline_case/publication.py
+@@ -10,8 +10,8 @@
+ from .admission import HOST_UNIT, HOST_ENTRY, HOST_TARGET
+ OPERATOR_PROFILE = "herdr-offline-operator-03414499dd0d1986"
+ 
+-PYTHON_TARGET = "/home/agentops/.local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu"
+-PYTHON_EXECUTABLE = "bin/python3.11"
++PYTHON_TARGET = "/usr/local"
++PYTHON_EXECUTABLE = "bin/python3.14"
+ 
+ 
+ def existing_runtime(policy):
+@@ -19,15 +19,15 @@
+         and type(policy.get("runtime")) is list and len(policy["runtime"]) == 2,
+         "original protected private runtime selection required")
+     matches = [row for row in policy["runtime"] if row.get("target") == PYTHON_TARGET]
+-    require(len(matches) == 1, "one original CP311 runtime required")
++    require(len(matches) == 1, "one original CP314 runtime required")
+     row = matches[0]
+     require(set(row) == {"source", "target", "files", "executable_files", "max_bytes", "max_file_bytes"}
+         and type(row["files"]) is dict and PYTHON_EXECUTABLE in row["files"]
+-        and PYTHON_EXECUTABLE in row["executable_files"], "complete approved CP311 inventory required")
++        and PYTHON_EXECUTABLE in row["executable_files"], "complete approved CP314 inventory required")
+     source = PurePosixPath(row["source"])
+     require(source.is_absolute() and ".." not in source.parts and str(source) == row["source"]
+         and str(source).startswith("/opt/") and all(c.isalnum() or c in "/_.:-" for c in str(source)),
+-        "existing immutable CP311 installation required")
++        "existing immutable CP314 installation required")
+     digest = row["files"][PYTHON_EXECUTABLE]
+     require(type(digest) is str and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest),
+             "existing interpreter digest unavailable")
+@@ -73,7 +73,7 @@
+ 
+ def render_operator_unit(*, cleanup):
+     action = "--cleanup" if cleanup else "--execute"
+-    command = "/usr/bin/python3.14 -I -B -c 'import sys; sys.path.insert(0,\"/opt/agent-platform/herdr-offline-03414499dd0d1986\"); from offline_case.driver import main; main([\"" + action + "\"])'"
++    command = "/usr/bin/python3.13 -I -B -c 'import sys; sys.path.insert(0,\"/opt/agent-platform/herdr-offline-03414499dd0d1986\"); from offline_case.driver import main; main([\"" + action + "\"])'"
+     return ("[Unit]\nDescription=Finite offline root " + ("cleanup" if cleanup else "operator") +
+         "\nRequires=herdr-offline-cleanup-03414499dd0d1986.timer\nAfter=herdr-offline-cleanup-03414499dd0d1986.timer"
+         "\n[Service]\nType=oneshot\nUser=root\nGroup=root\nAppArmorProfile=" + OPERATOR_PROFILE +
+@@ -100,11 +100,11 @@
+         roots += ["  " + str(source) + "/ r,", "  " + str(source) + "/** mr,"]
+     prefix = "/opt/agent-platform/herdr-offline-03414499dd0d1986"
+     lines = ["#include <tunables/global>", "profile " + OPERATOR_PROFILE + " flags=(attach_disconnected) {",
+-        "  #include <abstractions/base>", "  capability sys_ptrace,", "  capability dac_read_search,", "  capability chown,",
++        "  #include <abstractions/base>", "  /home/agentops/.local/state/agent-stack/tasks/.h1-worker01-03414499-claim r,", "  /opt/herdr-h1-worker01-outer-9300bde6/code/ r,", "  /opt/herdr-h1-worker01-outer-9300bde6/code/** r,", "  /opt/herdr-h1-worker01-outer-9300bde6/publication.json r,", "  /opt/herdr-h1-worker01-9300bde6/publication.json r,", "  capability sys_ptrace,", "  capability dac_read_search,", "  capability chown,",
+         "  network unix stream,", "  deny capability sys_admin,", "  deny mount,", "  deny userns,",
+         "  ptrace (read) peer=**,",
+-        "  deny change_profile,", "  /usr/bin/python3.14 rix,", "  /usr/bin/systemctl rix,\n  /usr/bin/systemd-run rix,",
+-        "  /usr/lib/python3.14/ r,", "  /usr/lib/python3.14/** r,",
++        "  deny change_profile,", "  /usr/bin/python3.13 rix,", "  /usr/bin/systemctl rix,\n  /usr/bin/systemd-run rix,",
++        "  /usr/lib/python3.13/ r,", "  /usr/lib/python3.13/** r,",
+         "  /usr/lib/x86_64-linux-gnu/** mr,", "  /lib/x86_64-linux-gnu/** mr,",
+         "  /run/systemd/private rw,", "  /run/dbus/system_bus_socket rw,",
+         "  /proc/ r,", "  /proc/[0-9]*/ r,", "  /proc/[0-9]*/{stat,status,cgroup,maps,mountinfo} r,",
+--- a/offline_case/publisher.py
++++ b/offline_case/publisher.py
+@@ -211,7 +211,7 @@
+     root = Path("/var/lib/herdr-offline-03414499dd0d1986")
+     with RootCustody(root) as custody:
+         require(custody.authority() == authority and custody.consumed(authority["challenge"]) and
+-                custody.state()["phase"] == "RETIRED" and authority["purpose"] == "SINGLE_OFFLINE_PHYSICAL_CASE",
++                custody.state()["phase"] == "RETIRED" and authority["purpose"] == "H1_WORKER01_ONE_CONSTRUCTOR",
+                 "original consumed case approval required for outer retirement")
+         proposal = plan_owned_policy_retirement(build, authority, io)
+         # RootCustody O_EXCL/fsync publication occurs before any unload. A torn
+--- a/offline_case/root_effects.py
++++ b/offline_case/root_effects.py
+@@ -80,12 +80,12 @@
+                           else (CLEANUP_UNIT, CLEANUP_COMMAND))
+         command = _process_read(base / "cmdline", 4096)
+         require(command.endswith(b"\0") and tuple(command.split(b"\0")[:-1]) == expected and
+-                os.readlink(base / "exe") == "/usr/bin/python3.14", "root driver executable changed")
++                os.readlink(base / "exe") == "/usr/bin/python3.13", "root driver executable changed")
+         build = parse(pinned_bytes(ROOT / "integration-manifest.json", root_owned=True), 262144)
+         row = {"schema": "canonical-case-root-caller-1", "pid": pid, "start_ticks": ticks,
+             "boot_id": _process_read(Path("/proc/sys/kernel/random/boot_id"), 128).decode().strip(),
+-            "label": label, "exe": "/usr/bin/python3.14",
+-            "exe_sha256": sha(pinned_bytes(Path("/usr/bin/python3.14"), root_owned=True)),
++            "label": label, "exe": "/usr/bin/python3.13",
++            "exe_sha256": sha(pinned_bytes(Path("/usr/bin/python3.13"), root_owned=True)),
+             "command": [x.decode() for x in expected], "cgroup": cgroup[0],
+             "unit_sha256": sha(pinned_bytes(Path("/etc/systemd/system") / unit, root_owned=True)),
+             "build_sha256": sha(canonical(build))}
+--- a/overlays/host-profile.apparmor
++++ b/overlays/host-profile.apparmor
+@@ -2,6 +2,10 @@
+ abi <abi/5.0>,
+ profile herdr-offline-controller-03414499dd0d1986 flags=(attach_disconnected,mediate_deleted) {
+   audit deny capability,
++  /opt/herdr-h1-worker01-outer-9300bde6/code/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/code/** r,
++  /opt/herdr-h1-worker01-outer-9300bde6/publication.json r,
++  /opt/herdr-h1-worker01-9300bde6/publication.json r,
+   audit deny mount,
+   audit deny umount,
+   audit deny pivot_root,
+@@ -16,13 +20,13 @@
+   audit deny network inet,
+   audit deny network inet6,
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/** rix,
+-  /opt/herdr/releases/p0-5035d92-test/python/** rmix,
++  /opt/herdr-h1-worker01-outer-9300bde6/python/** rmix,
+   # /** grants descendants, not these roots opened for source inventory.
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/ r,
+-  /opt/herdr/releases/p0-5035d92-test/python/ r,
+-  /opt/herdr/releases/p0-5035d92-test/hermes/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/python/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/hermes/ r,
+   # Original ApprovedImmutableTree inventories the pinned SDK as data.
+-  /opt/herdr/releases/p0-5035d92-test/hermes/** r,
++  /opt/herdr-h1-worker01-outer-9300bde6/hermes/** r,
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/native/herdr rix,
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/host-profile/** r,
+   /etc/herdr/** r,
+--- a/overlays/operator-profile.apparmor
++++ b/overlays/operator-profile.apparmor
+@@ -1,6 +1,11 @@
+ #include <tunables/global>
+ profile herdr-offline-operator-03414499dd0d1986 flags=(attach_disconnected) {
+   #include <abstractions/base>
++  /home/agentops/.local/state/agent-stack/tasks/.h1-worker01-03414499-claim r,
++  /opt/herdr-h1-worker01-outer-9300bde6/code/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/code/** r,
++  /opt/herdr-h1-worker01-outer-9300bde6/publication.json r,
++  /opt/herdr-h1-worker01-9300bde6/publication.json r,
+   capability sys_ptrace,
+   capability dac_read_search,
+   capability chown,
+@@ -10,11 +14,11 @@
+   deny userns,
+   ptrace (read) peer=**,
+   deny change_profile,
+-  /usr/bin/python3.14 rix,
++  /usr/bin/python3.13 rix,
+   /usr/bin/systemctl rix,
+   /usr/bin/systemd-run rix,
+-  /usr/lib/python3.14/ r,
+-  /usr/lib/python3.14/** r,
++  /usr/lib/python3.13/ r,
++  /usr/lib/python3.13/** r,
+   /usr/lib/x86_64-linux-gnu/** mr,
+   /lib/x86_64-linux-gnu/** mr,
+   /run/systemd/private rw,
+@@ -78,8 +82,8 @@
+   /sys/fs/cgroup/system.slice/herdr-offline*-03414499dd0d1986.service/ r,
+   /sys/fs/cgroup/system.slice/herdr-offline*-03414499dd0d1986.service/{cgroup.procs,cgroup.events} r,
+   /sys/fs/cgroup/system.slice/herdr-offline*-03414499dd0d1986.service/cgroup.kill w,
+-  /opt/herdr/releases/p0-5035d92-test/python/ r,
+-  /opt/herdr/releases/p0-5035d92-test/python/** mr,
+-  /opt/herdr/releases/p0-5035d92-test/hermes/ r,
+-  /opt/herdr/releases/p0-5035d92-test/hermes/** mr,
++  /opt/herdr-h1-worker01-outer-9300bde6/python/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/python/** mr,
++  /opt/herdr-h1-worker01-outer-9300bde6/hermes/ r,
++  /opt/herdr-h1-worker01-outer-9300bde6/hermes/** mr,
+ }
+--- a/units/herdr-offline-03414499dd0d1986.service
++++ b/units/herdr-offline-03414499dd0d1986.service
+@@ -18,4 +18,4 @@
+ StandardInput=null
+ StandardOutput=null
+ StandardError=null
+-ExecStart=/usr/bin/python3.14 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.case_anchor import main; main()'
++ExecStart=/usr/bin/python3.13 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.case_anchor import main; main()'
+--- a/units/herdr-offline-cleanup-03414499dd0d1986.service
++++ b/units/herdr-offline-cleanup-03414499dd0d1986.service
+@@ -24,4 +24,4 @@
+ ProtectHome=read-only
+ ReadWritePaths=/var/lib/herdr-offline-03414499dd0d1986 /var/lib/herdr-offline-observer-03414499dd0d1986/contexts /etc/herdr/offline-03414499dd0d1986 /run/systemd/system -/sys/fs/cgroup/system.slice/herdr-offline-03414499dd0d1986.service -/sys/fs/cgroup/system.slice/herdr-offline-root-03414499dd0d1986.service -/sys/fs/cgroup/system.slice/herdr-offline-child-03414499dd0d1986.service
+ SystemCallArchitectures=native
+-ExecStart=/usr/bin/python3.14 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.driver import main; main(["--cleanup"])'
++ExecStart=/usr/bin/python3.13 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.driver import main; main(["--cleanup"])'
+--- a/units/herdr-offline-expire-03414499dd0d1986.service
++++ b/units/herdr-offline-expire-03414499dd0d1986.service
+@@ -18,4 +18,4 @@
+ ProtectHome=read-only
+ ProtectSystem=strict
+ ReadWritePaths=/var/lib/herdr-offline-03414499dd0d1986 /var/lib/herdr-offline-observer-03414499dd0d1986/contexts /sys/kernel/security/apparmor /sys/fs/cgroup/system.slice
+-ExecStart=/usr/bin/python3.14 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.outer_lifecycle import main; main()'
++ExecStart=/usr/bin/python3.13 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.outer_lifecycle import main; main()'
+--- a/units/herdr-offline-host-03414499dd0d1986.service
++++ b/units/herdr-offline-host-03414499dd0d1986.service
+@@ -6,7 +6,7 @@
+ User=1001
+ Group=1001
+ AppArmorProfile=herdr-offline-controller-03414499dd0d1986
+-ExecStart=/opt/herdr/releases/p0-5035d92-test/python/bin/python3.11 -I -B /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/agent-stack/bin/agent-herdr-host-entrypoint agent-stack/bin/offline-case-host-entry
++ExecStart=/opt/herdr-h1-worker01-outer-9300bde6/python/bin/python3.14 -I -B /opt/herdr-h1-worker01-outer-9300bde6/code/agent-stack/bin/agent-herdr-host-entrypoint agent-stack/bin/offline-case-host-entry
+ RuntimeMaxSec=1800
+ TimeoutStopSec=30
+ Restart=no
+--- a/units/herdr-offline-operator-03414499dd0d1986.service
++++ b/units/herdr-offline-operator-03414499dd0d1986.service
+@@ -24,4 +24,4 @@
+ ProtectHome=read-only
+ ReadWritePaths=/var/lib/herdr-offline-03414499dd0d1986 /var/lib/herdr-offline-observer-03414499dd0d1986/contexts /etc/herdr/offline-03414499dd0d1986 /run/systemd/system -/sys/fs/cgroup/system.slice/herdr-offline-03414499dd0d1986.service -/sys/fs/cgroup/system.slice/herdr-offline-root-03414499dd0d1986.service -/sys/fs/cgroup/system.slice/herdr-offline-child-03414499dd0d1986.service
+ SystemCallArchitectures=native
+-ExecStart=/usr/bin/python3.14 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.driver import main; main(["--execute"])'
++ExecStart=/usr/bin/python3.13 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.driver import main; main(["--execute"])'

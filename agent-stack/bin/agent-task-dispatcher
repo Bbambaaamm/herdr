@@ -26,6 +26,7 @@ PENDING = ROOT / "pending"
 RUNNING = ROOT / "running"
 LOG = HOME / ".local/state/agent-stack/task-dispatch.log"
 DISPATCH_LOCK = ROOT / "dispatcher.lock"
+WORKER01_H1_TASK = "h1-worker01-03414499dd0d1986968b2393d44275d0"
 
 # The worker cannot acknowledge until its immutable host wrapper has finished.
 # Keep a separate bounded handshake allowance after that shared startup budget.
@@ -104,13 +105,19 @@ def worker_running() -> bool:
             os.close(fd)
         os.close(directory)
 
+def local_task_address(path: Path, task: dict) -> bool:
+    task_id = task.get("id")
+    return (isinstance(task_id, str) and bool(task_id) and task_id not in (".", "..", WORKER01_H1_TASK)
+            and path.parent == PENDING and path.name == task_id + ".json")
+
+
 def due_tasks() -> list[Path]:
     current = datetime.now(timezone.utc)
     due: list[tuple[int, datetime, Path]] = []
     for path in sorted(PENDING.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if terminal_unknown_hold(data):
+            if not local_task_address(path, data) or terminal_unknown_hold(data):
                 continue
             when = parse_time(data.get("not_before"))
             priority = int(data.get("priority", 50))
@@ -235,6 +242,9 @@ def _launch_with_epoch(path: Path) -> int:
     if capacity:
         log(f"withhold Herdr dispatch: {capacity}")
         return 0
+    if not local_task_address(path, task):
+        log("refuse local dispatch: reserved or mismatched task address")
+        return 1
     task_id = str(task["id"])
     running = RUNNING / f"{task_id}.json"
     if running.exists():

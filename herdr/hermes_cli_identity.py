@@ -28,12 +28,19 @@ def _session(value):
             and all(ord(char) >= 32 and ord(char) != 127 for char in value))
 
 
-@dataclass(eq=False, frozen=True)
+@dataclass(eq=False)
 class _Turn:
     binding: object
     cli: object
     agent: object
     session: str
+    sdk_turn_id: object = _MISSING
+
+
+@dataclass(frozen=True)
+class _ToolContext:
+    turn: _Turn
+    sdk_turn_id: str | None
 
 
 class CLIInvocationBinding:
@@ -114,31 +121,50 @@ class CLIInvocationBinding:
                   "cli_binding_tool_outside_turn")
             self._validate(turn)
             _need(task_id == turn.session, "cli_binding_task_mismatch")
+            sdk_turn_id = getattr(agent, "_current_turn_id", None)
+            _need(sdk_turn_id is None or _session(sdk_turn_id),
+                  "cli_binding_turn_mismatch")
+            if turn.sdk_turn_id is _MISSING:
+                turn.sdk_turn_id = sdk_turn_id
+            _need(turn.sdk_turn_id == sdk_turn_id, "cli_binding_turn_changed")
             previous = self._tool.get()
-            _need(previous is None or previous is turn, "cli_binding_cross_turn")
-            return self._tool.set(turn)
+            _need(previous is None or (previous.turn is turn
+                  and previous.sdk_turn_id == sdk_turn_id), "cli_binding_cross_turn")
+            return self._tool.set(_ToolContext(turn, sdk_turn_id))
 
     def end_tool(self, token):
         self._tool.reset(token)
 
+    def _bound_tool(self):
+        context = self._tool.get()
+        _need(context is not None, "cli_binding_tool_context_missing")
+        self._validate(context.turn)
+        _need(getattr(context.turn.agent, "_current_turn_id", None)
+              == context.sdk_turn_id, "cli_binding_turn_changed")
+        return context
+
     def caller_task_id(self, task_id):
         with self._lock:
-            turn = self._tool.get()
-            _need(turn is not None, "cli_binding_tool_context_missing")
-            self._validate(turn)
-            _need(task_id is None or task_id == turn.session,
+            context = self._bound_tool()
+            _need(task_id is None or task_id == context.turn.session,
                   "cli_binding_task_mismatch")
             return self._identity.task_id
+
+    def caller_turn_id(self, turn_id):
+        """Require the connector turn to match the captured SDK tool turn."""
+        with self._lock:
+            context = self._bound_tool()
+            _need(_session(context.sdk_turn_id) and type(turn_id) is str
+                  and turn_id == context.sdk_turn_id, "cli_binding_turn_mismatch")
+            return context.sdk_turn_id
 
     def path_task_id(self, host_task_id):
         # Signed authority stays the Herdr task; SDK cwd is keyed by its raw
         # session ID. Resolve that namespace only inside this exact live tool.
         with self._lock:
-            turn = self._tool.get()
-            _need(turn is not None, "cli_binding_tool_context_missing")
-            self._validate(turn)
+            context = self._bound_tool()
             _need(host_task_id == self._identity.task_id, "cli_binding_task_mismatch")
-            return turn.session
+            return context.turn.session
 
     def close(self):
         with self._lock:
