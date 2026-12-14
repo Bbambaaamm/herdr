@@ -21,7 +21,7 @@ CONSUMER = "github:Bbambaaamm/herdr"
 BRIDGE = "agent-stack/bin/offline-case-host-entry"
 WORKER = "agent-stack/bin/agent-task-worker"
 ORIGINAL_WORKER = "bb47d11f7defda6bdfeb9b9ea7948e92e31ce84fac22f3a083d4032e70696c42"
-CLAIM_WORKER = "56a0540eae05d579c64751be9efabb0ba93c135ca84732719b6ea7b292909300"
+CLAIM_WORKER = "c39141c3d23118e5bd77a37331781bc98530e9e71b52f0d12376924f98f94f90"
 TASK = "h1-worker01-03414499dd0d1986968b2393d44275d0"
 ENROLLMENT = Path("/etc/herdr/h1-worker01-enrollment.json")
 ORIGINAL_BRIDGE = "72ce972510bed9b9b7d50c40288921d2573226d05c4500080b55f0f517d489a9"
@@ -55,97 +55,6 @@ def require_outer_composition(files, original, effective):
 
 
 MARKER = ".h1-worker01-03414499-claim"
-TASK_ROOT = Path("/home/agentops/.local/state/agent-stack/tasks")
-
-
-def handoff_worker_claim(root, path, task, challenge, allocate, persist):
-    """Called under the real worker loop lock, before pane or model routing."""
-    from . import host_configuration as host
-
-    require(os.uname().nodename.split(".")[0] == "herdr-worker-01" and os.geteuid() == 1001,
-            "H1 claim requires Worker01 service identity")
-    require(path == root / "running" / (TASK + ".json") and task["id"] == TASK
-            and task.get("repo") == "Bbambaaamm/herdr" and not task.get("parent_task_id"),
-            "wrong H1 canonical root task")
-    from .canonical_case_claim import claimed_root_identity
-    from .policy_launch import process_start_ticks
-    ack = task.get("dispatch_admission")
-    require(isinstance(challenge, str) and ack == {"nonce": challenge, "pid": os.getpid(),
-            "start_ticks": process_start_ticks(os.getpid()), "parent_pid": os.getppid()},
-            "original dispatcher challenge required")
-    enrollment = host._read_configuration(ENROLLMENT)
-    # Only the dispatcher's transport challenge/receipt and timestamp can change
-    # after review of the pending task and before its first worker entry.
-    projection = {k: v for k, v in task.items() if k not in
-                  ("dispatch_admission", "dispatch_admission_nonce", "dispatch_admission_parent_pid",
-                   "dispatch_claimed_at")}
-    require(enrollment == {"purpose": PURPOSE, "task_id": TASK, "publication": RECORD_HASH,
-                           "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                           "task_sha256": hashlib.sha256(canonical_json_bytes(projection)).hexdigest()},
-            "protected H1 enrollment differs; reconcile existing handoff")
-    require(task.get("max_attempts") == 1 and not any(task.get(k) for k in
-            ("run_token", "execution_session", "ownership_epoch", "fencing_token", "attempt_state")),
-            "H1 requires a fresh attempt")
-    # Spend before allocation. An interrupted or replayed handoff stays held,
-    # even when the dispatcher presents the original pending bytes again.
-    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fd = os.open(MARKER, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
-                     os.O_NOFOLLOW, 0o600, dir_fd=directory)
-        with os.fdopen(fd, "wb") as stream:
-            os.fsync(fd)
-            os.fsync(directory)
-            allocate(task)
-            require(task["ownership_epoch"] == {"version": 1, "run_token": task["run_token"],
-                    "fencing_token": task["fencing_token"]}, "missing canonical ownership epoch")
-            persist(path, task)
-            receipt = {"enrollment_sha256": hashlib.sha256(canonical_json_bytes(enrollment)).hexdigest(),
-                       "identity": claimed_root_identity(task).to_json(), "dispatch_admission": ack}
-            stream.write(canonical_json_bytes(receipt))
-            stream.flush()
-            os.fchmod(fd, 0o400)
-            os.fsync(fd)
-    finally:
-        os.close(directory)
-    return 0
-
-
-def verify_claim_receipt(root, identity):
-    from . import host_configuration as host
-    from offline_case.case import parse, pinned_bytes
-    import stat
-
-    require(Path(root) == TASK_ROOT, "original worker task store required")
-    marker = TASK_ROOT / MARKER
-    for parent in marker.parents:
-        info = parent.lstat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, 1001)
-                and not info.st_mode & 0o022, "untrusted claim ancestry")
-    before = marker.lstat()
-    require(stat.S_ISREG(before.st_mode) and before.st_uid == 1001
-            and stat.S_IMODE(before.st_mode) == 0o400, "incomplete worker claim")
-    raw = pinned_bytes(marker, maximum=4096)
-    after = marker.lstat()
-    require((before.st_ino, before.st_dev, before.st_ctime_ns) ==
-            (after.st_ino, after.st_dev, after.st_ctime_ns),
-            "claim changed during observation")
-    receipt = parse(raw, 4096)
-    enrollment = host._read_configuration(ENROLLMENT)
-    validate_claim_receipt(receipt, enrollment, identity)
-    return hashlib.sha256(raw).hexdigest()
-
-
-def validate_claim_receipt(receipt, enrollment, identity):
-    ack = receipt.get("dispatch_admission")
-    require(enrollment.get("purpose") == PURPOSE and enrollment.get("task_id") == TASK
-            and enrollment.get("publication") == RECORD_HASH
-            and enrollment.get("boot_id") == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            and isinstance(ack, dict) and set(ack) == {"nonce", "pid", "start_ticks", "parent_pid"}
-            and all(type(ack[k]) is int and ack[k] > 0 for k in ("pid", "start_ticks", "parent_pid"))
-            and isinstance(ack["nonce"], str) and len(ack["nonce"]) == 32
-            and receipt == {"dispatch_admission": ack, "identity": identity,
-                "enrollment_sha256": hashlib.sha256(canonical_json_bytes(enrollment)).hexdigest()},
-            "H1 claim differs from enrollment or original grant")
 
 
 def operator_request():

@@ -133,8 +133,8 @@ def test_code_only_composition_cannot_substitute_sdk_or_other_code():
         outer.require_outer_composition(files, old, {"trees": dict(old["trees"], hermes={"manifest_sha256": "e"*64})})
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
-def test_actual_worker_claim_before_delivery_and_replay(tmp_path, monkeypatch, interrupt):
+@pytest.mark.parametrize("legacy_challenge", [False, True])
+def test_legacy_worker_cannot_allocate_h1(tmp_path, monkeypatch, legacy_challenge):
     import importlib.util
     from importlib.machinery import SourceFileLoader
     import json
@@ -160,34 +160,13 @@ def test_actual_worker_claim_before_delivery_and_replay(tmp_path, monkeypatch, i
                   "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                   "task_sha256": hashlib.sha256(canonical_json_bytes(original)).hexdigest()}
     monkeypatch.setattr(host_configuration, "_read_configuration", lambda p: enrollment if p == outer.ENROLLMENT else None)
-    with pytest.raises(SecurityError, match="dispatcher challenge"):
-        worker._main_with_epoch(path)
-    assert not (tmp_path / outer.MARKER).exists()
-    def stage():
+    from herdr.evidence import EvidenceError
+    if legacy_challenge:
         worker.write_json(path, dict(original, dispatch_admission_nonce="a"*32,
                                      dispatch_admission_parent_pid=outer.os.getppid()))
-    stage()
-    if interrupt:
-        def crash(_task):
-            raise InterruptedError
-        monkeypatch.setattr(worker, "prepare_attempt", crash)
-        with pytest.raises(InterruptedError):
-            worker._main_with_epoch(path)
-    else:
-        assert worker._main_with_epoch(path) == 0
-        claimed = json.loads(path.read_bytes())
-        receipt = json.loads((tmp_path / outer.MARKER).read_bytes())
-        identity = worker._claimed_root_identity(claimed).to_json()
-        outer.validate_claim_receipt(receipt, enrollment, identity)
-        with pytest.raises(SecurityError):
-            outer.validate_claim_receipt(receipt, enrollment, dict(identity, run_token="other"))
-        with pytest.raises(SecurityError):
-            outer.validate_claim_receipt(receipt, dict(enrollment, task_sha256="b"*64), identity)
-        assert claimed["ownership_epoch"] == {"version": 1, "fencing_token": 1, "run_token": claimed["run_token"]}
-        with pytest.raises(SecurityError):
-            worker._main_with_epoch(path)
-        assert json.loads(path.read_bytes()) == claimed
-    # Even loss/restoration of the pre-claim task cannot spend twice.
-    stage()
-    with pytest.raises(FileExistsError):
+    before = path.read_bytes()
+    monkeypatch.setattr(worker, "prepare_attempt", lambda *_: pytest.fail("second allocator"))
+    with pytest.raises(EvidenceError, match="central dispatch"):
         worker._main_with_epoch(path)
+    assert path.read_bytes() == before
+    assert not (tmp_path / outer.MARKER).exists()
