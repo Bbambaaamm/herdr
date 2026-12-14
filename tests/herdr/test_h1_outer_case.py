@@ -170,3 +170,36 @@ def test_legacy_worker_cannot_allocate_h1(tmp_path, monkeypatch, legacy_challeng
         worker._main_with_epoch(path)
     assert path.read_bytes() == before
     assert not (tmp_path / outer.MARKER).exists()
+
+
+def test_compose_uses_pinned_remote_bridge_once(tmp_path, monkeypatch):
+    import json
+    import runpy
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[2]
+    compose = runpy.run_path(str(repo / "scripts/compose-h1-worker01-outer.py"))["compose"]
+    real_run = subprocess.run
+    rendered = []
+
+    def isolated_render(args, **kwargs):
+        # Only the privileged-policy dependent render is outside this test.
+        if args[:4] == [sys.executable, "-I", "-B", "-c"]:
+            rendered.append(args[-1])
+            return subprocess.CompletedProcess(args, 0)
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", isolated_render)
+    output = tmp_path / "source"
+    policy = tmp_path / "unavailable-policy"
+    digest = compose(output, policy)
+    assert rendered == [str(policy)]
+    raw = (output / "integration-manifest.json").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == digest
+    from herdr.h1_issuer import EXECUTOR
+    assert json.loads(raw)["executor"] == EXECUTOR
+    monkeypatch.setattr(outer, "OUTER_BRIDGE", "0" * 64)
+    with pytest.raises(ValueError, match="reviewed H1 bridge changed"):
+        compose(tmp_path / "rejected", policy)
+    assert not (tmp_path / "rejected/integration-manifest.json").exists()

@@ -16,7 +16,7 @@ PATCHES = REPO / "integrations/hermes-patches"
 
 
 def compose(output, policy):
-    from herdr.h1_outer_case import OUTER_BRIDGE
+    from herdr.h1_outer_case import BRIDGE, OUTER_BRIDGE
     from herdr.h1_issuer import EXECUTOR
 
     output.mkdir(mode=0o700, parents=False, exist_ok=False)
@@ -46,16 +46,8 @@ for name, data in source_runtime_outputs(p).items():
     (Path(sys.argv[1])/name).write_bytes(data)
 """
     subprocess.run([sys.executable, "-I", "-B", "-c", code, str(output), str(REPO), str(policy)], check=True)
-    # The patch to the production core contains its immutable bridge inventory.
-    import tempfile
-    bridge_rel = Path("agent-stack/bin/offline-case-host-entry")
-    with tempfile.TemporaryDirectory() as tmp:
-        target = Path(tmp) / bridge_rel
-        target.parent.mkdir(parents=True)
-        shutil.copyfile(REPO / bridge_rel, target)
-        subprocess.run(["git", "apply", "--include=" + bridge_rel.as_posix(),
-                        str(PATCHES / "h1-gateway-launcher.patch.txt")], cwd=tmp, check=True)
-        raw = target.read_bytes()
+    # The reviewed remote bridge is already present in the candidate.
+    raw = (REPO / BRIDGE).read_bytes()
     if hashlib.sha256(raw).hexdigest() != OUTER_BRIDGE:
         raise ValueError("reviewed H1 bridge changed")
     table = next(ast.literal_eval(n.value) for n in ast.parse(raw).body if isinstance(n, ast.Assign)
