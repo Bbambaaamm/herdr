@@ -232,13 +232,18 @@ def test_compose_uses_pinned_remote_bridge_once(tmp_path, monkeypatch):
     assert not (tmp_path / "rejected/integration-manifest.json").exists()
 
 
-@pytest.mark.parametrize("feature", [None, b"no", b"yes\n"])
-def test_worker_requires_unix_mediation(tmp_path, monkeypatch, feature):
-    path = tmp_path / "af_unix"
-    if feature is not None:
-        path.write_bytes(feature)
-    monkeypatch.setattr(outer, "Path", lambda _: path)
-    if feature == b"yes\n":
+@pytest.mark.parametrize("legacy,v9,allowed", [
+    (None, None, False), (b"no", None, False), (None, b"no", False),
+    (b"yes", None, True), (None, b"yes\n", True), (b"yes", b"yes", True),
+    (b"no", b"yes", False), (b"yes", b"no", False), (None, b"yes extra", False),
+])
+def test_worker_requires_unix_mediation(tmp_path, monkeypatch, legacy, v9, allowed):
+    for interface, value in (("network", legacy), ("network_v9", v9), ("network_v8", b"yes")):
+        if value is not None:
+            (tmp_path / interface).mkdir()
+            (tmp_path / interface / "af_unix").write_bytes(value)
+    monkeypatch.setattr(outer, "Path", lambda _: tmp_path)
+    if allowed:
         outer.require_socket_mediation()
     else:
         with pytest.raises(SecurityError):

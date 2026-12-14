@@ -25,7 +25,7 @@ CLAIM_WORKER = "c39141c3d23118e5bd77a37331781bc98530e9e71b52f0d12376924f98f94f90
 TASK = "h1-worker01-03414499dd0d1986968b2393d44275d0"
 ENROLLMENT = Path("/etc/herdr/h1-worker01-enrollment.json")
 ORIGINAL_BRIDGE = "72ce972510bed9b9b7d50c40288921d2573226d05c4500080b55f0f517d489a9"
-OUTER_BRIDGE = "8534ca5ee49a01e7b7e97856149f829503b03553269dc1c40f744d44796da074"
+OUTER_BRIDGE = "ef0606379b6578d1ffb49a1fbfb13804e933ef141d5cf381dadae2deedff43f4"
 
 
 DEBIAN13_FILES = {
@@ -78,8 +78,17 @@ MARKER = ".h1-worker01-03414499-claim"
 
 def require_socket_mediation():
     """Never accept conversion of peer-specific rules to a generic network grant."""
-    path = Path("/sys/kernel/security/apparmor/features/network/af_unix")
-    require(path.is_file() and path.read_bytes().strip() == b"yes",
+    root = Path("/sys/kernel/security/apparmor/features")
+    # Debian exposes the v9 ABI directly. Reject contradictory feature reports.
+    found = False
+    for interface in ("network_v9", "network"):
+        try:
+            value = (root / interface / "af_unix").read_bytes()
+        except FileNotFoundError:
+            continue
+        require(value in (b"yes", b"yes\n"), "invalid AppArmor AF_UNIX feature")
+        found = True
+    require(found,
             "Worker01 requires AppArmor AF_UNIX mediation")
 
 
