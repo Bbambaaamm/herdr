@@ -25,13 +25,13 @@ CLAIM_WORKER = "c39141c3d23118e5bd77a37331781bc98530e9e71b52f0d12376924f98f94f90
 TASK = "h1-worker01-03414499dd0d1986968b2393d44275d0"
 ENROLLMENT = Path("/etc/herdr/h1-worker01-enrollment.json")
 ORIGINAL_BRIDGE = "72ce972510bed9b9b7d50c40288921d2573226d05c4500080b55f0f517d489a9"
-OUTER_BRIDGE = "2d7b61712c83d5b8e9d265c3f044a401adf4ad69095efa87a6a57cad1fcb16c1"
+OUTER_BRIDGE = "8534ca5ee49a01e7b7e97856149f829503b03553269dc1c40f744d44796da074"
 
 
 DEBIAN13_FILES = {
     "herdr/credential_isolation.py": (
         "b7deea6ef8023fca3aad0c00a2d82582f559c8753bfc66629dd091117b7c83c9",
-        "206f05d27846ee2f9f5fdb7d24cacfbfe481bbde05af31aefd00ac0b98ad77a7",
+        "6aa9a8a39b1d2d131a754a9d6495eda5e7fc8d0c2769c863db14f9489afb350e",
     ),
     "herdr/metadata_provider.py": (
         "13c2bf2676cf69faf578b77af881bb7088a850683899d632dd4da2ca4d1b4e42",
@@ -39,7 +39,7 @@ DEBIAN13_FILES = {
     ),
     "herdr/case_roster.py": (
         "3f74d168da13644aa71cf80e39ad9d352add2fd753e4e41075b52d6ee18dfbb3",
-        "9d46e933be9a2a54676b467eb7a0bef3ca709ef9ae9dcecf43fdc26b63cecc12",
+        "68016e0f592d7ea702323ae7f5497fa92012ea833f41afb1420e487eaf08c5f0",
     ),
 }
 

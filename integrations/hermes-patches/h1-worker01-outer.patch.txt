@@ -5,7 +5,7 @@
  PREP_LABEL = "herdr-offline-prep-" + SUFFIX
  WORKER_LABEL = "herdr189-reference-lifetime"
 -WORKER_SOURCE = "42c8d021a856eb5e9c59b9f335695f296ea17b91eb3a04044ca6ef0e7bdf6d62"
-+WORKER_SOURCE = "fd54b9bbecb7ad56fe0f3e3d7966948aa6477a15946c44d2d709631f7edf74e4"
++WORKER_SOURCE = "40175b4fc8590463ff3c6cfe2e602ab9c675f035a19a6a9c18e246ba28bd38fa"
  MAX_BYTES = 1048576
 
 
@@ -16,7 +16,7 @@
  PREP_LABEL = "herdr-offline-prep-" + SUFFIX
  WORKER_LABEL = "herdr189-reference-lifetime"
 -WORKER_SOURCE = "42c8d021a856eb5e9c59b9f335695f296ea17b91eb3a04044ca6ef0e7bdf6d62"
-+WORKER_SOURCE = "fd54b9bbecb7ad56fe0f3e3d7966948aa6477a15946c44d2d709631f7edf74e4"
++WORKER_SOURCE = "40175b4fc8590463ff3c6cfe2e602ab9c675f035a19a6a9c18e246ba28bd38fa"
  MAX_BYTES = 1048576
 
 
@@ -86,8 +86,8 @@
 -PROFILE_SOURCE = "42c8d021a856eb5e9c59b9f335695f296ea17b91eb3a04044ca6ef0e7bdf6d62"
 -OBSERVER_SOURCE = "2603d4702b54ff4c594565a52b3e149a16ed36a0b91bcc98d16425629d70ae42"
 -PREP_SOURCE = "13afa1e6cb520262772832ae2de33381638bde7cc5f612f3359e907d4daa90ea"
-+PROFILE_SOURCE = "fd54b9bbecb7ad56fe0f3e3d7966948aa6477a15946c44d2d709631f7edf74e4"
-+OBSERVER_SOURCE = "67ea2ae4fde14261667f82fa86c4788f7445c65dea9dececad9455e0799fb4a4"
++PROFILE_SOURCE = "40175b4fc8590463ff3c6cfe2e602ab9c675f035a19a6a9c18e246ba28bd38fa"
++OBSERVER_SOURCE = "fd99d98b3d2280b2ef0c8a8a25022264d2723dfa1d14fc2a9c6ba4b38b9cc5c9"
 +PREP_SOURCE = "10ea4fc60f5f62edc769a5068f9bb0aabad507ed7c047b312f438a939dcea631"
  INSTALL_ROOT = "/opt/agent-platform/herdr-offline-03414499dd0d1986"
  COMPOSED_CORE = INSTALL_ROOT + "/composed-core"
@@ -340,12 +340,14 @@
      return ("[Unit]\nDescription=Finite offline root " + ("cleanup" if cleanup else "operator") +
          "\nRequires=herdr-offline-cleanup-03414499dd0d1986.timer\nAfter=herdr-offline-cleanup-03414499dd0d1986.timer"
          "\n[Service]\nType=oneshot\nUser=root\nGroup=root\nAppArmorProfile=" + OPERATOR_PROFILE +
-@@ -100,11 +100,11 @@
+@@ -99,12 +99,12 @@
+                 all(c.isalnum() or c in "/_.:-" for c in str(source)), "exact operator runtime root required")
          roots += ["  " + str(source) + "/ r,", "  " + str(source) + "/** mr,"]
      prefix = "/opt/agent-platform/herdr-offline-03414499dd0d1986"
-     lines = ["#include <tunables/global>", "profile " + OPERATOR_PROFILE + " flags=(attach_disconnected) {",
+-    lines = ["#include <tunables/global>", "profile " + OPERATOR_PROFILE + " flags=(attach_disconnected) {",
 -        "  #include <abstractions/base>", "  capability sys_ptrace,", "  capability dac_read_search,", "  capability chown,",
-+        "  #include <abstractions/base>", "  /var/lib/herdr-h1-worker01/received.json r,", "  /opt/herdr-h1-worker01-deb13-9300bde6/code/ r,", "  /opt/herdr-h1-worker01-deb13-9300bde6/code/** r,", "  /opt/herdr-h1-worker01-deb13-9300bde6/publication.json r,", "  /opt/herdr-h1-worker01-9300bde6/publication.json r,", "  capability sys_ptrace,", "  capability dac_read_search,", "  capability chown,",
++    lines = ["abi <abi/5.0>,", "include <tunables/global>", "profile " + OPERATOR_PROFILE + " flags=(attach_disconnected) {",
++        "  include <abstractions/base>", "  /var/lib/herdr-h1-worker01/received.json r,", "  /opt/herdr-h1-worker01-deb13-9300bde6/code/ r,", "  /opt/herdr-h1-worker01-deb13-9300bde6/code/** r,", "  /opt/herdr-h1-worker01-deb13-9300bde6/publication.json r,", "  /opt/herdr-h1-worker01-9300bde6/publication.json r,", "  capability sys_ptrace,", "  capability dac_read_search,", "  capability chown,",
          "  network unix stream,", "  deny capability sys_admin,", "  deny mount,", "  deny userns,",
          "  ptrace (read) peer=**,",
 -        "  deny change_profile,", "  /usr/bin/python3.14 rix,", "  /usr/bin/systemctl rix,\n  /usr/bin/systemd-run rix,",
@@ -399,7 +401,7 @@
  PREP_LABEL = "herdr-offline-prep-" + SUFFIX
  WORKER_LABEL = "herdr189-reference-lifetime"
 -WORKER_SOURCE = "42c8d021a856eb5e9c59b9f335695f296ea17b91eb3a04044ca6ef0e7bdf6d62"
-+WORKER_SOURCE = "fd54b9bbecb7ad56fe0f3e3d7966948aa6477a15946c44d2d709631f7edf74e4"
++WORKER_SOURCE = "40175b4fc8590463ff3c6cfe2e602ab9c675f035a19a6a9c18e246ba28bd38fa"
  MAX_BYTES = 1048576
 
 
@@ -410,7 +412,7 @@
  # Exact reviewed source is also pinned in the prospective case inventory.
  # A root-published record for another same-name policy cannot widen it.
 -WORKER_PROFILE_SOURCE_SHA256 = "42c8d021a856eb5e9c59b9f335695f296ea17b91eb3a04044ca6ef0e7bdf6d62"
-+WORKER_PROFILE_SOURCE_SHA256 = "fd54b9bbecb7ad56fe0f3e3d7966948aa6477a15946c44d2d709631f7edf74e4"
++WORKER_PROFILE_SOURCE_SHA256 = "40175b4fc8590463ff3c6cfe2e602ab9c675f035a19a6a9c18e246ba28bd38fa"
  CONFINEMENT_APPROVAL = Path("/etc/herdr/worker-confinement.json")
  CONFINEMENT_SOURCE = Path("/etc/herdr/worker-profile.apparmor")
  KERNEL_PROFILES = Path("/sys/kernel/security/apparmor/policy/profiles")
@@ -526,16 +528,19 @@
    /proc/[0-9]*/root/home/agentops/.hermes/hermes-agent/** r,
 -  /proc/[0-9]*/root/home/agentops/.local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu/** r,
 +  /proc/[0-9]*/root/usr/local/bin/python3.14 r,
-+  /proc/[0-9]*/root/usr/local/lib/** r,
++  /proc/[0-9]*/root/usr/local/lib/{libpython3.so,libpython3.14.so.1.0,python3.14/**} r,
    /proc/[0-9]*/root/run/herdr-bootstrap/** r,
    /proc/[0-9]*/root/run/herdr/policy-code/** r,
    /proc/[0-9]*/root/run/herdr-policy/grant.bundle.json r,
 --- a/overlays/operator-profile.apparmor
 +++ b/overlays/operator-profile.apparmor
-@@ -1,6 +1,11 @@
- #include <tunables/global>
+@@ -1,6 +1,12 @@
+-#include <tunables/global>
++abi <abi/5.0>,
++include <tunables/global>
  profile herdr-offline-operator-03414499dd0d1986 flags=(attach_disconnected) {
-   #include <abstractions/base>
+-  #include <abstractions/base>
++  include <abstractions/base>
 +  /var/lib/herdr-h1-worker01/received.json r,
 +  /opt/herdr-h1-worker01-deb13-9300bde6/code/ r,
 +  /opt/herdr-h1-worker01-deb13-9300bde6/code/** r,
@@ -544,7 +549,7 @@
    capability sys_ptrace,
    capability dac_read_search,
    capability chown,
-@@ -10,11 +15,11 @@
+@@ -10,11 +16,11 @@
    deny userns,
    ptrace (read) peer=**,
    deny change_profile,
@@ -559,7 +564,7 @@
    /usr/lib/x86_64-linux-gnu/** mr,
    /lib/x86_64-linux-gnu/** mr,
    /run/systemd/private rw,
-@@ -32,6 +37,7 @@
+@@ -32,6 +38,7 @@
    /proc/self/attr/current r,
    /proc/self/fd/ r,
    /proc/self/fd/* r,
@@ -567,7 +572,7 @@
    /sys/kernel/security/apparmor/profiles r,
    /sys/kernel/security/apparmor/policy/profiles/ r,
    /sys/kernel/security/apparmor/policy/profiles/*/ r,
-@@ -78,8 +84,8 @@
+@@ -78,8 +85,8 @@
    /sys/fs/cgroup/system.slice/herdr-offline*-03414499dd0d1986.service/ r,
    /sys/fs/cgroup/system.slice/herdr-offline*-03414499dd0d1986.service/{cgroup.procs,cgroup.events} r,
    /sys/fs/cgroup/system.slice/herdr-offline*-03414499dd0d1986.service/cgroup.kill w,
@@ -624,7 +629,7 @@
 -  /home/agentops/.local/share/uv/python/cpython-3.11.16-linux-x86_64-gnu/** rmix,
 +  /usr/local/ r,
 +  /usr/local/bin/python3.14 rix,
-+  /usr/local/lib/** rm,
++  /usr/local/lib/{libpython3.so,libpython3.14.so.1.0,python3.14/**} rm,
    /home/agentops/.local/bin/{herdr,hermes} rix,
    /home/agentops/tmp/hermes-*/workspace/** rwkix,
    /home/agentops/tmp/hermes-*/results/*.result.json rwk,

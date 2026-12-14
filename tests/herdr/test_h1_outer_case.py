@@ -220,6 +220,9 @@ def test_compose_uses_pinned_remote_bridge_once(tmp_path, monkeypatch):
     profile = (output / "overlays/worker-profile.apparmor").read_text()
     assert "/usr/bin/python3.13 rix," in profile and "/usr/local/bin/python3.14 rix," in profile
     assert "peer=(addr=none)" in profile
+    for data in (profile, (output / "overlays/observer-profile.apparmor").read_text()):
+        assert "/usr/local/lib/**" not in data
+        assert "/usr/local/lib/{libpython3.so,libpython3.14.so.1.0,python3.14/**}" in data
     for name in ("overlays/herdr/credential_isolation.py", "observer/case_roster.py",
                  "native/case_roster.py", "offline_case/case.py"):
         assert build["profile_source"] in (output / name).read_text()
