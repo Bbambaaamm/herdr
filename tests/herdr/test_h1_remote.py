@@ -257,3 +257,57 @@ def test_exit_bound_to_original_authority_and_immutable_report(case):
     done = root / "done" / running.name
     assert not running.exists() and json.loads(done.read_bytes())["attempt_state"] == "settled"
     assert h.reconcile(root, done, approval, write, "status", None) == final
+
+
+def test_central_worker_and_recovery_cannot_refence(case, monkeypatch):
+    root, running, approval, write, row = case
+    snapshot = running.read_bytes()
+    worker = runpy.run_path(str(BIN / "agent-task-worker"))
+    with pytest.raises(EvidenceError, match="already allocated"):
+        worker["prepare_attempt"](json.loads(snapshot))
+    recovery = runpy.run_path(str(BIN / "agent-stack-recovery"))
+    def unexpected(*args):
+        pytest.fail("ordinary recovery touched H1")
+    env = recovery["reconcile_watchdog_blocked_tasks"].__globals__
+    env.update(BLOCKED=running.parent, active_worker_tasks=lambda: set(),
+               ensure_live_task_bridge=unexpected, matching_result=unexpected)
+    recovery["reconcile_watchdog_blocked_tasks"]()
+    recovery["reconcile_verification_pending"]()
+    assert running.read_bytes() == snapshot
+    assert (root / h.MARKER).read_bytes() == h.canonical(row)
+
+
+def test_receipt_disappearance_is_not_a_state_transition(case):
+    root, running, approval, write, row = case
+    h.reconcile(root, running, approval, write, "deliver", lambda *_: accept(root, row))
+    snapshot = running.read_bytes()
+    with pytest.raises(SecurityError, match="disappeared"):
+        h.reconcile(root, running, approval, write, "status",
+                    lambda *_: dict(assignment=row, state="unconfirmed"))
+    assert running.read_bytes() == snapshot
+
+
+def test_dispatcher_explicit_status_uses_original_claim(case, monkeypatch):
+    import sys
+    root, running, approval, write, row = case
+    dispatcher = runpy.run_path(str(BIN / "agent-task-dispatcher"))
+    env = dispatcher["main"].__globals__
+    env.update(ROOT=root, DISPATCH_LOCK=root / "dispatcher.lock")
+    monkeypatch.setattr(sys, "argv", ["agent-task-dispatcher", "--h1-worker01", "status"])
+    monkeypatch.setattr(h, "_read_configuration", lambda path: approval)
+    from types import SimpleNamespace
+    monkeypatch.setattr(h.os, "uname", lambda: SimpleNamespace(nodename="quantlab-staging-01"))
+    actual = runpy.run_path
+    def load_worker(path):
+        result = actual(path)
+        result["ROOT"] = root
+        return result
+    monkeypatch.setattr(h.runpy, "run_path", load_worker)
+    def status(op, original, config):
+        assert op == "status" and original == row
+        return accept(root, row, op)
+    monkeypatch.setattr(h, "remote", status)
+    before = running.read_bytes()
+    assert dispatcher["main"]() == 0
+    assert running.read_bytes() == before
+    assert not list((root / "worker").glob("operational-report-*"))

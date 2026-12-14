@@ -227,6 +227,8 @@ def reconcile(root, running, approval, write, operation, transport):
     require(canonical(json.loads(running.read_bytes())) == canonical(task)
             and canonical(response.get("assignment")) == canonical(row)
             and response["state"] in ("received", "unconfirmed", "unknown", "exited", "retired"), "changed H1 assignment")
+    require(response["state"] != "unconfirmed" or state["state"] in ("allocated", "unconfirmed"),
+            "remote H1 acknowledgement disappeared")
     if response["state"] in ("exited", "retired"):
         verified_exit(row, response["result"], approval["grant_sha256"])
         require(response["result"]["binding"]["authority_sha256"] == approval["authority_sha256"],
@@ -385,12 +387,22 @@ def serve():
             _read_configuration(OUTER / "publication.json")["trees"]["code"]["manifest_sha256"],
             "unexpected receiver manifest")
     code.freeze(None, ()).close()
+    require(Path(__file__).resolve(strict=True) == OUTER / "code/herdr/h1_remote.py"
+            and Path(sys.executable).resolve(strict=True).is_relative_to(OUTER / "python"),
+            "receiver must execute the protected publication")
+    package = Path("/opt/agent-platform/herdr-offline-03414499dd0d1986")
+    bridge = runpy.run_path(str(OUTER / "code/agent-stack/bin/offline-case-host-entry"))
+    for name, expected in bridge["EXPECTED_PACKAGE"].items():
+        bridge["checked_bytes"](package / name, expected)
+    sys.path.insert(0, str(package))
+    from offline_case import custody as custody_module
+    require(Path(custody_module.__file__).resolve(strict=True) == package / "offline_case/custody.py",
+            "different H1 custody implementation")
     with socket.socket(fileno=0) as sock:
         require(sock.getsockname() == ADDRESS, "private H1 endpoint required")
         with channel(sock, True, enrollment["peer_sha256"]) as stream:
             request = receive(stream)
-            from offline_case.custody import RootCustody
-            with RootCustody(CUSTODY) as custody:
+            with custody_module.RootCustody(CUSTODY) as custody:
                 response = deliver(EvidenceStore(CUSTODY), request, enrollment)
                 if response["state"] == "received":
                     project(response)

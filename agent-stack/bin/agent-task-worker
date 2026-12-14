@@ -181,6 +181,9 @@ def archive_previous_result(task_id: str, attempt: int) -> None:
 
 def prepare_attempt(task: dict) -> None:
     """Allocate one semantic execution attempt; reconciliation reuses it."""
+    if task.get("id") == "h1-worker01-03414499dd0d1986968b2393d44275d0" and any(
+            key in task for key in ("run_token", "ownership_epoch", "fencing_token", "h1")):
+        raise EvidenceError("H1 epoch already allocated")
     if terminal_unknown_hold(task):
         raise EvidenceError("terminal_unknown_requires_operator_reconciliation")
     if (task.get("attempt_state") == "delivery_uncertain"
