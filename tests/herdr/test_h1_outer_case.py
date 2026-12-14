@@ -95,7 +95,7 @@ def test_external_variant_matches_published_source_and_wires_only_root(tmp_path)
     import subprocess
     repo = Path(__file__).resolve().parents[2]
     source = repo / "tools/offline_case_source/offline_case"
-    for folder in ("offline_case", "units", "overlays"):
+    for folder in ("offline_case", "units", "overlays", "native", "observer"):
         shutil.copytree(source.parent / folder, tmp_path / folder)
     patch = repo / "integrations/hermes-patches/h1-worker01-outer.patch.txt"
     subprocess.run(["git", "apply", "--ignore-space-change", str(patch)], cwd=tmp_path, check=True)
@@ -104,7 +104,7 @@ def test_external_variant_matches_published_source_and_wires_only_root(tmp_path)
     inventory = next(n for n in ast.parse(bridge).body if isinstance(n, ast.Assign)
                      and n.targets[0].id == "EXPECTED_PACKAGE")
     for path, expected in ast.literal_eval(inventory.value).items():
-        source_path = tmp_path / path if path.startswith("offline_case/") else source.parent / path
+        source_path = tmp_path / path if path.startswith(("offline_case/", "native/", "observer/")) else source.parent / path
         assert hashlib.sha256(source_path.read_bytes()).hexdigest() == expected, path
     for name in ("admission", "case", "driver", "native", "publisher", "outer_lifecycle"):
         ast.parse((tmp_path / "offline_case" / (name + ".py")).read_text())
@@ -122,11 +122,20 @@ def test_external_variant_matches_published_source_and_wires_only_root(tmp_path)
 def test_code_only_composition_cannot_substitute_sdk_or_other_code():
     from herdr.runtime_publication import _manifest_sha256
     files = {outer.BRIDGE: outer.ORIGINAL_BRIDGE, outer.WORKER: outer.ORIGINAL_WORKER, "unchanged": "a"*64}
+    files.update({path: pair[0] for path, pair in outer.DEBIAN13_FILES.items()})
+    files["herdr/canonical_case_claim.py"] = "06eb364ad012fb8caa54a2f95eaee33bd996081edcc9d008a0805f0780a86dc4"
+    files["herdr/canonical_case_effects.py"] = "edc1ba35e746e79ac9ff33d8a363c8bcd5d5b2c262eea097078ffd5de7d4c424"
     old = {"trees": {"code": {"manifest_sha256": _manifest_sha256(files)},
                      "hermes": {"manifest_sha256": "b"*64}, "python": {"manifest_sha256": "c"*64}}}
     files.update({outer.BRIDGE: outer.OUTER_BRIDGE, outer.WORKER: outer.CLAIM_WORKER,
                   "herdr/h1_outer_case.py": hashlib.sha256(Path(outer.__file__).read_bytes()).hexdigest()})
+    for name in ("canonical_case_claim.py", "canonical_case_effects.py", "h1_remote.py"):
+        files["herdr/" + name] = hashlib.sha256(Path(outer.__file__).with_name(name).read_bytes()).hexdigest()
+    files.update({path: pair[1] for path, pair in outer.DEBIAN13_FILES.items()})
     outer.require_outer_composition(files, old, old)
+    for path, (previous, _) in outer.DEBIAN13_FILES.items():
+        with pytest.raises(SecurityError):
+            outer.require_outer_composition({**files, path: previous}, old, old)
     with pytest.raises(SecurityError):
         outer.require_outer_composition(dict(files, unchanged="d"*64), old, old)
     with pytest.raises(SecurityError):
@@ -198,8 +207,36 @@ def test_compose_uses_pinned_remote_bridge_once(tmp_path, monkeypatch):
     raw = (output / "integration-manifest.json").read_bytes()
     assert hashlib.sha256(raw).hexdigest() == digest
     from herdr.h1_issuer import EXECUTOR
-    assert json.loads(raw)["executor"] == EXECUTOR
+    build = json.loads(raw)
+    assert build["executor"] == EXECUTOR
+    for name, (_, expected) in outer.DEBIAN13_FILES.items():
+        assert build["files"]["overlays/" + name] == expected
+    for key, name in (("profile", "worker-profile"), ("observer", "observer-profile"),
+                      ("prep", "trusted-preparation")):
+        data = (output / "overlays" / (name + ".apparmor")).read_bytes()
+        assert build[key + "_source"] == hashlib.sha256(data).hexdigest()
+        assert b"libtinfo.so.6.5" in data and b"libtinfo.so.6.6" not in data
+        assert b"abi <abi/5.0>" in data
+    profile = (output / "overlays/worker-profile.apparmor").read_text()
+    assert "/usr/bin/python3.13 rix," in profile and "/usr/local/bin/python3.14 rix," in profile
+    assert "peer=(addr=none)" in profile
+    for name in ("overlays/herdr/credential_isolation.py", "observer/case_roster.py",
+                 "native/case_roster.py", "offline_case/case.py"):
+        assert build["profile_source"] in (output / name).read_text()
     monkeypatch.setattr(outer, "OUTER_BRIDGE", "0" * 64)
     with pytest.raises(ValueError, match="reviewed H1 bridge changed"):
         compose(tmp_path / "rejected", policy)
     assert not (tmp_path / "rejected/integration-manifest.json").exists()
+
+
+@pytest.mark.parametrize("feature", [None, b"no", b"yes\n"])
+def test_worker_requires_unix_mediation(tmp_path, monkeypatch, feature):
+    path = tmp_path / "af_unix"
+    if feature is not None:
+        path.write_bytes(feature)
+    monkeypatch.setattr(outer, "Path", lambda _: path)
+    if feature == b"yes\n":
+        outer.require_socket_mediation()
+    else:
+        with pytest.raises(SecurityError):
+            outer.require_socket_mediation()

@@ -59,6 +59,9 @@ for name, data in source_runtime_outputs(p).items():
     build["executor"] = EXECUTOR
     build["files"] = files
     build["host_source"] = files["overlays/host-profile.apparmor"]
+    build["profile_source"] = files["overlays/worker-profile.apparmor"]
+    build["observer_source"] = files["overlays/observer-profile.apparmor"]
+    build["prep_source"] = files["overlays/trusted-preparation.apparmor"]
     for target, name in build["overlay_targets"].items():
         build["core_files"][target.removeprefix("composed-core/")] = files[name]
     data = json.dumps(build, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")

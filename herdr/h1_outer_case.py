@@ -25,11 +25,27 @@ CLAIM_WORKER = "c39141c3d23118e5bd77a37331781bc98530e9e71b52f0d12376924f98f94f90
 TASK = "h1-worker01-03414499dd0d1986968b2393d44275d0"
 ENROLLMENT = Path("/etc/herdr/h1-worker01-enrollment.json")
 ORIGINAL_BRIDGE = "72ce972510bed9b9b7d50c40288921d2573226d05c4500080b55f0f517d489a9"
-OUTER_BRIDGE = "79eada10c4ce204bef06ade43da8061c96162bab27470499fc269e2964826746"
+OUTER_BRIDGE = "2d7b61712c83d5b8e9d265c3f044a401adf4ad69095efa87a6a57cad1fcb16c1"
+
+
+DEBIAN13_FILES = {
+    "herdr/credential_isolation.py": (
+        "b7deea6ef8023fca3aad0c00a2d82582f559c8753bfc66629dd091117b7c83c9",
+        "206f05d27846ee2f9f5fdb7d24cacfbfe481bbde05af31aefd00ac0b98ad77a7",
+    ),
+    "herdr/metadata_provider.py": (
+        "13c2bf2676cf69faf578b77af881bb7088a850683899d632dd4da2ca4d1b4e42",
+        "4d356907146b236fa3fe004e6cfbe446451df05860681e82aa52efda7c456782",
+    ),
+    "herdr/case_roster.py": (
+        "3f74d168da13644aa71cf80e39ad9d352add2fd753e4e41075b52d6ee18dfbb3",
+        "9d46e933be9a2a54676b467eb7a0bef3ca709ef9ae9dcecf43fdc26b63cecc12",
+    ),
+}
 
 
 def require_outer_composition(files, original, effective):
-    """Allow only the reviewed bridge and this operator module over the accepted code."""
+    """Reconstruct the original manifest using only pinned Worker01 deltas."""
     from .runtime_publication import _manifest_sha256
     require(all(original["trees"][role]["manifest_sha256"] == effective["trees"][role]["manifest_sha256"]
                 for role in ("hermes", "python")), "different Hermes or Python publication")
@@ -38,16 +54,19 @@ def require_outer_composition(files, original, effective):
             baseline.pop("herdr/h1_outer_case.py", None) == hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "reviewed operator module and H1 outer bridge required")
     require(baseline.get(WORKER) == CLAIM_WORKER, "reviewed H1 claim worker required")
-    if "herdr/h1_remote.py" in baseline:
-        for name, old in (
-            ("canonical_case_claim.py", "06eb364ad012fb8caa54a2f95eaee33bd996081edcc9d008a0805f0780a86dc4"),
-            ("canonical_case_effects.py", "edc1ba35e746e79ac9ff33d8a363c8bcd5d5b2c262eea097078ffd5de7d4c424"),
-            ("h1_remote.py", None),
-        ):
-            require(baseline.pop("herdr/" + name) == hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest(),
-                    "remote H1 module mismatch")
-            if old:
-                baseline["herdr/" + name] = old
+    require("herdr/h1_remote.py" in baseline, "remote H1 required")
+    for path, (original_digest, expected) in DEBIAN13_FILES.items():
+        require(baseline.get(path) == expected, "Debian 13 runtime file mismatch")
+        baseline[path] = original_digest
+    for name, old in (
+        ("canonical_case_claim.py", "06eb364ad012fb8caa54a2f95eaee33bd996081edcc9d008a0805f0780a86dc4"),
+        ("canonical_case_effects.py", "edc1ba35e746e79ac9ff33d8a363c8bcd5d5b2c262eea097078ffd5de7d4c424"),
+        ("h1_remote.py", None),
+    ):
+        require(baseline.pop("herdr/" + name) == hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest(),
+                "remote H1 module mismatch")
+        if old:
+            baseline["herdr/" + name] = old
     baseline[WORKER] = ORIGINAL_WORKER
     baseline[BRIDGE] = ORIGINAL_BRIDGE
     require(_manifest_sha256(baseline) == original["trees"]["code"]["manifest_sha256"],
@@ -55,6 +74,13 @@ def require_outer_composition(files, original, effective):
 
 
 MARKER = ".h1-worker01-03414499-claim"
+
+
+def require_socket_mediation():
+    """Never accept conversion of peer-specific rules to a generic network grant."""
+    path = Path("/sys/kernel/security/apparmor/features/network/af_unix")
+    require(path.is_file() and path.read_bytes().strip() == b"yes",
+            "Worker01 requires AppArmor AF_UNIX mediation")
 
 
 def operator_request():
@@ -65,6 +91,7 @@ def operator_request():
     from .bootstrap_self_observation import MODE, measured_confinement
 
     require(os.uname().nodename.split(".")[0] == "herdr-worker-01", "Worker01 required")
+    require_socket_mediation()
     record = validate_publication_record(host._read_configuration(RECORD), expected_version=VERSION)
     require(record["record_sha256"] == RECORD_HASH, "unexpected H1 publication")
     issuer, policy = _policy()
@@ -72,9 +99,9 @@ def operator_request():
     effective = validate_publication_record(host._read_configuration(binding["record_path"]),
                                             expected_version=binding["version"],
                                             expected_approval_sha256=binding["approval_sha256"])
-    require(binding["version"] == "herdr-h1-worker01-remote-9300bde6"
-            and binding["record_path"] == "/opt/herdr-h1-worker01-remote-9300bde6/publication.json"
-            and policy["code"]["source"] == "/opt/herdr-h1-worker01-remote-9300bde6/code"
+    require(binding["version"] == "herdr-h1-worker01-deb13-9300bde6"
+            and binding["record_path"] == "/opt/herdr-h1-worker01-deb13-9300bde6/publication.json"
+            and policy["code"]["source"] == "/opt/herdr-h1-worker01-deb13-9300bde6/code"
             and policy["private_launch"].get("self_observation") == MODE
             and "agent-stack/bin/offline-case-host-entry" in issuer["entrypoints"],
             "issuer must authorize the published H1 controller")
