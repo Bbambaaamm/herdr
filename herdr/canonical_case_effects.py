@@ -61,6 +61,10 @@ class CanonicalHostEffects:
         return _process_read(Path("/proc/sys/kernel/random/boot_id"), 128).decode().strip()
 
     def current_task(self, parts, *, historical):
+        from herdr.h1_outer_case import TASK
+        if parts["identity"].task_id == TASK:
+            from herdr.h1_remote import received_task
+            return received_task(live=not historical)[0]
         if historical:
             from herdr.canonical_case_claim import read_held_task
             return read_held_task(parts["root"], parts["identity"].task_id, parts["identity"].run_token).task

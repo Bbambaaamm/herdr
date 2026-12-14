@@ -25,7 +25,7 @@ CLAIM_WORKER = "06afc1ffb5d6d18ea00bf614107600ae286ee5d266813c75a3c6b96c06cc3d9d
 TASK = "h1-worker01-03414499dd0d1986968b2393d44275d0"
 ENROLLMENT = Path("/etc/herdr/h1-worker01-enrollment.json")
 ORIGINAL_BRIDGE = "72ce972510bed9b9b7d50c40288921d2573226d05c4500080b55f0f517d489a9"
-OUTER_BRIDGE = "c51f07220446cd48b059fdd2034ff55269e49fdb3d37dee94ccdf86b46a968bb"
+OUTER_BRIDGE = "79eada10c4ce204bef06ade43da8061c96162bab27470499fc269e2964826746"
 
 
 def require_outer_composition(files, original, effective):
@@ -38,6 +38,16 @@ def require_outer_composition(files, original, effective):
             baseline.pop("herdr/h1_outer_case.py", None) == hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "reviewed operator module and H1 outer bridge required")
     require(baseline.get(WORKER) == CLAIM_WORKER, "reviewed H1 claim worker required")
+    if "herdr/h1_remote.py" in baseline:
+        for name, old in (
+            ("canonical_case_claim.py", "06eb364ad012fb8caa54a2f95eaee33bd996081edcc9d008a0805f0780a86dc4"),
+            ("canonical_case_effects.py", "edc1ba35e746e79ac9ff33d8a363c8bcd5d5b2c262eea097078ffd5de7d4c424"),
+            ("h1_remote.py", None),
+        ):
+            require(baseline.pop("herdr/" + name) == hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest(),
+                    "remote H1 module mismatch")
+            if old:
+                baseline["herdr/" + name] = old
     baseline[WORKER] = ORIGINAL_WORKER
     baseline[BRIDGE] = ORIGINAL_BRIDGE
     require(_manifest_sha256(baseline) == original["trees"]["code"]["manifest_sha256"],
@@ -153,9 +163,9 @@ def operator_request():
     effective = validate_publication_record(host._read_configuration(binding["record_path"]),
                                             expected_version=binding["version"],
                                             expected_approval_sha256=binding["approval_sha256"])
-    require(binding["version"] == "herdr-h1-worker01-outer-9300bde6"
-            and binding["record_path"] == "/opt/herdr-h1-worker01-outer-9300bde6/publication.json"
-            and policy["code"]["source"] == "/opt/herdr-h1-worker01-outer-9300bde6/code"
+    require(binding["version"] == "herdr-h1-worker01-remote-9300bde6"
+            and binding["record_path"] == "/opt/herdr-h1-worker01-remote-9300bde6/publication.json"
+            and policy["code"]["source"] == "/opt/herdr-h1-worker01-remote-9300bde6/code"
             and policy["private_launch"].get("self_observation") == MODE
             and "agent-stack/bin/offline-case-host-entry" in issuer["entrypoints"],
             "issuer must authorize the published H1 controller")
@@ -170,7 +180,12 @@ def operator_request():
             and all(selector[k] == identity[k] for k in ("task_id", "run_token", "fencing_token"))
             and selector["host_policy_sha256"] == issuer["host_policy_sha256"],
             "protected selector differs from H1 grant")
-    claim_sha = verify_claim_receipt(policy["task_store_root"], identity)
+    from .h1_remote import received_task
+    from .canonical_case_claim import claimed_root_identity
+    task, claim_sha = received_task(live=True)
+    require(claimed_root_identity(task).to_json() == identity
+            and effective["record_sha256"] == host._read_configuration(ENROLLMENT)["artifact"],
+            "grant differs from remote H1 receipt")
     _, source, loaded, program = measured_confinement()
     return {"purpose": PURPOSE, "claim_sha256": claim_sha, "worker_source_sha256": source, "loaded_policy_sha256": loaded,
             "filter_sha256": program, "host": "herdr-worker-01", "original_publication_sha256": RECORD_HASH,

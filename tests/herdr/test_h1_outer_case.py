@@ -99,6 +99,13 @@ def test_external_variant_matches_published_source_and_wires_only_root(tmp_path)
         shutil.copytree(source.parent / folder, tmp_path / folder)
     patch = repo / "integrations/hermes-patches/h1-worker01-outer.patch.txt"
     subprocess.run(["git", "apply", "--ignore-space-change", str(patch)], cwd=tmp_path, check=True)
+    bridge = (repo / outer.BRIDGE).read_bytes()
+    assert hashlib.sha256(bridge).hexdigest() == outer.OUTER_BRIDGE
+    inventory = next(n for n in ast.parse(bridge).body if isinstance(n, ast.Assign)
+                     and n.targets[0].id == "EXPECTED_PACKAGE")
+    for path, expected in ast.literal_eval(inventory.value).items():
+        source_path = tmp_path / path if path.startswith("offline_case/") else source.parent / path
+        assert hashlib.sha256(source_path.read_bytes()).hexdigest() == expected, path
     for name in ("admission", "case", "driver", "native", "publisher", "outer_lifecycle"):
         ast.parse((tmp_path / "offline_case" / (name + ".py")).read_text())
     scope = {}
