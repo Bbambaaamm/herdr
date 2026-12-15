@@ -156,3 +156,113 @@ def test_watchdog_units_start_with_clean_native_loader_environment():
                     key, value = assignment.split("=", 1)
                     environment[key] = value
         require_clean_environment(environment)
+
+
+def _agent_fixture(monkeypatch, ensure):
+    spec = {"name": "majak-codex", "tab": "Codex", "kind": "codex", "args": []}
+    cwd = str(ensure.HOME / "workspaces/majak")
+    agent = dict(name=spec["name"], workspace_id="w1", tab_id="w1:t1",
+                 pane_id="w1:p1", terminal_id="term-original", agent="codex",
+                 cwd=cwd, agent_status="blocked", launch_pending=True)
+    pane = dict(tab_id="w1:t1", pane_id="w1:p1", terminal_id="term-original",
+                cwd=cwd, agent="codex")
+    monkeypatch.setattr(ensure, "list_tabs", lambda: [
+        dict(workspace_id="w1", tab_id="w1:t1", label="Codex")])
+    monkeypatch.setattr(ensure, "list_agents", lambda: [agent])
+    monkeypatch.setattr(ensure, "list_panes", lambda _: [pane])
+    monkeypatch.setattr(ensure, "log", lambda _: None)
+    return spec, cwd, agent, pane
+
+
+def test_blocked_original_without_readiness_is_preserved(monkeypatch):
+    ensure = load_module()
+    spec, cwd, agent, pane = _agent_fixture(monkeypatch, ensure)
+    monkeypatch.setattr(ensure, "run", lambda *a, **k: __import__("pytest").fail("duplicate start"))
+    assert ensure.ensure_agent("w1", spec, cwd) == "preserved_not_ready"
+    agent.update(agent_status="idle", launch_pending=False, interactive_ready=True)
+    assert ensure.ensure_agent("w1", spec, cwd) == "healthy"
+    agent["agent_status"] = "blocked"
+    assert ensure.ensure_agent("w1", spec, cwd) == "preserved_not_ready"
+
+
+def test_existing_identity_conflicts_fail_closed(monkeypatch):
+    ensure = load_module()
+    spec, cwd, agent, pane = _agent_fixture(monkeypatch, ensure)
+    monkeypatch.setattr(ensure, "run", lambda *a, **k: __import__("pytest").fail("unsafe start"))
+    pytest = __import__("pytest")
+    for field, wrong in (("workspace_id", "w9"), ("tab_id", "w9:t1"),
+                         ("agent", "hermes"), ("cwd", "/wrong"), ("terminal_id", None)):
+        original = agent[field]
+        agent[field] = wrong
+        with pytest.raises(RuntimeError, match="identity mismatch"):
+            ensure.ensure_agent("w1", spec, cwd)
+        agent[field] = original
+    pane["terminal_id"] = "other"
+    with pytest.raises(RuntimeError, match="pane identity mismatch"):
+        ensure.ensure_agent("w1", spec, cwd)
+    monkeypatch.setattr(ensure, "list_agents", lambda: [agent, agent])
+    with pytest.raises(RuntimeError, match="ambiguous existing"):
+        ensure.ensure_agent("w1", spec, cwd)
+
+
+def test_absent_name_in_occupied_pane_does_not_start(monkeypatch):
+    ensure = load_module()
+    spec, cwd, agent, pane = _agent_fixture(monkeypatch, ensure)
+    monkeypatch.setattr(ensure, "list_agents", lambda: [])
+    monkeypatch.setattr(ensure, "run", lambda *a, **k: __import__("pytest").fail("unsafe start"))
+    with __import__("pytest").raises(RuntimeError, match="occupied"):
+        ensure.ensure_agent("w1", spec, cwd)
+
+
+def test_start_race_revalidates_exact_identity_without_retry(monkeypatch):
+    ensure = load_module()
+    spec, cwd, agent, pane = _agent_fixture(monkeypatch, ensure)
+    agents = iter(([], [agent]))
+    panes = iter(([dict(pane, agent=None)], [pane]))
+    monkeypatch.setattr(ensure, "list_agents", lambda: next(agents))
+    monkeypatch.setattr(ensure, "list_panes", lambda _: next(panes))
+    calls = []
+    def run(args, timeout):
+        calls.append(args)
+        return ensure.subprocess.CompletedProcess(args, 1, "", '{"error":{"code":"agent_name_taken"}}')
+    monkeypatch.setattr(ensure, "run", run)
+    assert ensure.ensure_agent("w1", spec, cwd) == "preserved_not_ready"
+    assert len(calls) == 1
+
+
+def test_name_taken_without_matching_identity_is_not_success(monkeypatch):
+    ensure = load_module()
+    spec, cwd, agent, pane = _agent_fixture(monkeypatch, ensure)
+    monkeypatch.setattr(ensure, "list_agents", lambda: [])
+    monkeypatch.setattr(ensure, "list_panes", lambda _: [dict(pane, agent=None)])
+    calls = []
+    def run(args, timeout):
+        calls.append(args)
+        return ensure.subprocess.CompletedProcess(args, 1, "", '{"error":{"code":"agent_name_taken"}}')
+    monkeypatch.setattr(ensure, "run", run)
+    with __import__("pytest").raises(RuntimeError, match="agent_name_taken"):
+        ensure.ensure_agent("w1", spec, cwd)
+    assert len(calls) == 1
+
+
+def test_absent_name_can_start_in_clear_target_once(monkeypatch):
+    ensure = load_module()
+    spec, cwd, agent, pane = _agent_fixture(monkeypatch, ensure)
+    monkeypatch.setattr(ensure, "list_agents", lambda: [])
+    monkeypatch.setattr(ensure, "list_panes", lambda _: [dict(pane, agent=None)])
+    calls = []
+    def run(args, timeout):
+        calls.append(args)
+        return ensure.subprocess.CompletedProcess(args, 0, "", "")
+    monkeypatch.setattr(ensure, "run", run)
+    assert ensure.ensure_agent("w1", spec, cwd) == "restored"
+    assert len(calls) == 1 and calls[0][2:4] == ["start", spec["name"]]
+
+
+def test_watchdog_restart_budget_prevents_fast_infinite_loop():
+    root = Path(__file__).resolve().parents[2]
+    for path in ("agent-stack/systemd/agent-stack-watchdog.service",
+                 "deploy/agent_platform/production/agent-stack-watchdog.service.in"):
+        source = (root / path).read_text()
+        assert "StartLimitIntervalSec=15min" in source
+        assert "StartLimitBurst=5" in source
