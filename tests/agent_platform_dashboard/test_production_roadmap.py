@@ -86,3 +86,41 @@ class RoadmapTests(unittest.TestCase):
                 self.assertEqual(status, "200 OK")
                 self.assertEqual("roadmap" in json.loads(body), enabled)
                 self.assertEqual(project.call_count, int(enabled))
+
+
+class GithubScorecardTests(unittest.TestCase):
+    def envelope(self):
+        from datetime import datetime, timezone
+        return dict(id=7728384201, html_url=roadmap.SOURCE_URL,
+                    issue_url="https://api.github.com/repos/Bbambaaamm/herdr/issues/53",
+                    user=dict(id=182025914, login="Bbambaaamm"),
+                    updated_at=datetime.fromtimestamp(NOW, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    body="<!-- herdr-ag-scorecard-v1 -->\nCurrent: 1/35 = 2.9%\nMain " + "a"*40 + ";\n" +
+                    "\n".join(f"| {key} | evidence | {'PASS' if key == 'A1' else 'NOT_RUN'} — source |"
+                              for key in roadmap.IDS))
+
+    def test_exact_comment(self):
+        import hashlib
+        item = self.envelope()
+        out = roadmap.from_github_comment(json.dumps(item).encode(), "a"*40, NOW)
+        data = roadmap.decode(out, NOW)
+        self.assertEqual(data["passed"], 1)
+        self.assertEqual(data["source_sha256"], hashlib.sha256(item["body"].encode()).hexdigest())
+        self.assertEqual(data["observed_at"], NOW)
+
+    def test_rejects_spoof_stale_wrong_main_missing_duplicate_inconsistent(self):
+        mutations = [
+            lambda e: e.update(id=1), lambda e: e["user"].update(id=1),
+            lambda e: e.update(html_url="https://example.com"),
+            lambda e: e.update(issue_url="https://example.com"),
+            lambda e: e.update(updated_at="2000-01-01T00:00:00Z"),
+            lambda e: e.update(body=e["body"].replace("a"*40, "b"*40)),
+            lambda e: e.update(body=e["body"].replace("| A2 |", "| A1 |")),
+            lambda e: e.update(body=e["body"].replace("| A2 |", "| Z2 |")),
+            lambda e: e.update(body=e["body"].replace("Current: 1/35", "Current: 2/35")),
+        ]
+        for mutation in mutations:
+            value = self.envelope()
+            mutation(value)
+            with self.assertRaises(ValueError):
+                roadmap.from_github_comment(json.dumps(value).encode(), "a"*40, NOW)

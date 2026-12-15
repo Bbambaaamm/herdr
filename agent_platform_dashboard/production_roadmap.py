@@ -72,3 +72,45 @@ def project(now):
         return decode(read_protected(), now)
     except (OSError, ValueError, TypeError, RecursionError):
         return {"status": "unknown"}
+
+
+def from_github_comment(data, current_main, now):
+    """Derive the projection from a fresh authenticated GitHub API response.
+
+    The caller MUST retrieve the response from the fixed authenticated endpoint;
+    this parser does not authenticate arbitrary files or authorize publication.
+    The comment's update time, not fetch time, bounds freshness.
+    """
+    import hashlib
+    import json
+    import re
+    from datetime import datetime
+
+    raw = c.parse(data, 131072)
+    c.need(type(raw) is dict and type(raw.get("user")) is dict
+           and raw.get("id") == 7728384201
+           and raw.get("html_url") == SOURCE_URL
+           and raw.get("issue_url") == "https://api.github.com/repos/Bbambaaamm/herdr/issues/53"
+           and raw["user"].get("id") == 182025914
+           and raw["user"].get("login") == "Bbambaaamm")
+    body = raw.get("body")
+    updated = raw.get("updated_at")
+    c.need(type(body) is str and body.startswith("<!-- herdr-ag-scorecard-v1 -->\n")
+           and type(updated) is str and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", updated)
+           and c.hex_id(current_main, (40,)))
+    stamp = int(datetime.fromisoformat(updated.replace("Z", "+00:00")).timestamp())
+    heads = re.findall(r"\bMain ([0-9a-f]{40});", body)
+    c.need(heads == [current_main])
+    rows = []
+    for line in body.splitlines():
+        # A gate row may include source links, but never execute or render them.
+        match = re.match(r"^\| ([A-G][1-5]) \| [^|]+ \| ([A-Z_]+)(?:[ \u2014|])", line)
+        if match:
+            rows.append({"id": match[1], "status": match[2]})
+    claims = re.findall(r"\bCurrent: (\d+)/35 = ", body)
+    c.need(len(claims) == 1 and int(claims[0]) == sum(row["status"] == "PASS" for row in rows))
+    result = dict(version=1, observed_at=stamp, main_sha=current_main, source_url=SOURCE_URL,
+                  source_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(), checks=rows)
+    encoded = json.dumps(result, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    decode(encoded, now)
+    return encoded

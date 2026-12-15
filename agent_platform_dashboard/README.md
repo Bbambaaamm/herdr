@@ -91,3 +91,14 @@ An operator-published artifact is not independent review or release approval.
 No publisher, root config change, GitHub token, deployment or cross-profile
 access is introduced by this candidate. Actual publication/refresh needs
 separate operator authorization and must not be simulated with fixture data.
+
+The deterministic `production_roadmap.from_github_comment` import accepts only
+an authenticated REST response from
+`GET /repos/Bbambaaamm/herdr/issues/comments/7728384201` and the independently
+fetched current main SHA. It verifies the fixed comment, issue and owner ID,
+all 35 unique checks, claimed PASS count, exact main and freshness using the
+comment update time, then hashes the exact source body. The caller must fetch
+via its existing authorized GitHub identity; passing arbitrary JSON is not
+authentication. The existing observer/publisher should use this transformation
+before atomic root-owned publication, with no second score or database.
+Until that protected publication is authorized and deployed the UI stays UNKNOWN.
