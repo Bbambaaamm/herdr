@@ -247,6 +247,16 @@ class AuditLog:
     def __init__(self, path: str | Path) -> None:
         self.path: Path = Path(path)
 
+    def flush(self, **kwargs: object) -> None:
+        """Historical compatibility no-op.
+
+        Records are written and fsynced by the OS on each append; this log has
+        no userspace buffer.  Scheduler/consumer paths call ``flush`` on deny
+        and completion paths, and a missing method turned a clean denial into
+        an ``AttributeError``.
+        """
+        return None
+
     def append(self, event: Mapping[str, object]) -> dict[str, object]:
         record: dict[str, object] = {
             "ts": _now_iso(),

@@ -26,13 +26,13 @@ from herdr.admission import (
     TaskGraphSpec,
 )
 from herdr.defect_admission import (
+    DecisionJournal,
     DefectCategory,
+    DefectDecision,
+    DefectDisposition,
     DefectError,
     DefectObservation,
     DefectSource,
-    DefectDecision,
-    DefectDisposition,
-    DecisionJournal,
     decide_defect_admission,
 )
 from herdr.operational_incidents import (
@@ -51,6 +51,7 @@ __all__ = [
     "agent_identity",
     "defect_category",
     "defect_from_observation",
+    "propose_defect",
     "repair_tools",
     "task_graph_spec",
 ]
@@ -173,6 +174,61 @@ def agent_identity(defect: DefectObservation, **overrides) -> AgentIdentity:
     return AgentIdentity(**payload)
 
 
+def propose_defect(defect: DefectObservation,
+                   context,
+                   control: AdmissionControl,
+                   usage: ResourceUsage,
+                   journal: DecisionJournal) -> dict:
+    """Run the existing #100 defect admission gate for a direct defect.
+
+    This is the same authoritative path as :func:`admission_proposal`, but it
+    takes an already-normalized :class:`DefectObservation` (for example from a
+    verified GitHub review receipt) instead of an incident envelope.  It is a
+    proposal only: it makes no scheduler or economic call.
+    """
+    if type(defect) is not DefectObservation:
+        raise DefectError("not a defect observation")
+    if type(control) is not AdmissionControl:
+        raise DefectError("not an approved admission gate")
+    if type(journal) is not DecisionJournal:
+        raise DefectError("durable dedup journal is required")
+    decision: DefectDecision = decide_defect_admission(defect, context)
+    journal.record(decision)
+    if decision.disposition is not DefectDisposition.ADMIT:
+        # The defect gate is authoritative for its own verdict: a BLOCKED
+        # defect stays blocked even if an earlier delivery was allowed.
+        admission = {"denied": True, "reason": "defect-admission",
+                     "detail": ",".join(decision.reasons)}
+        deduplicated = False
+    else:
+        verdict = journal.evaluate(
+            decision,
+            control=control,
+            usage=usage,
+            spec=task_graph_spec(),
+            identity=agent_identity(defect),
+            tools=tuple(sorted(repair_tools())),
+        )
+        admission = {
+            "denied": bool(verdict["denied"]),
+            "reason": str(verdict["reason"]),
+            "detail": str(verdict["detail"]),
+        }
+        deduplicated = bool(verdict["deduplicated"])
+    return {
+        "eligible": True,
+        "fingerprint": defect.fingerprint,
+        "deduplication_id": defect.deduplication_id,
+        "disposition": decision.disposition.value,
+        "reason": ",".join(decision.reasons),
+        "deduplicated": deduplicated,
+        "authorizes_execution": False,
+        "task_proposals_submitted": 0,
+        "budget_operations": 0,
+        "admission": admission,
+    }
+
+
 def admission_proposal(
     envelope: OperationalIncident,
     context,
@@ -228,38 +284,4 @@ def admission_proposal(
             "task_proposals_submitted": 0,
             "budget_operations": 0,
         }
-    decision: DefectDecision = decide_defect_admission(defect, context)
-    journal.record(decision)
-    if decision.disposition is not DefectDisposition.ADMIT:
-        # The defect gate is authoritative for its own verdict: a BLOCKED
-        # defect stays blocked even if an earlier delivery was allowed.
-        admission = {"denied": True, "reason": "defect-admission",
-                     "detail": ",".join(decision.reasons)}
-        deduplicated = False
-    else:
-        verdict = journal.evaluate(
-            decision,
-            control=control,
-            usage=usage,
-            spec=task_graph_spec(),
-            identity=agent_identity(defect),
-            tools=tuple(sorted(repair_tools())),
-        )
-        admission = {
-            "denied": bool(verdict["denied"]),
-            "reason": str(verdict["reason"]),
-            "detail": str(verdict["detail"]),
-        }
-        deduplicated = bool(verdict["deduplicated"])
-    return {
-        "eligible": True,
-        "fingerprint": defect.fingerprint,
-        "deduplication_id": defect.deduplication_id,
-        "disposition": decision.disposition.value,
-        "reason": ",".join(decision.reasons),
-        "deduplicated": deduplicated,
-        "authorizes_execution": False,
-        "task_proposals_submitted": 0,
-        "budget_operations": 0,
-        "admission": admission,
-    }
+    return propose_defect(defect, context, control, usage, journal)
