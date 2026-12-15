@@ -34,11 +34,6 @@ def test_herdr_origin_allowlist_is_exact_and_host_bound():
     )
 
 
-def test_clone_timeout_stays_below_systemd_start_timeout():
-    ensure = load_module()
-    assert 0 < ensure.CHECKOUT_CLONE_TIMEOUT_SECONDS < 120
-
-
 def test_loxxess_workspace_reuses_runtime_profile_with_separate_agent_identity():
     ensure = load_module()
     groups = [group for group in ensure.DESIRED if group["label"] == "LoxxessTechnicalAI"]
@@ -94,8 +89,7 @@ def test_checkout_rejects_malicious_push_url(monkeypatch, tmp_path):
     assert any("--all" in call for call in calls)
 
 
-def test_full_cold_start_budget_fits_systemd_timeout():
-    ensure = load_module()
+def test_watchdog_uses_same_inventory_on_start_and_poll():
     source = (
         Path(__file__).resolve().parents[2]
         / "agent-stack"
@@ -111,11 +105,11 @@ def test_full_cold_start_budget_fits_systemd_timeout():
     ).read_text(encoding="utf-8")
     assert source == template
     assert "TimeoutStartSec=300" in source
-    assert (
-        ensure.CHECKOUT_CLONE_TIMEOUT_SECONDS
-        + 2 * ensure.AGENT_START_TIMEOUT_SECONDS
-        < 300
-    )
+    assert "ExecStartPre=/opt/herdr/current/agent-stack/bin/agent-stack-ensure" in source
+    watchdog = SCRIPT.with_name("agent-stack-watchdog").read_text()
+    assert 'ENSURE="$BIN_DIR/agent-stack-ensure"' in watchdog
+    assert '"$STATE/ensure.lock" "$ENSURE"' in watchdog
+
 
 def test_terminal_server_spawn_rejects_inherited_loader_controls(monkeypatch, tmp_path):
     from herdr.launch_environment import require_clean_environment
@@ -214,49 +208,54 @@ def test_absent_name_in_occupied_pane_does_not_start(monkeypatch):
         ensure.ensure_agent("w1", spec, cwd)
 
 
-def test_start_race_revalidates_exact_identity_without_retry(monkeypatch):
-    ensure = load_module()
-    spec, cwd, agent, pane = _agent_fixture(monkeypatch, ensure)
-    agents = iter(([], [agent]))
-    panes = iter(([dict(pane, agent=None)], [pane]))
-    monkeypatch.setattr(ensure, "list_agents", lambda: next(agents))
-    monkeypatch.setattr(ensure, "list_panes", lambda _: next(panes))
-    calls = []
-    def run(args, timeout):
-        calls.append(args)
-        return ensure.subprocess.CompletedProcess(args, 1, "", '{"error":{"code":"agent_name_taken"}}')
-    monkeypatch.setattr(ensure, "run", run)
-    assert ensure.ensure_agent("w1", spec, cwd) == "preserved_not_ready"
-    assert len(calls) == 1
-
-
-def test_name_taken_without_matching_identity_is_not_success(monkeypatch):
+def test_missing_agent_never_starts_even_in_clear_pane(monkeypatch):
     ensure = load_module()
     spec, cwd, agent, pane = _agent_fixture(monkeypatch, ensure)
     monkeypatch.setattr(ensure, "list_agents", lambda: [])
     monkeypatch.setattr(ensure, "list_panes", lambda _: [dict(pane, agent=None)])
+    monkeypatch.setattr(ensure, "run", lambda *a, **k: __import__("pytest").fail("unexpected launch"))
+    assert ensure.ensure_agent("w1", spec, cwd) == "absent"
+
+
+def test_repeated_central_recovery_does_not_create_project_sessions(tmp_path, monkeypatch):
+    ensure = load_module()
+    messages = []
     calls = []
-    def run(args, timeout):
-        calls.append(args)
-        return ensure.subprocess.CompletedProcess(args, 1, "", '{"error":{"code":"agent_name_taken"}}')
-    monkeypatch.setattr(ensure, "run", run)
-    with __import__("pytest").raises(RuntimeError, match="agent_name_taken"):
-        ensure.ensure_agent("w1", spec, cwd)
-    assert len(calls) == 1
+    monkeypatch.setattr(ensure, "STATE", tmp_path)
+    monkeypatch.setattr(ensure, "log", messages.append)
+    monkeypatch.setattr(ensure, "ensure_desktop_commander", lambda: None)
+    monkeypatch.setattr(ensure, "ensure_herdr_server", lambda: calls.append("central"))
+    monkeypatch.setattr(ensure, "list_agents", lambda: [])
+    monkeypatch.setattr(ensure, "list_workspaces", lambda: [])
+    monkeypatch.setattr(ensure, "run", lambda *a, **k: __import__("pytest").fail("project mutation"))
+    for _ in range(2):
+        ensure.main()
+    assert calls == ["central", "central"]
+    for group in ensure.DESIRED:
+        for spec in group["agents"]:
+            assert messages.count(f"{spec['name']}: absent; automatic start disabled") == 2
+    assert not any("Stack ready" in line for line in messages)
 
 
-def test_absent_name_can_start_in_clear_target_once(monkeypatch):
+def test_registered_and_absent_agents_stay_distinct(tmp_path, monkeypatch):
     ensure = load_module()
     spec, cwd, agent, pane = _agent_fixture(monkeypatch, ensure)
-    monkeypatch.setattr(ensure, "list_agents", lambda: [])
-    monkeypatch.setattr(ensure, "list_panes", lambda _: [dict(pane, agent=None)])
-    calls = []
-    def run(args, timeout):
-        calls.append(args)
-        return ensure.subprocess.CompletedProcess(args, 0, "", "")
-    monkeypatch.setattr(ensure, "run", run)
-    assert ensure.ensure_agent("w1", spec, cwd) == "restored"
-    assert len(calls) == 1 and calls[0][2:4] == ["start", spec["name"]]
+    group = dict(label="Majak", cwd=cwd, agents=[spec, dict(spec, name="majak-hermes", tab="Hermes")])
+    messages = []
+    monkeypatch.setattr(ensure, "DESIRED", [group])
+    monkeypatch.setattr(ensure, "STATE", tmp_path)
+    monkeypatch.setattr(ensure, "log", messages.append)
+    monkeypatch.setattr(ensure, "ensure_desktop_commander", lambda: None)
+    monkeypatch.setattr(ensure, "ensure_herdr_server", lambda: None)
+    monkeypatch.setattr(ensure, "list_workspaces", lambda: [dict(label="Majak", workspace_id="w1")])
+    monkeypatch.setattr(ensure, "run", lambda *a, **k: __import__("pytest").fail("unexpected mutation"))
+    ensure.main()
+    assert "majak-hermes: absent; automatic start disabled" in messages
+    assert any("majak-codex: preserved" in line for line in messages)
+    assert not any("Stack ready" in line for line in messages)
+    pane["terminal_id"] = "other"
+    with __import__("pytest").raises(RuntimeError, match="pane identity mismatch"):
+        ensure.main()
 
 
 def test_watchdog_restart_budget_prevents_fast_infinite_loop():

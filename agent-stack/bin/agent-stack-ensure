@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -15,8 +14,6 @@ STATE = HOME / ".local/state/agent-stack"
 LOG = STATE / "ensure.log"
 HERDR_BOOT_LOG = STATE / "herdr-autostart.log"
 DC_BOOT_LOG = STATE / "desktop-commander-autostart.log"
-CHECKOUT_CLONE_TIMEOUT_SECONDS = 60
-AGENT_START_TIMEOUT_SECONDS = 70
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from herdr.launch_environment import sanitize_environment
@@ -160,39 +157,6 @@ def _verify_repo_checkout(path, repository, repo_url):
         )
 
 
-def ensure_repo_checkout(cwd, repository, repo_url):
-    path = Path(cwd)
-    git_dir = path / ".git"
-    if git_dir.exists():
-        _verify_repo_checkout(path, repository, repo_url)
-        log(f"Workspace checkout {repository}: present")
-        return
-
-    if path.exists() and any(path.iterdir()):
-        raise RuntimeError(f"Workspace {path} is non-empty but is not a git checkout")
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.parent / f".{path.name}.clone-{os.getpid()}"
-    shutil.rmtree(temporary, ignore_errors=True)
-    try:
-        proc = run(
-            [
-                "/usr/bin/git", "clone", "--depth", "1", "--no-tags",
-                "--origin", "origin", "--", repo_url, temporary,
-            ],
-            timeout=CHECKOUT_CLONE_TIMEOUT_SECONDS,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError((proc.stderr or proc.stdout or "git clone failed").strip())
-        _verify_repo_checkout(temporary, repository, repo_url)
-        if path.exists():
-            path.rmdir()
-        os.replace(temporary, path)
-    finally:
-        shutil.rmtree(temporary, ignore_errors=True)
-    log(f"Workspace checkout {repository}: cloned")
-
-
 def parse_json_output(proc):
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or "command failed").strip())
@@ -271,55 +235,17 @@ def list_agents():
     data = herdr_json("agent", "list")
     return data["result"]["agents"]
 
-def ensure_workspace(label, cwd):
-    workspaces = list_workspaces()
-    match = next((w for w in workspaces if w.get("label") == label), None)
-    if match:
-        return match["workspace_id"]
-    proc = run([HERDR, "workspace", "create", "--cwd", cwd, "--label", label, "--no-focus"])
-    data = parse_json_output(proc)
-    wid = data["result"]["workspace"]["workspace_id"]
-    log(f"Workspace {label}: created as {wid}")
-    return wid
-
-def ensure_tabs(workspace_id, cwd, desired_labels):
-    tabs = [t for t in list_tabs() if t.get("workspace_id") == workspace_id]
-    by_label = {t.get("label"): t for t in tabs}
-    if "Codex" in desired_labels and "Codex" not in by_label:
-        if len(tabs) == 1:
-            tid = tabs[0]["tab_id"]
-            proc = run([HERDR, "tab", "rename", tid, "Codex"])
-            if proc.returncode != 0:
-                raise RuntimeError(proc.stderr or proc.stdout)
-            log(f"{workspace_id}: renamed initial tab to Codex")
-        else:
-            proc = run([HERDR, "tab", "create", "--workspace", workspace_id, "--cwd", cwd, "--label", "Codex", "--no-focus"])
-            if proc.returncode != 0:
-                raise RuntimeError(proc.stderr or proc.stdout)
-            log(f"{workspace_id}: created Codex tab")
-    for label in desired_labels:
-        if label == "Codex":
-            continue
-        tabs = [t for t in list_tabs() if t.get("workspace_id") == workspace_id]
-        by_label = {t.get("label"): t for t in tabs}
-        if label in by_label:
-            continue
-        proc = run([HERDR, "tab", "create", "--workspace", workspace_id, "--cwd", cwd, "--label", label, "--no-focus"])
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stderr or proc.stdout)
-        log(f"{workspace_id}: created {label} tab")
-
-def _named_agents(name):
+def _inventory():
     agents = list_agents()
     if not isinstance(agents, list) or any(
         not isinstance(agent, dict) for agent in agents
     ):
         raise RuntimeError("Invalid agent inventory")
-    return [agent for agent in agents if agent.get("name") == name]
+    return agents
 
 
 def _existing_agent(workspace_id, tab_id, spec, cwd):
-    matches = _named_agents(spec["name"])
+    matches = [a for a in _inventory() if a.get("name") == spec["name"]]
     if not matches:
         return None
     if len(matches) != 1:
@@ -348,19 +274,6 @@ def _existing_agent(workspace_id, tab_id, spec, cwd):
     return "preserved_not_ready"
 
 
-def _name_taken(proc):
-    for output in (proc.stderr or "", proc.stdout or ""):
-        for line in output.splitlines():
-            try:
-                value = json.loads(line.strip())
-            except ValueError:
-                continue
-            if (isinstance(value, dict) and isinstance(value.get("error"), dict)
-                    and value["error"].get("code") == "agent_name_taken"):
-                return True
-    return False
-
-
 def ensure_agent(workspace_id, spec, cwd):
     tabs = [t for t in list_tabs() if t.get("workspace_id") == workspace_id
             and t.get("label") == spec["tab"]]
@@ -375,47 +288,43 @@ def ensure_agent(workspace_id, spec, cwd):
             or not panes[0]["pane_id"] or panes[0].get("cwd") != cwd
             or panes[0].get("agent") or panes[0].get("launch_pending")):
         raise RuntimeError(f"{spec['name']}: target pane absent, ambiguous or occupied")
-    pane = panes[0]["pane_id"]
-    cmd = [
-        HERDR, "agent", "start", spec["name"],
-        "--kind", spec["kind"], "--pane", pane, "--timeout", "60000",
-    ]
-    if spec["args"]:
-        cmd += ["--", *spec["args"]]
-    proc = run(cmd, timeout=AGENT_START_TIMEOUT_SECONDS)
-    if proc.returncode != 0:
-        if _name_taken(proc):
-            # Another writer may have won the race. Accept only the exact
-            # original identity and never issue a second start command.
-            existing = _existing_agent(workspace_id, tab_id, spec, cwd)
-            if existing is not None:
-                return existing
-        raise RuntimeError((proc.stderr or proc.stdout).strip())
-    log(f"{spec['name']}: restored in {pane}")
-    return "restored"
+    return "absent"
+
 
 def main():
     STATE.mkdir(parents=True, exist_ok=True)
     log("=== ensure start ===")
     ensure_desktop_commander()
     ensure_herdr_server()
-    preserved = []
+    # Both systemd ExecStartPre and the periodic watchdog enter here.
+    # A missing interactive session is never a grant to provision one.
+    agents = _inventory()
+    names = {agent.get("name") for agent in agents}
+    workspaces = list_workspaces()
+    unready = []
     for group in DESIRED:
-        if group.get("repository"):
-            ensure_repo_checkout(group["cwd"], group["repository"], group["repo_url"])
-        wid = ensure_workspace(group["label"], group["cwd"])
-        ensure_tabs(wid, group["cwd"], [spec["tab"] for spec in group["agents"]])
+        present = []
         for spec in group["agents"]:
-            if ensure_agent(wid, spec, group["cwd"]) == "preserved_not_ready":
-                preserved.append(spec["name"])
-    names = sorted(a.get("name", "") for a in list_agents())
-    missing = [s["name"] for g in DESIRED for s in g["agents"] if s["name"] not in names]
-    if missing:
-        raise RuntimeError("Missing after ensure: " + ", ".join(missing))
-    if preserved:
-        log("Stack inventory complete; not confirmed ready: " + ", ".join(preserved))
+            if spec["name"] in names:
+                present.append(spec)
+            else:
+                log(f"{spec['name']}: absent; automatic start disabled")
+                unready.append(spec["name"])
+        if not present:
+            continue
+        matches = [w for w in workspaces if w.get("label") == group["label"]]
+        if (len(matches) != 1 or not isinstance(matches[0].get("workspace_id"), str)
+                or not matches[0]["workspace_id"]):
+            raise RuntimeError(f"Missing or ambiguous workspace {group['label']}")
+        if group.get("repository"):
+            _verify_repo_checkout(Path(group["cwd"]), group["repository"], group["repo_url"])
+        for spec in present:
+            if ensure_agent(matches[0]["workspace_id"], spec, group["cwd"]) != "healthy":
+                unready.append(spec["name"])
+    if unready:
+        log("Stack inventory complete; not confirmed ready: " + ", ".join(unready))
     else:
-        log("Stack ready: " + ", ".join(n for n in names if n))
+        log("Stack inventory complete; registered agents ready")
     log("=== ensure complete ===")
 
 if __name__ == "__main__":
