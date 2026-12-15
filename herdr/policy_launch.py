@@ -1026,6 +1026,7 @@ class PreparedPolicyLaunch:
         if private_profile_snapshot is not None and isinstance(mount, PolicyMount):
             from .private_mount_plan import PinnedLaunchPath
             mount.private_workspace_pin = PinnedLaunchPath(Path(grant.workspace_root), directory=True)
+            mount.sdk_bootstrap_only = grant.scope.capabilities == ("h1_gateway_init_only",)
             mount.private_identity = grant.identity
             mount.private_profile_snapshot = private_profile_snapshot
 
@@ -1115,6 +1116,15 @@ class PreparedPolicyLaunch:
         if self.private_plan_handoff is not None:
             self.private_plan_handoff.verify_bound(self)
 
+    def verify_private_result_reservation(self):
+        if self.grant.scope.capabilities == ("h1_gateway_init_only",):
+            from .h1_issuer import require_bootstrap_scope
+            require_bootstrap_scope(self.grant)
+            _require(self.mount.private_result_pin is None, "SDK bootstrap cannot reserve a work result")
+            return
+        _require(self.mount.private_result_pin is not None, "private result reservation unavailable")
+        self.mount.private_result_pin.verify_reservation()
+
     def seal(self, pid, attestation, *, tools, permissions):
         approved = (self.private_profile_snapshot.identity
                     if self.private_profile_snapshot is not None else None)
@@ -1122,8 +1132,7 @@ class PreparedPolicyLaunch:
                  and attestation.get("approved_profile") == approved,
                  "approved profile must match signed sandbox attestation")
         if approved is not None:
-            _require(self.mount.private_result_pin is not None,"private result reservation unavailable")
-            self.mount.private_result_pin.verify_reservation()
+            self.verify_private_result_reservation()
             # Identity-consistent profile is not sufficient if the live host
             # can rewrite imported Hermes/Python code after first attestation.
             self.mount.require_immutable_runtime()
@@ -1168,7 +1177,7 @@ class PreparedPolicyLaunch:
         _require(self.mount.bootstrap is not None,"immutable host bootstrap unavailable")
         self._bootstrap_receipt=self.mount.bootstrap.confirm()
         if self.private_profile_snapshot is not None:
-            self.mount.private_result_pin.verify_reservation()
+            self.verify_private_result_reservation()
         return self.evidence()
 
     def verify_bootstrap(self):

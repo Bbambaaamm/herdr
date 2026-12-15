@@ -299,3 +299,28 @@ def test_runtime_alias_swap_is_rejected_on_lifetime_revalidation(tmp_path):
     target.symlink_to(workspace, target_is_directory=True)
     with pytest.raises(RuntimeError, match="runtime_alias_unverified"):
         module._ephemeral_sdk_runtime_dirs(tmp_path)
+
+
+@pytest.mark.parametrize("exit_line,terminated,passes", [(True, True, True), (False, True, False), (True, False, False)])
+def test_constructor_waits_for_normal_exit_and_peer(monkeypatch, exit_line, terminated, passes):
+    module, invoke, boundary, calls, state = setup_transport(monkeypatch)
+    def transport(args, **kwargs):
+        if args[:2] != ["pane", "wait-output"]:
+            return invoke(args, **kwargs)
+        line = args[args.index("--regex") + 1][1:-1]
+        command = next(c[3] for c in calls if c[:2] == ("pane", "run"))
+        assert line not in command and " && builtin printf " in command
+        assert "--protected-h1-gateway-init" in command
+        return {"result": {"type": "output_matched", "pane_id": "owned", "matched_line": line,
+                           "read": {"pane_id": "owned", "text": line if exit_line else ""}}}
+    def start():
+        return module.start_sandbox_agent(transport, "owned", "marker", os.getpid(), "owned-agent",
+            ["-p", "profile", "--protected-h1-gateway-init"], verify_boundary=boundary,
+            bootstrap_peer=lambda **_: terminated, timeout_seconds=1, constructor_only=True)
+    if passes:
+        assert start() == {"exit": 0, "peer_exited": True}
+    else:
+        with pytest.raises(RuntimeError, match="normal exit"):
+            start()
+    assert sum(c[:2] == ("pane", "run") for c in calls) == 1
+    assert not any(c[0] == "agent" for c in calls)

@@ -146,7 +146,10 @@ class LaunchPlanHandoff:
         launch.private_profile_snapshot.verify()
         launch.mount.require_immutable_runtime()
         launch.mount.private_workspace_pin.verify()
-        launch.mount.private_result_pin.verify_reservation()
+        if launch.grant.scope.capabilities == ("h1_gateway_init_only",):
+            launch.verify_private_result_reservation()
+        else:
+            launch.mount.private_result_pin.verify_reservation()
 
     def await_approval(self, launch, builder):
         deadline = time.monotonic() + self.timeout_seconds

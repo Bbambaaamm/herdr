@@ -181,6 +181,9 @@ def archive_previous_result(task_id: str, attempt: int) -> None:
 
 def prepare_attempt(task: dict) -> None:
     """Allocate one semantic execution attempt; reconciliation reuses it."""
+    if task.get("id") == "h1-worker01-03414499dd0d1986968b2393d44275d0" and any(
+            key in task for key in ("run_token", "ownership_epoch", "fencing_token", "h1")):
+        raise EvidenceError("H1 epoch already allocated")
     if terminal_unknown_hold(task):
         raise EvidenceError("terminal_unknown_requires_operator_reconciliation")
     if (task.get("attempt_state") == "delivery_uncertain"
@@ -2265,8 +2268,11 @@ def _main_with_epoch(task_path: Path) -> int:
         task = json.loads(task_path.read_text(encoding="utf-8"))
         if terminal_unknown_hold(task):
             return 0
-        acknowledge_dispatch_admission(task_path, task)
         task_id = str(task["id"])
+        reserved = "h1-worker01-03414499dd0d1986968b2393d44275d0"
+        if task_id == reserved or task_path.stem == reserved:
+            raise EvidenceError("H1 requires central dispatch before local acknowledgement")
+        acknowledge_dispatch_admission(task_path, task)
 
         if task.get("verification_resolution") == "needs_replan":
             return 0

@@ -991,6 +991,10 @@ def apply(root, task_id, *, active_workers):
         for name in ("recovery.lock", "dispatcher.lock", "worker.loop.lock"):
             locks.enter_context(queue_lock(root, name))
         path, raw, stamp, task = _task(root, task_id)
+        # Generic recovery cannot revoke a remote lease on the execution host.
+        # Keep the canonical claim held until its original recipient reconciles.
+        need(task_id != "h1-worker01-03414499dd0d1986968b2393d44275d0" or "h1" not in task,
+             "remote_h1_requires_host_reconciliation")
         need(digest(binding(task)) == decision["binding_sha256"], "decision_identity")
         need(not task.get("parent_task_id") and task.get("work_contract_version") == 1,
              "root_modern_attempt_required")

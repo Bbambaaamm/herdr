@@ -142,8 +142,14 @@ def canonical_components(task_id, run_token, *, recovery=False):
                 raw["private_launch"].get("self_observation") == "authenticated-root-kernel-v1",
                 "original authenticated root kernel SDK self-observation required")
     root = Path(raw["task_store_root"])
-    task = (read_held_task(root, task_id, run_token).task if recovery else
-            read_canonical_parent(root, task_id, run_token))
+    from .h1_outer_case import TASK
+    if task_id == TASK:
+        from .h1_remote import received_task
+        task, _ = received_task(live=not recovery)
+        require(task["run_token"] == run_token, "different remote H1 run")
+    else:
+        task = (read_held_task(root, task_id, run_token).task if recovery else
+                read_canonical_parent(root, task_id, run_token))
     require(task is not None and (recovery or task.get("attempt_state") in {"dispatching", "accepted"}),
             "actual original root claim required")
     identity = claimed_root_identity(task)

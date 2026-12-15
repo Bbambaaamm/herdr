@@ -765,6 +765,10 @@ def reconcile_watchdog_blocked_tasks() -> None:
     if not BLOCKED.exists():
         return
     for path in sorted(BLOCKED.glob("*.json")):
+        # Remote H1 has no local result slot or pane. Only its original
+        # dispatcher can reconcile the authenticated Worker01 outcome.
+        if path.stem == "h1-worker01-03414499dd0d1986968b2393d44275d0":
+            continue
         try:
             task = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
@@ -817,6 +821,10 @@ def reconcile_verification_pending() -> None:
         return
     active = active_worker_tasks()
     for path in sorted(BLOCKED.glob("*.json")):
+        # Remote H1 has no local result slot or pane. Only its original
+        # dispatcher can reconcile the authenticated Worker01 outcome.
+        if path.stem == "h1-worker01-03414499dd0d1986968b2393d44275d0":
+            continue
         try:
             task = json.loads(path.read_text(encoding="utf-8"))
             if terminal_unknown_hold(task):
