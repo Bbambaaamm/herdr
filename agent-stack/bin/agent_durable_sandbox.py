@@ -873,6 +873,7 @@ def command(
         "--dev", "/dev",
         *(["--unshare-user"] if private_profile_mounts else []),
         "--unshare-pid",
+        *(["--unshare-net"] if getattr(policy_mount, "sdk_bootstrap_only", False) else []),
         *(["--disable-userns", "--cap-drop", "ALL"] if private_profile_mounts else []),
         *(["--die-with-parent"] if admission_root is not None else []),
         "--tmpfs", "/tmp",

@@ -156,16 +156,17 @@ def test_same_process_guard_precedes_hermes_main(monkeypatch, tmp_path, profile_
     monkeypatch.setitem(sys.modules, 'hermes_cli', fake_pkg)
     monkeypatch.setitem(sys.modules, 'hermes_cli.main', fake_main)
     from herdr import work_contract_host, work_authority
-    def fixture_work_guard(grant, *, work_authority):
+    def fixture_work_guard(grant, *, work_authority, managed_route_source):
         from herdr.work_authority import WorkAuthorityClient
         assert isinstance(work_authority, WorkAuthorityClient)
+        assert managed_route_source == work_authority.fetch_managed_route
         return grant
     monkeypatch.setattr(work_contract_host, 'WorkInvocationGuard', fixture_work_guard)
     monkeypatch.setattr(security, 'load_policy_bundle',
                         lambda root, got, **kwargs: (
                             events.append('verified') if root == tmp_path / 'bundle' and got == identity
                             else (_ for _ in ()).throw(AssertionError('alternate authority used'))
-                        ) or types.SimpleNamespace(scope=types.SimpleNamespace(executors=(module.HERMES_EXECUTOR,))))
+                        ) or types.SimpleNamespace(scope=types.SimpleNamespace(capabilities=(), executors=(module.HERMES_EXECUTOR,))))
     original_import = module.importlib.import_module
     def import_with_profile_processing(name, *args, **kwargs):
         if name == "hermes_cli.main":

@@ -153,3 +153,44 @@ class TeamFixture:
                         'name': 'herdr_delegate_child', 'arguments': json.dumps(self.delegation)}}]},
                 'finish_reason': 'tool_calls'}],
             'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}}
+
+
+class TwoOperationResponder:
+    """Root-only, two-turn peer. Only the host can attest economic settlement."""
+
+    def __init__(self, proposal):
+        self.path = str(Path(proposal['task_seed']['workspace']) / proposal['workspace_files'][0])
+        self.intents = set()
+        self.challenges = set()
+        self.tool_call = None
+
+    @property
+    def complete(self):
+        return len(self.intents) == 2
+
+    def answer(self, payload, *, intent, challenge):
+        if self.complete:
+            raise ValueError('two-operation allowance exhausted')
+        if not all(isinstance(v, str) and re.fullmatch('[a-f0-9]{64}', v) for v in (intent, challenge)):
+            raise ValueError('invalid fixture binding')
+        if intent in self.intents or challenge in self.challenges:
+            raise ValueError('repeated fixture binding')
+        message = {'role': 'assistant', 'content': 'Offline fixture complete.'}
+        finish = 'stop'
+        if not self.intents:
+            if 'read_file' not in ProviderFixture._tools(payload):
+                raise ValueError('read_file not disclosed')
+            self.tool_call = 'read_' + intent[:20]
+            message = {'role': 'assistant', 'content': None, 'tool_calls': [{
+                'id': self.tool_call, 'type': 'function', 'function': {'name': 'read_file',
+                'arguments': json.dumps({'path': self.path, 'offset': 1, 'limit': 1})}}]}
+            finish = 'tool_calls'
+        elif not any(row.get('role') == 'tool' and row.get('tool_call_id') == self.tool_call
+                     for row in payload.get('messages', [])):
+            raise ValueError('original tool result missing')
+        self.intents.add(intent)
+        self.challenges.add(challenge)
+        return {'id': 'offline-' + intent, 'object': 'chat.completion', 'created': 1,
+                'model': payload['model'], 'choices': [{'index': 0, 'message': message,
+                'finish_reason': finish}], 'usage': {'prompt_tokens': 1, 'completion_tokens': 1,
+                'total_tokens': 2, 'prompt_tokens_details': {'cached_tokens': 0}, 'cache_write_tokens': 0}}

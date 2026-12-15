@@ -523,3 +523,184 @@ def test_composed_runtime_never_claims_unchanged_baseline_or_unpinned_patch(m,bu
     bad=deepcopy(bundle)
     bad['core_patch'][field]={'entry.py':'0'*64} if field=='files' else 'wrong'
     with pytest.raises(m.Denied,match='core patch binding'):m.validate_bundle(bad)
+
+
+@pytest.mark.parametrize('mode', ['--sdk', '--recover', '--host', '--prepare-user', '--scope'])
+@pytest.mark.parametrize('changed', ['nonce', 'bundle_sha256'])
+def test_private_entry_rejects_admission_from_another_case(m, bundle, tmp_path, monkeypatch, mode, changed):
+    monkeypatch.setattr(m, 'ROOT', tmp_path)
+    monkeypatch.setattr(m, '__file__', str(tmp_path / 'harness/clean_envelope.py'))
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+    monkeypatch.setattr(sys, 'argv', ['clean_envelope.py', mode] + (['root'] if mode == '--scope' else []))
+    monkeypatch.setitem(sys.modules, 'hermes_cli.main', None)
+    now = time.time()
+    admission = dict(version=1, nonce=bundle['nonce'], bundle_sha256=m.digest(bundle),
+                     started_epoch=now, deadline_epoch=now + m.CAPS['envelope_seconds'])
+    admission[changed] = '2' * len(admission[changed])
+    (tmp_path / 'admission.json').write_bytes(m.canonical(admission))
+    (tmp_path / 'bundle.json').write_bytes(m.canonical(bundle))
+    with pytest.raises(m.Denied, match='bundle/admission identity changed'):
+        m.main()
+
+
+def test_private_entry_accepts_matching_fresh_sealed_inputs(m, bundle, tmp_path, monkeypatch):
+    monkeypatch.setattr(m, 'ROOT', tmp_path)
+    now = time.time()
+    admission = dict(version=1, nonce=bundle['nonce'], bundle_sha256=m.digest(bundle),
+                     started_epoch=now, deadline_epoch=now + m.CAPS['envelope_seconds'])
+    (tmp_path / 'admission.json').write_bytes(m.canonical(admission))
+    (tmp_path / 'bundle.json').write_bytes(m.canonical(bundle))
+    assert m.read_admitted_case() == (bundle, admission)
+
+
+@pytest.mark.skipif(sys.platform != 'linux' or getattr(os, 'geteuid', lambda: 0)() == 0,
+                    reason='unprivileged Linux source preparation')
+@pytest.mark.parametrize('change', ('none', 'content', 'executable', 'missing', 'extra', 'link', 'hardlink', 'writable', 'wrong_commit'))
+def test_inspect_reviewed_source_checks_complete_git_tree(m, tmp_path, change):
+    repo = tmp_path / 'reviewed'
+    source = tmp_path / 'composed'
+    repo.mkdir()
+    source.mkdir()
+    (repo / 'bin').mkdir()
+    (repo / 'bin/tool').write_bytes(b'first\n')
+    (repo / 'bin/tool').chmod(0o755)
+    (repo / 'notes').write_bytes(b'reviewed\n')
+
+    def git(*args):
+        return subprocess.check_output(['/usr/bin/git', '-c', 'user.name=test',
+            '-c', 'user.email=test@localhost', '-c', 'core.filemode=true',
+            '-c', 'commit.gpgsign=false', *args], cwd=repo, text=True).strip()
+
+    git('init', '-q')
+    git('add', '.')
+    git('commit', '-qm', 'first')
+    commit = git('rev-parse', 'HEAD')
+    tree = git('rev-parse', 'HEAD^{tree}')
+    (source / 'bin').mkdir()
+    for directory in (source, source / 'bin'):
+        directory.chmod(0o700)
+    tool = source / 'bin/tool'
+    tool.write_bytes(b'first\n')
+    tool.chmod(0o555)
+    (source / 'notes').write_bytes(b'reviewed\n')
+    (source / 'notes').chmod(0o444)
+    if change == 'none':
+        assert m.inspect_reviewed_source(repo, source, commit) == {
+            'tree': tree, 'commit': commit, 'files': 2, 'bytes': 15}
+        return
+    if change == 'content':
+        tool.chmod(0o755)
+        tool.write_bytes(b'other\n')
+    elif change == 'executable':
+        tool.chmod(0o444)
+    elif change == 'missing':
+        tool.unlink()
+    elif change == 'extra':
+        (source / 'unlisted').mkdir()
+    elif change == 'link':
+        tool.unlink()
+        tool.symlink_to(repo / 'bin/tool')
+    elif change == 'hardlink':
+        os.link(tool, tmp_path / 'other-name')
+    elif change == 'writable':
+        tool.chmod(0o775)
+    else:
+        (repo / 'notes').write_bytes(b'changed\n')
+        git('commit', '-qam', 'second')
+        commit = git('rev-parse', 'HEAD')
+    with pytest.raises(m.Denied):
+        m.inspect_reviewed_source(repo, source, commit)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux Clean Envelope rehearsal')
+def test_managed_case_scheduler_issues_scoped_handoff(m, tmp_path):
+    from herdr.capability import CapabilityRegistry, CapabilityRequirement, CapabilityScope, RuntimeStateSnapshot
+    from types import SimpleNamespace
+    from herdr.scheduler import AuditLog, DynamicChildScheduler
+    from herdr.scheduler_routing import select_managed_task_route
+    from herdr.security import InvocationIdentity
+    from herdr.taskgraph import GRAPH_VERSION, TaskGraph, TaskGraphEnvelope, TaskNode
+    from herdr.work_budget_configuration import bind_budget
+
+    case = load('offline_pilot').prepare_clean_inputs(
+        ROOT / 'tests/physical/offline_case_inputs.json', m.CASE, 'a' * 32)
+    tools = tuple(sorted(case['tools'] + ['herdr_delegate_child']))
+    permissions = tuple(sorted(case['permissions']))
+    at = m.iso(time.time())
+    raw, policy = m.managed_case_routing(tools, permissions, at)
+    assert m.fixture_catalogue({'version': 2}, case, {'started_epoch': time.time()}) == {
+        'fixture/arithmetic-compact:free': 131072, m.MODEL: 1048576}
+    registry = CapabilityRegistry(raw['registry'])
+    req = CapabilityRequirement.from_dict(raw['requirement'])
+    scope = CapabilityScope.from_dict(raw['scope'])
+    state = tuple(RuntimeStateSnapshot.from_dict(row) for row in raw['runtime_state'])
+    node = TaskNode(case['task_seed']['id'], None, 'task', 'writer', case['task_seed']['prompt'],
+        [], [{'kind': 'candidate_commit'}], (), 0, 'standard', {'routing_v5': policy},
+        tools, permissions, 900, 1)
+    scheduler = DynamicChildScheduler(audit_log=AuditLog(tmp_path / 'scheduler.jsonl'))
+    graph = TaskGraph(TaskGraphEnvelope(issue='Bbambaaamm/herdr#184', spec_hash='sha256:' + m.CASE,
+        graph_version=GRAPH_VERSION, created_at=at, planner='offline-clean', policy_profile='herdr-core'), (node,))
+    scheduler.submit(graph, repo='Bbambaaamm/herdr', issue='184')
+    scheduler.dispatch(task_ids={node.id})
+    record = scheduler.record_for(node.id)
+    record.parent_agent_id = 'fixture-supervisor'
+    record.parent_task_id = 'offline-envelope'
+    caller = InvocationIdentity(m.CONSUMER, record.agent_id, record.parent_agent_id,
+        record.parent_task_id, node.id, record.run_token, record.lease.fencing_token)
+    parent_budget, child_budget = m.budgets({'version': 2})
+    factory = SimpleNamespace()
+    storage = tmp_path / 'private'
+    storage.mkdir(mode=0o700)
+    allocation = bind_budget(factory, parent_budget, storage=storage)
+    budget = factory.budget_authority
+    bind_budget(SimpleNamespace(), child_budget, storage=storage)
+    gate = dict(identity=caller, registry=registry, requirement=req, policy=scope, budget_gate=budget)
+    route = select_managed_task_route(task=node, runtime_state=state, at=at,
+        policy_version=policy['policy_version'], policy_profile='herdr-core',
+        budget_allocation_id=allocation.allocation_id, expected_registry_hash=registry.snapshot.hash,
+        expected_requirement_hash=req.hash, **gate)
+    handoff = scheduler.prepare_managed_execution_handoff(route, **gate)
+    assert (route.decision.selected_model, route.decision.selected_executor) == (
+        'fixture/arithmetic-compact:free', 'hermes-runtime')
+    handoff.authorize(identity=caller, budget_gate=budget, provider='nous', model=route.decision.selected_model)
+    assert budget.snapshot(allocation.allocation_id)['charged_upper_bounds']['model_calls'] == 0
+
+
+def test_publisher_git_tree_includes_order_type_and_executable_mode(m, tmp_path):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    subprocess.run(['git', '-C', str(repo), 'config', 'core.autocrlf', 'false'], check=True)
+    (repo / 'a').mkdir()
+    members = {}
+    for name, raw in [('a/b', b'child'), ('a.c', b'file'), ('empty', b'')]:
+        (repo / name).write_bytes(raw)
+        blob = hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).digest()
+        members[name] = blob, False
+    subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+    expected = subprocess.check_output(['git', '-C', str(repo), 'write-tree'], text=True).strip()
+    assert m.reviewed_git_tree(members) == expected
+    members['a/b'] = members['a/b'][0], True
+    assert m.reviewed_git_tree(members) != expected
+
+
+def test_managed_publication_requires_separate_immutable_record_and_approval(m, bundle):
+    bundle.pop('core_patch')
+    bundle.update(version=2, reviewed_tree='b' * 40, publication={
+        'approval_sha256': 'c' * 64, 'record_file_sha256': 'e' * 64, 'host_label': 'fixture-host (enforce)'})
+    files = bundle['runtime']['code']['files']
+    files.update({'tests/physical/' + name: sha for name, sha in bundle['harness'].items()})
+    changed = deepcopy(bundle)
+    changed['harness']['offline_provider.py'] = 'f' * 64
+    with pytest.raises(m.Denied, match='harness differs'):
+        m.validate_bundle(changed)
+    m.validate_bundle(bundle)
+    binding = m.publication_binding(bundle)
+    assert binding['record_path'] == '/opt/herdr/releases/managed-' + bundle['source_main'] + '/publication.json'
+    assert binding['approval_sha256'] == bundle['publication']['approval_sha256']
+    assert set(binding['trees']) == {'code', 'hermes', 'python'}
+    for field in ('approval_sha256', 'record_file_sha256', 'host_label'):
+        broken = deepcopy(bundle)
+        broken['publication'][field] = 'unconfined'
+        with pytest.raises(m.Denied):
+            m.validate_bundle(broken)

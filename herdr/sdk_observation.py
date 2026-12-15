@@ -15,6 +15,8 @@ MAX_OBSERVATIONS = 8
 
 
 def validate_observation(value):
+    if type(value) is dict and value == {"phase": "sdk_profile_init", "outcome": "initialized"}:
+        return dict(value)
     if (type(value) is not dict or set(value) != {"phase", "outcome", "error_type"}
             or type(value["phase"]) is not str or value["phase"] not in PHASES
             or type(value["outcome"]) is not str or value["outcome"] not in OUTCOMES

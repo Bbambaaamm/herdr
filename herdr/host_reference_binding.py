@@ -19,6 +19,39 @@ def _unique_object(pairs):
     return result
 
 
+BOOTSTRAP_CAPABILITY = "sdk_bootstrap_only"
+
+
+def require_bootstrap_scope(grant):
+    from datetime import datetime
+    from .capability import Egress
+    from .security import NetworkAccess
+    scope, process = grant.scope, grant.process
+    lifetime = datetime.fromisoformat(grant.expires_at) - datetime.fromisoformat(grant.issued_at)
+    if not (grant.is_active() and 0 < lifetime.total_seconds() <= 1500
+            and grant.identity.consumer == "github:Bbambaaamm/herdr"
+            and scope.capabilities == (BOOTSTRAP_CAPABILITY,)
+            and scope.max_cost_microusd == 0 and scope.max_egress == Egress.NONE
+            and not (scope.providers or scope.tools or scope.permissions or grant.tool_rules
+                     or grant.provider_routes or grant.credential_refs or grant.approvals)
+            and not process.enabled and not process.tools and not process.writable_roots
+            and process.max_network == NetworkAccess.NONE):
+        raise PolicyDenied("zero_effect_sdk_bootstrap_grant_required")
+
+
+def bootstrap_only_binding(grant):
+    """Describe the signed zero-effect grant without opening any credential file."""
+    from .security import NetworkAccess
+    runtime = grant.runtime_assurance
+    require_bootstrap_scope(grant)
+    if not (runtime.sandbox_verified and runtime.credentials_isolated
+            and runtime.network_access == NetworkAccess.NONE
+            and not any(root == grant.workspace_root or root.startswith(grant.workspace_root + "/")
+                        or root == "/" for root in runtime.writable_roots)):
+        raise PolicyDenied("zero_effect_sdk_bootstrap_boundary_required")
+    return {"schema_version": "herdr-sdk-bootstrap-only-1", "grant_sha256": grant.hash}
+
+
 def derive_host_reference(grant, snapshot):
     if not grant.is_active() or grant.runtime_assurance.credentials_isolated is not True:
         raise PolicyDenied("host_reference_observed_grant_required")

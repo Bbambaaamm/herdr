@@ -19,7 +19,7 @@ from herdr.sdk_observation import (
     report_failure, validate_observation,
 )
 from herdr.hermes_guard import GuardInstallation, _install_sdk_observation_formatter
-from herdr.security import PolicyDenied
+from herdr.security import PolicyDenied, SecurityError
 from herdr.work_authority import WorkAuthorityClient, dispatch_work_connection
 from herdr.work_contract_host import HostWorkContractFactory, WorkInvocationGuard
 from tests.herdr.test_work_authority import owner_for
@@ -415,3 +415,30 @@ def test_missing_optional_formatter_preserves_legacy_installation(monkeypatch):
     installation = GuardInstallation(guard)
     _install_sdk_observation_formatter(installation, guard)
     installation.uninstall()
+
+
+def test_bootstrap_only_identity_has_no_provider_or_tool_scope(tmp_path):
+    from datetime import UTC, datetime, timedelta
+    from herdr.capability import Egress
+    from herdr.host_reference_binding import BOOTSTRAP_CAPABILITY, bootstrap_only_binding
+    from tests.herdr.test_security import grant
+
+    now = datetime.now(UTC)
+    original = grant(tmp_path, tools=(), providers=())
+    scope = dataclasses.replace(original.scope, capabilities=(BOOTSTRAP_CAPABILITY,), permissions=(),
+                                max_cost_microusd=0, max_egress=Egress.NONE)
+    base = dataclasses.replace(original, identity=dataclasses.replace(original.identity, consumer="github:Bbambaaamm/herdr"),
+                               scope=scope, credential_refs=(), issued_at=now.isoformat(),
+                               expires_at=(now + timedelta(minutes=5)).isoformat())
+    assert bootstrap_only_binding(base)["grant_sha256"] == base.hash
+    for changes in ({"scope": original.scope}, {"scope": dataclasses.replace(scope, permissions=("repo:read",))},
+                    {"credential_refs": ("pool:nous:test",)}, {"expires_at": (now + timedelta(hours=1)).isoformat()}):
+        with pytest.raises((PolicyDenied, SecurityError)):
+            bootstrap_only_binding(dataclasses.replace(base, **changes))
+
+
+def test_sdk_profile_initialized_observation_rejects_extra_metadata():
+    valid = {"phase": "sdk_profile_init", "outcome": "initialized"}
+    assert validate_observation(valid) == valid
+    with pytest.raises(ValueError):
+        validate_observation(dict(valid, receipt="untrusted"))

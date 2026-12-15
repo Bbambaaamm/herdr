@@ -851,11 +851,15 @@ def bootstrap(hermes_args: list[str]) -> int:
         authority_module = importlib.import_module("herdr.work_authority")
         _require_module_origin(work_module, policy_code_root, "herdr.work_contract_host")
         _require_module_origin(authority_module, policy_code_root, "herdr.work_authority")
-        guard = work_module.WorkInvocationGuard(grant,work_authority=authority_module.WorkAuthorityClient())
+        authority = authority_module.WorkAuthorityClient()
+        guard = work_module.WorkInvocationGuard(grant, work_authority=authority,
+            managed_route_source=authority.fetch_managed_route)
     except (security_module.SecurityError, KeyError, TypeError, ValueError) as exc:
         raise SystemExit(f"signed Herdr grant rejected: {exc}") from exc
 
     reference_binding = None
+    if "sdk_bootstrap_only" in grant.scope.capabilities and private_sdk_policy is None:
+        raise SystemExit("SDK bootstrap requires authenticated private SDK policy")
     if private_sdk_policy is not None:
         observation_module = importlib.import_module("herdr.credential_isolation")
         policy_launch_module = importlib.import_module("herdr.policy_launch")
@@ -865,6 +869,23 @@ def bootstrap(hermes_args: list[str]) -> int:
             observation_module, policy_launch_module)
         if type(authenticated_reference) is not dict:
             raise SystemExit("authenticated host reference required")
+        if authenticated_reference.get("schema_version") == "herdr-sdk-bootstrap-only-1":
+            from herdr.host_reference_binding import bootstrap_only_binding
+            if (authenticated_reference != bootstrap_only_binding(grant)
+                    or hermes_args != ["--profile", private_sdk_policy.profile_name, "sdk-bootstrap-only"]):
+                raise SystemExit("SDK bootstrap command or grant binding changed")
+            private_sdk_policy.reassert()
+            config = importlib.import_module("hermes_cli.config")
+            _require_module_origin(config, hermes_root, "hermes_cli.config")
+            if config.get_hermes_home() != private_sdk_policy.profile_home:
+                raise SystemExit("SDK bootstrap profile changed")
+            private_sdk_policy.verify_config_path(private_sdk_policy.profile_home / "config.yaml")
+            config.ensure_hermes_home()
+            if not all((private_sdk_policy.profile_home / name).is_dir() for name in config._HERMES_HOME_SUBDIRS):
+                raise SystemExit("SDK profile initialization incomplete")
+            if not grant.is_active() or guard.observe_sdk({"phase": "sdk_profile_init", "outcome": "initialized"}) is not True:
+                raise SystemExit("SDK initialization observation was not acknowledged")
+            return 0
         reference_module = importlib.import_module("agent.host_reference")
         _require_module_origin(reference_module, hermes_root, "agent.host_reference")
         try:
