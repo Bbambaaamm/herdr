@@ -303,6 +303,43 @@ def test_compose_uses_pinned_remote_bridge_once(tmp_path, monkeypatch):
     for name in ("overlays/herdr/credential_isolation.py", "observer/case_roster.py",
                  "native/case_roster.py", "offline_case/case.py"):
         assert build["profile_source"] in (output / name).read_text()
+    # Exercise the actual composed validator (not the historical import).
+    # All source members and manifest bindings must validate before the
+    # separate, root-owned immutable core assembly is inspected.
+    candidate = runpy.run_path(str(output / "offline_case/case.py"))
+    validate = candidate["validate_build"]
+    baseline = output / "accepted-source"
+    baseline.mkdir()
+    original_read = validate.__globals__["pinned_bytes"]
+    checked = set()
+
+    class CoreAssemblyRequired(Exception):
+        pass
+
+    def source_read(path, *args, **kwargs):
+        if path == output / "canonical-core-index.json":
+            raise CoreAssemblyRequired
+        data = original_read(path, *args, **kwargs)
+        checked.add(str(path.relative_to(output)))
+        return data
+
+    monkeypatch.setitem(validate.__globals__, "pinned_bytes", source_read)
+    with pytest.raises(CoreAssemblyRequired):
+        validate(build, output, baseline=baseline)
+    assert checked == set(build["files"])
+    for key in ("observer", "prep"):
+        stale = json.loads((repo / "tools/offline_case_source/integration-manifest.json").read_bytes())[key + "_source"]
+        with pytest.raises(candidate["Denied"], match="build baseline mismatch"):
+            validate(dict(build, **{key + "_source": stale}), output, baseline=baseline)
+    for name in ("observer-profile", "trusted-preparation"):
+        path = output / "overlays" / (name + ".apparmor")
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n# modified without approval\n")
+        try:
+            with pytest.raises(candidate["Denied"], match="changed build file"):
+                validate(build, output, baseline=baseline)
+        finally:
+            path.write_bytes(original)
     monkeypatch.setattr(outer, "OUTER_BRIDGE", "0" * 64)
     with pytest.raises(ValueError, match="reviewed H1 bridge changed"):
         compose(tmp_path / "rejected", policy)
