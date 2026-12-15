@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import socket
 import stat
+import subprocess
 import tarfile
 import time
 from types import SimpleNamespace
@@ -184,7 +185,10 @@ def rehearsal(tmp_path, monkeypatch, manager):
 
     def run(*args, check=True):
         events.append(args)
-        if args[0] in ('/usr/bin/pgrep','/usr/sbin/nginx'):
+        if args[0] == '/usr/bin/pgrep':
+            assert check
+            raise subprocess.CalledProcessError(1, args, output='', stderr='')
+        if args[0] == '/usr/sbin/nginx':
             return ''
         assert args[0] == '/usr/bin/systemctl', args
         action = args[1]
@@ -414,7 +418,7 @@ def test_B30_historical_recovery_real_preflight_and_apply(rehearsal, monkeypatch
     assert c.CURRENT.resolve().name==controller.name
 
 
-@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("fail", [False, True, "late"])
 def test_stopped_rc12_rehearsal(rehearsal, monkeypatch, fail):
     r = rehearsal
     watchdog = 'agent-stack-watchdog.service'
@@ -445,12 +449,30 @@ def test_stopped_rc12_rehearsal(rehearsal, monkeypatch, fail):
     with pytest.raises(release.ReleaseError, match='rc12_watchdog_not_disabled'):
         c.preflight(r.archive, 'fixture-legacy', stopped_rc12_sha256=digest)
     enabled = False
-    r.fail['candidate'] = fail
+    with monkeypatch.context() as broken:
+        def probe_error(*args, **kwargs):
+            if args[0] == '/usr/bin/pgrep':
+                raise subprocess.CalledProcessError(3, args, output='', stderr='')
+            return run(*args, **kwargs)
+        broken.setattr(c, 'run', probe_error)
+        with pytest.raises(release.ReleaseError, match='durable_worker_probe_failed'):
+            c.preflight(r.archive, 'fixture-legacy', stopped_rc12_sha256=digest)
+        assert not starts and not (c.STATE_DIR/'transaction.json').exists()
+    r.fail['candidate'] = fail is True
+    if fail == 'late':
+        cleanup = c.cleanup_watchdog_fence
+
+        def fail_after_start():
+            cleanup()
+            if r.states[watchdog] == 'active':
+                raise release.ReleaseError('late_failure_after_candidate_start')
+        monkeypatch.setattr(c, 'cleanup_watchdog_fence', fail_after_start)
     confirmation = r.release['tag']+'-'+r.release['commit'][:12]
     if fail:
         with pytest.raises(release.ReleaseError, match='rollback_degraded'):
             c.apply(r.archive, 'fixture-legacy', confirmation, stopped_rc12_sha256=digest)
-        assert not starts and r.states[watchdog]=='inactive'
+        assert starts == ([c.RELEASES / confirmation] if fail == 'late' else [])
+        assert r.states[watchdog]=='inactive'
         assert c.CURRENT.resolve()==r.previous
     else:
         result = c.apply(r.archive, 'fixture-legacy', confirmation, stopped_rc12_sha256=digest)

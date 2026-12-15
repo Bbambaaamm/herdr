@@ -1270,13 +1270,15 @@ def assert_hardening() -> None:
 
 
 def assert_no_active_durable_worker() -> None:
-    workers = run(
-        "/usr/bin/pgrep",
-        "-af",
-        "[a]gent-task-worker",
-        check=False,
-    )
-    need(not workers.strip(), "durable_worker_active")
+    # pgrep exits 1 on confirmed absence. An enumeration error must never
+    # authorize promotion, even when it produces no stdout.
+    try:
+        run("/usr/bin/pgrep", "-af", "[a]gent-task-worker", check=True)
+    except subprocess.CalledProcessError as error:
+        need(error.returncode == 1 and error.stdout == "" and error.stderr == "",
+             "durable_worker_probe_failed")
+        return
+    raise ReleaseError("durable_worker_active")
 
 
 def unit_state(unit: str) -> str:
