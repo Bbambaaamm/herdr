@@ -1,0 +1,119 @@
+{
+  "schema_version": "herdr-distributed-policy-1",
+  "control_plane_role": "control_plane",
+  "hosts": {
+    "staging": {
+      "hostname": "quantlab-staging-01",
+      "roles": ["control_plane", "orchestration"],
+      "allowed_task_kinds": ["orchestration"],
+      "planning_reserve_bytes": 26843545600,
+      "writable_probe_paths": ["/home/agentops"],
+      "data_cost_microusd_per_gib": 0
+    },
+    "worker01": {
+      "hostname": "herdr-worker-01",
+      "roles": ["execution", "dev"],
+      "allowed_task_kinds": [
+        "hermes_coding",
+        "git_worktree",
+        "test",
+        "build",
+        "dev_sandbox",
+        "temporary_dev_env"
+      ],
+      "planning_reserve_bytes": 10737418240,
+      "writable_probe_paths": ["/home/herdrsvc"],
+      "data_cost_microusd_per_gib": 0
+    },
+    "worker02": {
+      "hostname": "herdr-worker-02",
+      "roles": ["storage", "archive", "backup", "recovery"],
+      "allowed_task_kinds": [
+        "backup",
+        "inactive_archive",
+        "historical_log",
+        "large_artifact",
+        "recovery_data"
+      ],
+      "planning_reserve_bytes": 10737418240,
+      "writable_probe_paths": [
+        "/srv/herdr-data/incoming-herdrsvc",
+        "/home/herdrsvc"
+      ],
+      "data_cost_microusd_per_gib": 0
+    }
+  },
+  "task_kinds": {
+    "hermes_coding": {
+      "preferred_roles": ["dev", "execution"],
+      "allowed_roles": ["execution", "dev"],
+      "required_writable_paths": ["/home/herdrsvc"],
+      "requires_data_locality": false
+    },
+    "git_worktree": {
+      "preferred_roles": ["dev", "execution"],
+      "allowed_roles": ["execution", "dev"],
+      "required_writable_paths": ["/home/herdrsvc"],
+      "requires_data_locality": false
+    },
+    "test": {
+      "preferred_roles": ["dev", "execution"],
+      "allowed_roles": ["execution", "dev"],
+      "required_writable_paths": ["/home/herdrsvc"],
+      "requires_data_locality": false
+    },
+    "build": {
+      "preferred_roles": ["dev", "execution"],
+      "allowed_roles": ["execution", "dev"],
+      "required_writable_paths": ["/home/herdrsvc"],
+      "requires_data_locality": false
+    },
+    "dev_sandbox": {
+      "preferred_roles": ["dev", "execution"],
+      "allowed_roles": ["execution", "dev"],
+      "required_writable_paths": ["/home/herdrsvc"],
+      "requires_data_locality": false
+    },
+    "temporary_dev_env": {
+      "preferred_roles": ["dev", "execution"],
+      "allowed_roles": ["execution", "dev"],
+      "required_writable_paths": ["/home/herdrsvc"],
+      "requires_data_locality": false
+    },
+    "backup": {
+      "preferred_roles": ["archive", "storage"],
+      "allowed_roles": ["storage", "archive"],
+      "required_writable_paths": ["/srv/herdr-data/incoming-herdrsvc"],
+      "requires_data_locality": false
+    },
+    "inactive_archive": {
+      "preferred_roles": ["archive", "storage"],
+      "allowed_roles": ["storage", "archive"],
+      "required_writable_paths": ["/srv/herdr-data/incoming-herdrsvc"],
+      "requires_data_locality": false
+    },
+    "historical_log": {
+      "preferred_roles": ["archive", "storage"],
+      "allowed_roles": ["storage", "archive"],
+      "required_writable_paths": ["/srv/herdr-data/incoming-herdrsvc"],
+      "requires_data_locality": false
+    },
+    "large_artifact": {
+      "preferred_roles": ["archive", "storage"],
+      "allowed_roles": ["storage", "archive"],
+      "required_writable_paths": ["/srv/herdr-data/incoming-herdrsvc"],
+      "requires_data_locality": false
+    },
+    "recovery_data": {
+      "preferred_roles": ["recovery", "archive", "storage"],
+      "allowed_roles": ["storage", "archive", "recovery"],
+      "required_writable_paths": ["/srv/herdr-data/incoming-herdrsvc"],
+      "requires_data_locality": false
+    }
+  },
+  "memory_reserve_bytes": 268435456,
+  "cpu_reserve": 0,
+  "inode_reserve": 10000,
+  "max_data_transfer_bytes": 10737418240,
+  "allow_control_plane_execution": false
+}
