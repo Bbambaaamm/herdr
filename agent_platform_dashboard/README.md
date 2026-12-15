@@ -66,3 +66,28 @@ Deployment and rollback are governed by
 `deploy/agent_platform/production/RUNBOOK.md`. Runtime credentials, databases,
 socket paths, queue state, and logs never belong in Git. The dashboard is telemetry
 only and cannot relax QuantLab's PAPER-only trading invariant.
+
+### Herdr roadmap evidence (optional, preparation only)
+
+Control Center links to the canonical #53 A–G scorecard. Without a trusted
+local projection the panel is UNKNOWN. A separately authorized operator may
+opt in with `"roadmap": true` in the existing root-owned web config (both
+existing profiles must be authorized). This is an additive read-only view;
+it does not alter the production snapshot schema or grant authority.
+
+The fixed input is `/etc/agent-platform/herdr-roadmap-scorecard.json` (root
+owned, non-group/world-writable, no symlinks or writable ancestry). The
+operator must obtain the canonical #53 comment through authorized GitHub,
+verify its current main and evidence, and publish the exact comment body
+SHA-256 with the assessment timestamp. Closed JSON fields:
+`version=1`, `observed_at` (UTC Unix seconds), `main_sha` (40 lowercase hex),
+`source_url` (exact canonical comment link), `source_sha256` (64 lowercase
+hex), `checks` (exactly A1–G5, each with `id` and `status` from
+PASS/FAIL/BLOCKED/NOT_RUN/UNKNOWN). No arbitrary text, URLs, credentials or logs.
+The view derives counts from the 35 checks, not a supplied percentage.
+Missing, malformed, future or older-than-36-hour artifacts remain UNKNOWN.
+An operator-published artifact is not independent review or release approval.
+
+No publisher, root config change, GitHub token, deployment or cross-profile
+access is introduced by this candidate. Actual publication/refresh needs
+separate operator authorization and must not be simulated with fixture data.

@@ -9,6 +9,7 @@ import time
 from . import production_contract as c
 from .production_auth import authenticate, verifier
 from .production_io import read
+from . import production_roadmap
 
 
 STATIC_ROOT = Path(__file__).resolve().with_name('static')
@@ -35,11 +36,12 @@ def provider_roles(source):
 
 
 class Application:
-    def __init__(self, snapshot_path, auth, *, now=time.time):
+    def __init__(self, snapshot_path, auth, *, now=time.time, roadmap_enabled=False):
         self.snapshot_path = snapshot_path
         self.auth = verifier(auth)
         self.now = now
         self.highwater = 0
+        self.roadmap_enabled = (roadmap_enabled is True and set(self.auth['profiles']) == set(c.PROFILES))
 
     def __call__(self, env, start_response):
         status, mime, body = self.response(env)
@@ -82,6 +84,8 @@ class Application:
             body = json.dumps({'mode': 'production-read-only', 'generated_at': data['generated_at'],
                                'unavailable_sources': sum(s['status'] != 'available' for s in data['sources'])}).encode()
         elif path == '/agent-platform/api/v1/overview':
+            if self.roadmap_enabled:
+                data['roadmap'] = production_roadmap.project(now)
             body = json.dumps(data, sort_keys=True, separators=(',', ':')).encode()
         else:
             try:
@@ -117,7 +121,12 @@ class Application:
 
 def load(filename):
     config = c.parse(read(filename, 4096, owner=0), 4096)
-    c.keys(config, 'version snapshot auth')
+    c.need(type(config) is dict)
+    if 'roadmap' in config:
+        c.keys(config, 'version snapshot auth roadmap')
+        c.need(type(config['roadmap']) is bool)
+    else:
+        c.keys(config, 'version snapshot auth')
     c.need(type(config['version']) is int and config['version'] == 1)
     for name in ('snapshot', 'auth'):
         c.need(type(config[name]) is str and config[name].startswith('/'))
@@ -132,7 +141,7 @@ def load(filename):
                 c.need(bool(source['rows']))
             if source['kind'] == 'release':
                 c.need(len(source['rows']) == 1)
-    return Application(config['snapshot'], auth)
+    return Application(config['snapshot'], auth, roadmap_enabled=config.get('roadmap', False))
 
 
 def main(argv=None):
