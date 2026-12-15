@@ -1,0 +1,62 @@
+{
+  "schema_version": "herdr-worker01-host-composition-1",
+  "host": {
+    "hostname": "herdr-worker-01",
+    "user": "herdrsvc",
+    "worker_id": "worker01",
+    "project_id": "herdr-worker01-acceptance",
+    "task_id": "worker01-host-acceptance-20261206",
+    "registry_root": "/home/herdrsvc/execution/worker01-host-acceptance/registry",
+    "evidence_store": "/home/herdrsvc/execution/worker01-host-acceptance/evidence-store",
+    "workspace": "/home/herdrsvc/execution/worker01-host-acceptance/worktrees/workspace",
+    "sandbox": {
+      "mode": "podman-unshare",
+      "network": "none",
+      "memory_limit_bytes": 536870912,
+      "cpu_limit": 1,
+      "pids_limit": 256
+    },
+    "consumer_grants": {
+      "providers": {},
+      "github": {
+        "max_calls": 0
+      },
+      "local_fixture_requests": 0
+    },
+    "fencing_token": 1,
+    "receipt_prefix": "worker01"
+  },
+  "runtime": {
+    "root": "/home/herdrsvc/execution/worker01-host-acceptance/root",
+    "home": "/home/herdrsvc/execution/worker01-host-acceptance/home/worker01",
+    "code": "/home/herdrsvc/herdr-managed-proposal-7p8Xm5kU/code-3ce34338",
+    "python": "/home/herdrsvc/herdr-managed-proposal-7p8Xm5kU/sdk-3ce34338/hermes/venv/lib/python3.11/bin/python",
+    "sdk": "/home/herdrsvc/herdr-managed-proposal-7p8Xm5kU/sdk-3ce34338/hermes"
+  },
+  "pilot": {
+    "task_id": "worker01-host-acceptance-20261206",
+    "model": "offline-fixture",
+    "previous_model": "offline-fixture",
+    "base_commit": "a174d19f3dfdd8f013975f68a1a686652e4743b9",
+    "max_model_calls": 0,
+    "max_cost_microusd": 0,
+    "administrator_window_seconds": 0,
+    "no_model_calls": true
+  },
+  "capacity": {
+    "disk_floor_bytes": 10737418240,
+    "start_guard_bytes": 134217728,
+    "memory_limit_bytes": 8589934592,
+    "preparation_peak_bytes": 536870912,
+    "warning_margin_bytes": 268435456,
+    "cpu_limit": 1,
+    "pids_limit": 256
+  },
+  "lifetimes": {
+    "preparation_seconds": 600,
+    "work_seconds": 900,
+    "grant_seconds": 2700,
+    "cleanup_seconds": 300,
+    "skew_seconds": 30
+  }
+}
