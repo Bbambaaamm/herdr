@@ -89,6 +89,39 @@ def test_unproven_exit_cannot_complete(case, key, value):
     assert outer.INTENT in case.records and "h1-9300bde6-exit.json" not in case.records
 
 
+def check_h1_metadata_grammar(path):
+    # Execute the actual composed metadata methods with inert synthetic input.
+    # No /proc reads, mount, process, provider or root operations.
+    import ast
+    import re
+    from pathlib import PurePosixPath
+    tree = ast.parse(path.read_text())
+    layout = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "layout_metadata")
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MetadataOps")
+    operation = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "operation")
+    def require(ok, message):
+        if not ok:
+            raise ValueError(message)
+    ns = dict(Path=Path, PurePosixPath=PurePosixPath, re=re, require=require)
+    exec(compile(ast.Module(body=[layout, operation], type_ignores=[]), str(path), "exec"), ns)
+    context = {"plan": {"descriptors": []}, "approved_profile": {"name": "herdr"},
+               "argv": ["bwrap", "--unshare-user", "--unshare-pid", "--unshare-net",
+                        "--dir", "/opt/agent-platform", "--", "/usr/bin/python3"]}
+    targets, lists = ns["layout_metadata"](context)
+    assert "/opt/agent-platform" in targets and lists["/opt/agent-platform"] == set()
+    with pytest.raises(ValueError, match="closed_layout_grammar_required"):
+        ns["layout_metadata"](dict(context, argv=["bwrap", "--unknown", "--", "python"]))
+    argv = b"\0".join([b"/usr/bin/python3.13", b"-I", b"-S", b"-B",
+        b"/run/herdr/policy-code/agent-stack/bin/agent-hermes-policy-stage1",
+        b"-p", b"herdr", b"--protected-h1-gateway-init"]) + b"\0"
+    def observe(raw):
+        me = SimpleNamespace(observer=SimpleNamespace(read_bounded=lambda *_: raw))
+        return ns["operation"](me, 123, "/cmdline", "read", context, None)
+    assert observe(argv)["text"] == argv.decode()
+    with pytest.raises(ValueError, match="noncanonical_bootstrap_argv"):
+        observe(argv + b"unapproved-prompt\0")
+
+
 def test_external_variant_matches_published_source_and_wires_only_root(tmp_path):
     import ast
     import shutil
@@ -106,6 +139,8 @@ def test_external_variant_matches_published_source_and_wires_only_root(tmp_path)
     for path, expected in ast.literal_eval(inventory.value).items():
         source_path = tmp_path / path if path.startswith(("offline_case/", "native/", "observer/")) else source.parent / path
         assert hashlib.sha256(source_path.read_bytes()).hexdigest() == expected, path
+    for name in ("observer/metadata_provider.py", "overlays/herdr/metadata_provider.py"):
+        check_h1_metadata_grammar(tmp_path / name)
     for name in ("admission", "case", "driver", "native", "publisher", "outer_lifecycle"):
         ast.parse((tmp_path / "offline_case" / (name + ".py")).read_text())
     scope = {}
