@@ -445,6 +445,7 @@ def test_execution_handoff_binds_dispatched_record_and_rechecks_budget(tmp_path:
 
     host_guard = object.__new__(WorkInvocationGuard)
     host_guard.grant = SimpleNamespace(identity=route_args["identity"])
+    host_guard._managed_route_source = None
     host_guard._routing_handoff = None
     with pytest.raises(PolicyDenied, match="routing_handoff_missing"):
         host_guard.authorize_routing_model(
@@ -576,3 +577,42 @@ def test_host_guard_rejects_attribute_only_handoff():
     )
     with pytest.raises(PolicyDenied, match="untrusted_type"):
         guard.bind_routing_handoff(fake)
+
+def test_authorized_model_alternatives_select_by_capability_price_and_availability():
+    from herdr.capability import CapabilityRegistry, CapabilityRequirement, RegistrySnapshot
+    from herdr.routing import select_route
+
+    registry, scope, req, states = fixture()
+    base = registry.snapshot
+    first, second = base.capabilities[0], replace(base.capabilities[0], id="long-context", spec_id="long-model",
+        context_tokens=16384, max_input_tokens=8192)
+    executors = tuple(replace(row, capability_id=second.id) if row.provider_id == "b" else row
+                      for row in base.executors)
+    providers = tuple(replace(row, capability_refs=(first.id, second.id))
+                      if row.id == "b" else row for row in base.providers)
+    registry = CapabilityRegistry(RegistrySnapshot((first, second), providers, executors))
+    req = replace(req, alternative_capabilities=(second.id,))
+    scope = replace(scope, capabilities=(first.id, second.id))
+    states = [replace(row, registry_hash=registry.snapshot.hash, requirement_hash=req.hash,
+                      estimated_cost_microusd=8 if row.executor_id == "a-runtime" else 20)
+              for row in states]
+
+    def choose(req, scope, states):
+        return select_route(registry, req, scope, states, at=NOW,
+                            policy_version="router-v5-policy-1")
+
+    initial = choose(req, scope, states)
+    assert len(registry.candidates(req,scope,tuple(states),at=NOW).matches) == 2
+    assert initial.selected_model == first.spec_id
+    assert initial.digest == choose(req, scope, states).digest
+    assert CapabilityRequirement.from_dict(req.to_json()) == req
+    assert "alternative_capabilities" not in replace(req, alternative_capabilities=()).to_json()
+    assert choose(req, scope, [replace(states[0],estimated_cost_microusd=21),states[1]]).selected_model == "long-model"
+    assert choose(req, scope, [replace(states[0],observed_at="2020-01-01T00:00:00Z"),states[1]]).selected_model == "long-model"
+    assert choose(req, scope, [replace(states[0],estimated_cost_microusd=None),states[1]]).selected_model == "long-model"
+    assert choose(req, replace(scope,capabilities=(first.id,)), [replace(states[0],remaining_requests=0),states[1]]).selected_model is None
+    assert choose(req, replace(scope,max_cost_microusd=1),states).selected_model is None
+    demanding = replace(req,min_context_tokens=10000)
+    larger_scope = replace(scope,max_context_tokens=16384)
+    observations = [replace(row,requirement_hash=demanding.hash) for row in states]
+    assert choose(demanding,larger_scope,observations).selected_model == "long-model"
