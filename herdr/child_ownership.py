@@ -32,8 +32,11 @@ class WriteScope:
     def __post_init__(self):
         require(self.kind in {"file","directory","resource"},"write_scope_kind")
         name(self.key,512)
+        parts = self.key.split("/")
         require(not self.key.startswith("/") and ":" not in self.key and
-                all(x not in {"",".",".."} for x in self.key.split("/")),"write_scope_key")
+                all(x not in {"", ".."} for x in parts) and
+                (self.key == "." or all(x != "." for x in parts)),
+                "write_scope_key")
     def contains(self,other):
         # Case folding is conservative for a shared contract spanning hosts.
         a,b=self.key.casefold(),other.key.casefold()
