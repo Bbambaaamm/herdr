@@ -417,3 +417,23 @@ observation alone leaves protected quota admission pending. Stop on any
 unverified query and preserve the reported errno. Recheck all filesystem and
 memory domains, backup peak and bootstrap allocations before creating input
 files. The normal preflight and apply each perform their own admission.
+
+### Stopped RC12 to RC13 on quantlab-staging-01
+
+Use only with separate release authorization, an independently reviewed immutable
+RC13 controller and the matching official archive. Record the approved archive
+SHA-256 out of band. Do not derive approval from the file presented for deployment.
+For this degraded baseline the operator must first verify that the RC12 watchdog
+is stopped, disable its boot activation and confirm that no other supervisor
+will start it. Never start the RC12 watchdog to satisfy an active-state check.
+
+Supply `--stopped-rc12-sha256 <approved-archive-sha256>` on both standard
+`preflight` and `apply`, retaining the normal legacy commit and apply confirmation.
+Check for `rc12_stopped`, the exact target commit, inactive web service, live
+bridge, protected public boundary and per-phase capacity. Verify memory headroom,
+maintenance windows, dispatch grants and rollback rehearsal before apply.
+Only the final verified candidate may start the watchdog. The unit stays disabled
+at boot pending operator acceptance and explicit re-enablement. A rollback must
+restore the previous bytes with web inactive and watchdog stopped and disabled.
+A degraded rollback skips boot of RC12. Retain the journal and fence for manual
+reconciliation after an incomplete restore. Never replay a pending attempt.

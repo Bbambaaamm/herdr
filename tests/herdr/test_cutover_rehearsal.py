@@ -412,3 +412,50 @@ def test_B30_historical_recovery_real_preflight_and_apply(rehearsal, monkeypatch
     result = c.recovery_apply(archive,'fixture-legacy',target['tag']+'-'+target['commit'][:12])
     assert result['status']=='success' and not result['rollback_exercised']
     assert c.CURRENT.resolve().name==controller.name
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_stopped_rc12_rehearsal(rehearsal, monkeypatch, fail):
+    r = rehearsal
+    watchdog = 'agent-stack-watchdog.service'
+    r.states[watchdog] = 'inactive'
+    r.states['agent-platform-web.service'] = 'failed'
+    old = release.verify_tree(r.previous)
+    monkeypatch.setattr(c, 'RC12_BASE', (old['tag'], old['commit'], old['payload_manifest_sha256']))
+    monkeypatch.setattr(c, 'RC13_TAG', r.release['tag'])
+    original = c.run
+    enabled = True
+    starts = []
+
+    def run(*args, **kwargs):
+        if args[1:3] == ('is-enabled', watchdog):
+            return 'enabled' if enabled else 'disabled'
+        if args[1:3] == ('show', watchdog) and 'MainPID' in args and r.states[watchdog]=='inactive':
+            return 'ActiveState=inactive\nSubState=dead\nMainPID=0\nNRestarts=82779'
+        if args[1:3] == ('start', watchdog):
+            starts.append(c.CURRENT.resolve())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(c, 'run', run)
+    digest = c.digest_file(r.archive)
+    with pytest.raises(release.ReleaseError, match='runtime_not_healthy'):
+        c.preflight(r.archive, 'fixture-legacy')
+    with pytest.raises(release.ReleaseError, match='rc12_target_not_authorized'):
+        c.preflight(r.archive, 'fixture-legacy', stopped_rc12_sha256='0'*64)
+    with pytest.raises(release.ReleaseError, match='rc12_watchdog_not_disabled'):
+        c.preflight(r.archive, 'fixture-legacy', stopped_rc12_sha256=digest)
+    enabled = False
+    r.fail['candidate'] = fail
+    confirmation = r.release['tag']+'-'+r.release['commit'][:12]
+    if fail:
+        with pytest.raises(release.ReleaseError, match='rollback_degraded'):
+            c.apply(r.archive, 'fixture-legacy', confirmation, stopped_rc12_sha256=digest)
+        assert not starts and r.states[watchdog]=='inactive'
+        assert c.CURRENT.resolve()==r.previous
+    else:
+        result = c.apply(r.archive, 'fixture-legacy', confirmation, stopped_rc12_sha256=digest)
+        assert result['status']=='success'
+        assert starts == [c.RELEASES / confirmation]
+    assert not c.watchdog_fence_path().exists()
+    assert not c.watchdog_permit_path().exists()
+    assert not (c.STATE_DIR/'transaction.json').exists()
