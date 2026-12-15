@@ -510,7 +510,16 @@
    /opt/agent-platform/herdr-offline-03414499dd0d1986/native/herdr rix,
    /opt/agent-platform/herdr-offline-03414499dd0d1986/host-profile/** r,
    /etc/herdr/** r,
-@@ -55,7 +60,7 @@
+@@ -38,6 +43,8 @@
+   unix (create) type=stream addr=none,
+   unix (bind, listen, accept, connect, send, receive, getopt, setopt) type=stream,
+   /proc/[0-9]*/{stat,status,cgroup} r,
++  # /proc/self/ns/net resolves to the controller PID; external ptrace stays denied.
++  /proc/[0-9]*/ns/net r,
+   /proc/sys/kernel/random/boot_id r,
+   /proc/[0-9]*/fd/ r,
+   /proc/[0-9]*/fd/[0-9]* r,
+@@ -55,7 +62,7 @@
    /dev/pts/[0-9]* rw,
    /lib64/ld-linux-x86-64.so.2 rm,
    /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 rm,
@@ -521,7 +530,12 @@
    /opt/agent-platform/herdr-offline-03414499dd0d1986/ r,
 --- a/overlays/observer-profile.apparmor
 +++ b/overlays/observer-profile.apparmor
-@@ -25,11 +25,11 @@
+@@ -21,15 +21,15 @@
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/observer/ r,
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/ r,
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/observer/** rix,
+-  /opt/herdr/releases/p0-5035d92-test/python/** rmix,
++  /opt/herdr-h1-worker01-deb13-9300bde6/python/** rmix,
    /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/** r,
    /etc/ld.so.cache r,
    /bin/bash r,
@@ -600,6 +614,15 @@
  }
 --- a/overlays/trusted-preparation.apparmor
 +++ b/overlays/trusted-preparation.apparmor
+@@ -25,7 +25,7 @@
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/ r,
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/native/** rix,
+   /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/** rix,
+-  /opt/herdr/releases/p0-5035d92-test/python/** rmix,
++  /opt/herdr-h1-worker01-deb13-9300bde6/python/** rmix,
+   /etc/herdr/{host-policy.json,launch-plan-issuer.json,worker-confinement.json,worker-profile.apparmor} r,
+   /etc/herdr/offline-03414499dd0d1986/** r,
+   /etc/herdr/launch-plans/[0-9a-f]*.json r,
 @@ -64,9 +64,9 @@
    pivot_root /run/herdr-offline-private-root-[0-9a-f]*/,
    umount,

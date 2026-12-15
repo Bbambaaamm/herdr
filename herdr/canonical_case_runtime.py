@@ -26,6 +26,13 @@ def identity_key(identity):
     return sha(canonical(identity.to_json()))
 
 
+def _h1_network_namespace_isolated(peer_pid):
+    # The controller cannot ptrace an external peer. Use the existing bound
+    # observer for its metadata; the controller reads only its own namespace.
+    from herdr.observed_proc import os as observed_os
+    return observed_os.readlink(f"/proc/{peer_pid}/ns/net") != os.readlink("/proc/self/ns/net")
+
+
 @dataclass
 class LiveLaunch:
     """Custody cache only. Losing it forbids launch continuation, not recovery."""
@@ -432,7 +439,7 @@ class CanonicalCaseRuntime:
                     require(process_start_ticks(receipt.peer_pid) == receipt.process_start_ticks
                             and receipt.identity == entry.identity.to_json() and receipt.stage2_sha256 == STAGE_TWO
                             and proof["grant_sha256"] == launch.grant.hash
-                            and os.readlink(f"/proc/{receipt.peer_pid}/ns/net") != os.readlink("/proc/self/ns/net"),
+                            and _h1_network_namespace_isolated(receipt.peer_pid),
                             "H1 original offline SDK peer required")
                     verify_retained_policy_evidence(proof, identity=entry.identity,
                             pid=entry.sandbox_pid, attestation=entry.attestation)

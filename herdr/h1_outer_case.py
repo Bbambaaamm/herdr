@@ -61,6 +61,7 @@ def require_outer_composition(files, original, effective):
     for name, old in (
         ("canonical_case_claim.py", "06eb364ad012fb8caa54a2f95eaee33bd996081edcc9d008a0805f0780a86dc4"),
         ("canonical_case_effects.py", "edc1ba35e746e79ac9ff33d8a363c8bcd5d5b2c262eea097078ffd5de7d4c424"),
+        ("canonical_case_runtime.py", "daf132f00d3bf5dce8b8114a0e4b42535fae4aaf0ef1393fdaea915fd1525a07"),
         ("h1_remote.py", None),
     ):
         require(baseline.pop("herdr/" + name) == hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest(),

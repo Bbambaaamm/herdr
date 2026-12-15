@@ -154,23 +154,57 @@ def test_external_variant_matches_published_source_and_wires_only_root(tmp_path)
         handoff.assert_called_once_with("client", "binding", "budget")
 
 
+@pytest.mark.parametrize("peer_link,isolated", [("net:[2]", True), ("net:[1]", False), (None, None)])
+def test_h1_network_namespace_uses_bound_observer(monkeypatch, peer_link, isolated):
+    import os
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools/offline_case_source"))
+    from herdr import observed_proc
+    from herdr.canonical_case_runtime import _h1_network_namespace_isolated
+
+    calls = []
+
+    def direct_readlink(path):
+        assert path == "/proc/self/ns/net", "external proc read bypassed observer"
+        return "net:[1]"
+
+    def rpc(pid, suffix, operation):
+        calls.append((pid, suffix, operation))
+        if peer_link is None:
+            raise PermissionError("observer unavailable")
+        return {"link": peer_link}, {}
+
+    monkeypatch.setattr(observed_proc, "native_scope_enabled", lambda: True)
+    monkeypatch.setattr(os, "getpid", lambda: 10)
+    monkeypatch.setattr(os, "readlink", direct_readlink)
+    monkeypatch.setattr(observed_proc, "rpc", rpc)
+    if isolated is None:
+        with pytest.raises(PermissionError):
+            _h1_network_namespace_isolated(20)
+    else:
+        assert _h1_network_namespace_isolated(20) is isolated
+    assert calls == [(20, "/ns/net", "readlink")]
+
+
 def test_code_only_composition_cannot_substitute_sdk_or_other_code():
     from herdr.runtime_publication import _manifest_sha256
     files = {outer.BRIDGE: outer.ORIGINAL_BRIDGE, outer.WORKER: outer.ORIGINAL_WORKER, "unchanged": "a"*64}
     files.update({path: pair[0] for path, pair in outer.DEBIAN13_FILES.items()})
     files["herdr/canonical_case_claim.py"] = "06eb364ad012fb8caa54a2f95eaee33bd996081edcc9d008a0805f0780a86dc4"
     files["herdr/canonical_case_effects.py"] = "edc1ba35e746e79ac9ff33d8a363c8bcd5d5b2c262eea097078ffd5de7d4c424"
+    files["herdr/canonical_case_runtime.py"] = "daf132f00d3bf5dce8b8114a0e4b42535fae4aaf0ef1393fdaea915fd1525a07"
     old = {"trees": {"code": {"manifest_sha256": _manifest_sha256(files)},
                      "hermes": {"manifest_sha256": "b"*64}, "python": {"manifest_sha256": "c"*64}}}
     files.update({outer.BRIDGE: outer.OUTER_BRIDGE, outer.WORKER: outer.CLAIM_WORKER,
                   "herdr/h1_outer_case.py": hashlib.sha256(Path(outer.__file__).read_bytes()).hexdigest()})
-    for name in ("canonical_case_claim.py", "canonical_case_effects.py", "h1_remote.py"):
+    for name in ("canonical_case_claim.py", "canonical_case_effects.py", "canonical_case_runtime.py", "h1_remote.py"):
         files["herdr/" + name] = hashlib.sha256(Path(outer.__file__).with_name(name).read_bytes()).hexdigest()
     files.update({path: pair[1] for path, pair in outer.DEBIAN13_FILES.items()})
     outer.require_outer_composition(files, old, old)
     for path, (previous, _) in outer.DEBIAN13_FILES.items():
         with pytest.raises(SecurityError):
             outer.require_outer_composition({**files, path: previous}, old, old)
+    with pytest.raises(SecurityError):
+        outer.require_outer_composition({**files, "herdr/canonical_case_runtime.py": "daf132f00d3bf5dce8b8114a0e4b42535fae4aaf0ef1393fdaea915fd1525a07"}, old, old)
     with pytest.raises(SecurityError):
         outer.require_outer_composition(dict(files, unchanged="d"*64), old, old)
     with pytest.raises(SecurityError):
@@ -252,6 +286,14 @@ def test_compose_uses_pinned_remote_bridge_once(tmp_path, monkeypatch):
         assert build[key + "_source"] == hashlib.sha256(data).hexdigest()
         assert b"libtinfo.so.6.5" in data and b"libtinfo.so.6.6" not in data
         assert b"abi <abi/5.0>" in data
+    for name in ("observer-profile", "trusted-preparation"):
+        helper = (output / "overlays" / (name + ".apparmor")).read_text()
+        assert "/opt/herdr-h1-worker01-deb13-9300bde6/python/** rmix," in helper
+        assert "/opt/herdr/releases/p0-5035d92-test/python/" not in helper
+    controller = (output / "overlays/host-profile.apparmor").read_bytes()
+    assert build["host_source"] == hashlib.sha256(controller).hexdigest()
+    assert b"/proc/[0-9]*/ns/net r," in controller
+    assert b"audit deny ptrace (read, trace, tracedby)," in controller
     profile = (output / "overlays/worker-profile.apparmor").read_text()
     assert "/usr/bin/python3.13 rix," in profile and "/usr/local/bin/python3.14 rix," in profile
     assert "peer=(addr=none)" in profile
