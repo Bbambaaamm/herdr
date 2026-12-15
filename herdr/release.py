@@ -37,6 +37,7 @@ PAYLOAD_PATHS = (
     "agent_platform_dashboard/production_export.py",
     "agent_platform_dashboard/production_herdr.py",
     "agent_platform_dashboard/production_io.py",
+    "agent_platform_dashboard/production_roadmap.py",
     "agent_platform_dashboard/production_sources.py",
     "agent_platform_dashboard/production_web.py",
     "agent_platform_dashboard/static",

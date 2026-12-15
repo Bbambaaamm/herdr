@@ -1532,6 +1532,28 @@ def test_monitoring_projection_scope_and_stale():
     with pytest.raises(ValueError):
         render(raw, ('majak',), 191)
 
+def test_monitoring_queue_zero_counts_and_unavailable():
+    from monitoring.snapshot_exporter import render
+    value = c.unavailable(100)
+    source = next(s for s in value['sources'] if s['profile'] == 'quantlab' and s['kind'] == 'queue')
+    source.update(status='available', reason='ok', data_at=99)
+    row = dict(task_id='task-1', issue=190, issue_title='Acceptance',
+               issue_open=True, scheduler_state='active', status='pending',
+               attempts=0, max_attempts=8, not_before=None, updated_at=99,
+               agent='quantlab-hermes', kind='scheduled_acceptance', blocker=None, pr_number=None)
+    def counts():
+        result = render(c.encode(value), ('quantlab', 'majak'), 101)
+        assert 'herdr_snapshot_queue_records{project="majak"' not in result
+        return {state: int(next(line.rsplit(' ', 1)[1] for line in result.splitlines()
+                                if line.startswith(f'herdr_snapshot_queue_records{{project="quantlab",status="{state}"}} ')))
+                for state in ('blocked', 'done', 'failed', 'pending', 'running')}
+    assert counts() == dict(blocked=0, done=0, failed=0, pending=0, running=0)
+    source['rows'] = [row]
+    assert counts()['pending'] == 1
+    row['status'] = 'done'
+    assert counts() == dict(blocked=0, done=1, failed=0, pending=0, running=0)
+
+
 def test_monitoring_router_gauges_and_unknown_cost():
     from monitoring.snapshot_exporter import render
     value = c.unavailable(100)

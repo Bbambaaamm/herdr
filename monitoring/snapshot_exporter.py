@@ -38,7 +38,8 @@ def render(raw, profiles, now):
                         metrics[name].append((tags, sum(r[field] for r in rows)/scale))
         if s['kind'] == 'queue'  and s['status'] == 'available':
             counts = collections.Counter(r['status'] for r in s['rows'])
-            for status, count in sorted(counts.items()):
+            for status in ('blocked', 'done', 'failed', 'pending', 'running'):
+                count = counts[status]
                 tasks.append(f'herdr_snapshot_queue_records{{project={label(s["profile"])},status={label(status)}}} {count}')
     for name, samples in sorted(metrics.items()):
         lines.append(f'# TYPE {name} gauge')
