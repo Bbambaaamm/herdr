@@ -80,11 +80,11 @@ Produkční vstup musí projít současnou autorizací a sanitizací read modelu
 
 ## Revize aktuálního repozitáře a volba technologie
 
-Ověřeno na `main` tree `36d4a584cb6cc42fbeb1f6bd0308672f69824166` a draft PR #280 HEAD `e92dae2f0a33f44a8de3e2ff18a782d4fba6ccbe` (stav při této revizi):
+Ověřeno na `main` commit `36d4a584cb6cc42fbeb1f6bd0308672f69824166` a draft PR #280 HEAD `e92dae2f0a33f44a8de3e2ff18a782d4fba6ccbe` (stav při této revizi):
 
 - `agent_platform_dashboard/static/machine-city.html` již má 3D filmový pohled a pracovní přehled; `machine-scene.js` staví Three.js scénu v Canvas/WebGL. `package.json` má `three` a `esbuild`, bez Reactu, Konvy nebo Motion.
 - `dashboard-ui.js` už čte sanitizovaný snapshot a rozlišuje `parent_task_id` od `dependencies`. `agent_platform_dashboard/README.md` popisuje oddělený read-only exporter, autentizaci, omezenou publikaci a textový fallback.
-- PR #280 přidává verzovanou předlohu `LIVE_ARCHITECTURE_BOARD.md` a samostatný `live_board.py` s HTML/SVG výstupem z GitHubu. Je to existující domov fyzické/virtuální nástěnky; nevytvářet druhý dashboard ani scheduler.
+- PR #280 přidává verzovanou předlohu `LIVE_BOARD.md` a samostatný `live_board.py` s HTML/SVG výstupem z GitHubu. Je to existující domov fyzické/virtuální nástěnky; nevytvářet druhý dashboard ani scheduler.
 - PR #284 připravuje read-only Control Center a A–G scorecard přes chráněnou projekci. Je to připravovaný vstup stavu, ne důkaz živého deploymentu. Jeho data se nemají zdvojovat v další autoritativní databázi.
 - Současný `live_board.py` parsuje S1–S8 z formátu těla issue #53 a jeho čáry jsou staticky dokumentované. Neumí pravdivě potvrdit provozní hrany. Před publikací živého boardu revidovat parser proti aktuálnímu #53, zejména změnám formátu; při neúspěchu zachovat UNKNOWN. Předloha má inventuru z 7. 12., takže její tabulku nepovažovat za aktuální provozní stav.
 
