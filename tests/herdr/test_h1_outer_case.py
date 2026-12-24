@@ -122,6 +122,35 @@ def check_h1_metadata_grammar(path):
         observe(argv + b"unapproved-prompt\0")
 
 
+def check_h1_native_preparer_grammar(path):
+    import runpy
+
+    native = runpy.run_path(str(path))
+
+    class FixturePlan:
+        identity = "fixture"
+        sha256 = "a" * 64
+
+        def authorize(self, descriptors, argv):
+            return {"authority_sha256": self.sha256}
+
+    api = SimpleNamespace(ApprovedPrivateMountPlan=FixturePlan, SYSTEM_RUNTIME_FILES=[])
+    base = ["/usr/bin/bwrap", "--tmpfs", "/", "--unshare-pid", "--disable-userns",
+            "--cap-drop", "ALL", "--die-with-parent", "--chdir", "/work",
+            "--remount-ro", "/", "--", "/bin/bash", "--noprofile", "--norc", "-i"]
+
+    def parse(argv):
+        return native["recipe_from_approved"](FixturePlan(), [], argv, identity="fixture",
+                                              api=api, system_fds={})
+
+    historical = parse(base)
+    h1 = parse(base[:1] + ["--unshare-net"] + base[1:])
+    assert h1 == historical
+    for invalid in (["--unshare-net", "unexpected"], ["--share-net"]):
+        with pytest.raises(native["Denied"], match="unsupported_mount_operation"):
+            parse(base[:1] + invalid + base[1:])
+
+
 def test_external_variant_matches_published_source_and_wires_only_root(tmp_path):
     import ast
     import shutil
@@ -139,6 +168,7 @@ def test_external_variant_matches_published_source_and_wires_only_root(tmp_path)
     for path, expected in ast.literal_eval(inventory.value).items():
         source_path = tmp_path / path if path.startswith(("offline_case/", "native/", "observer/")) else source.parent / path
         assert hashlib.sha256(source_path.read_bytes()).hexdigest() == expected, path
+    check_h1_native_preparer_grammar(tmp_path / "native/trusted_prepare.py")
     for name in ("observer/metadata_provider.py", "overlays/herdr/metadata_provider.py"):
         check_h1_metadata_grammar(tmp_path / name)
     for name in ("admission", "case", "driver", "native", "publisher", "outer_lifecycle"):
@@ -290,6 +320,9 @@ def test_compose_uses_pinned_remote_bridge_once(tmp_path, monkeypatch):
         helper = (output / "overlays" / (name + ".apparmor")).read_text()
         assert "/opt/herdr-h1-worker01-deb13-9300bde6/python/** rmix," in helper
         assert "/opt/herdr/releases/p0-5035d92-test/python/" not in helper
+        code_root = "/opt/herdr-h1-worker01-deb13-9300bde6/code"
+        code_rules = [line.strip() for line in helper.splitlines() if line.strip().startswith(code_root)]
+        assert code_rules == [code_root + "/ r,", code_root + "/** r,"]
     controller = (output / "overlays/host-profile.apparmor").read_bytes()
     assert build["host_source"] == hashlib.sha256(controller).hexdigest()
     assert b"/proc/[0-9]*/ns/net r," in controller
