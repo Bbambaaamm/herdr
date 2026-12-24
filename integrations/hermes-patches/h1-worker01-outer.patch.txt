@@ -98,8 +98,8 @@
 -OBSERVER_SOURCE = "2603d4702b54ff4c594565a52b3e149a16ed36a0b91bcc98d16425629d70ae42"
 -PREP_SOURCE = "13afa1e6cb520262772832ae2de33381638bde7cc5f612f3359e907d4daa90ea"
 +PROFILE_SOURCE = "40175b4fc8590463ff3c6cfe2e602ab9c675f035a19a6a9c18e246ba28bd38fa"
-+OBSERVER_SOURCE = "05071863945b0103ed5861b44c9884124053a31a3b5cc845cb361fd7736423ac"
-+PREP_SOURCE = "8b6953764aae6b36cbc9c96d25093e07ab2c764ed070fbdb0e750e345ceee3e0"
++OBSERVER_SOURCE = "eff65b36e7ff841f89417a543e8a7ec6e260533c14f8848a2f4cb83340ce3026"
++PREP_SOURCE = "5e38092321077f2db700c943e72c5de3472606892f0a92072d7be8307262ce0c"
  INSTALL_ROOT = "/opt/agent-platform/herdr-offline-03414499dd0d1986"
  COMPOSED_CORE = INSTALL_ROOT + "/composed-core"
  BASELINE = "bb22b15461ba38457112c4388eaf80e4c31e2ca546c0f134b5fa3986905e7ed1"
@@ -113,8 +113,8 @@
  REQUIRED_FREE = 10 * 1024**3 + 256 * 1024**2 + 128 * 1024**2
  BUDGET = {"attempts": 1, "case_seconds": 1800, "work_seconds": 900,
 @@ -141,10 +141,13 @@
-
-
+ 
+ 
  def _authority_bindings(a: dict, build: dict) -> None:
 -    require(type(a) is dict and set(a) == AUTH_KEYS, "unknown authority schema")
 +    require(type(a) is dict and set(a) == AUTH_KEYS | {"h1_approval"}, "unknown authority schema")
@@ -148,7 +148,7 @@
      require(type(free) is int and free >= REQUIRED_FREE, "fresh ROOT capacity insufficient")
      require(type(boot) is str and bool(boot) and a["boot_id"] == boot,
 @@ -310,8 +314,8 @@
-
+ 
  def plan(build: dict) -> dict:
      return {"status": "DATA_ONLY_UNISSUED", "nonce": NONCE, "case_unit": CASE,
 -            "cleanup_unit": CLEANUP, "cleanup_timer": TIMER, "deadline": DEADLINE,
@@ -156,8 +156,8 @@
 +            "cleanup_unit": CLEANUP, "cleanup_timer": TIMER, "deadline": None,
 +            "required_free_bytes": REQUIRED_FREE, "budget": dict(BUDGET, managed_children=0, depth=1, fanout=0, fixture_http=0),
              "build_sha256": sha(canonical(build)), "authority": "NOT_PRESENT"}
-
-
+ 
+ 
 @@ -332,6 +336,8 @@
          now = int(self.clock())
          validate_authority(a, build, now=now, free=self.host.capacity(),
@@ -530,12 +530,14 @@
    /opt/agent-platform/herdr-offline-03414499dd0d1986/ r,
 --- a/overlays/observer-profile.apparmor
 +++ b/overlays/observer-profile.apparmor
-@@ -21,15 +21,15 @@
+@@ -21,15 +21,17 @@
    /opt/agent-platform/herdr-offline-03414499dd0d1986/observer/ r,
    /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/ r,
    /opt/agent-platform/herdr-offline-03414499dd0d1986/observer/** rix,
 -  /opt/herdr/releases/p0-5035d92-test/python/** rmix,
 +  /opt/herdr-h1-worker01-deb13-9300bde6/python/** rmix,
++  /opt/herdr-h1-worker01-deb13-9300bde6/code/ r,
++  /opt/herdr-h1-worker01-deb13-9300bde6/code/** r,
    /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/** r,
    /etc/ld.so.cache r,
    /bin/bash r,
@@ -549,7 +551,7 @@
    /etc/herdr/{worker-confinement.json,worker-profile.apparmor} r,
    /etc/herdr/{host-policy.json,launch-plan-issuer.json} r,
    /etc/herdr/offline-03414499dd0d1986/** r,
-@@ -62,7 +62,8 @@
+@@ -62,7 +64,8 @@
    /proc/[0-9]*/root/home/agentops/.hermes/profiles/*/{config.yaml,.env,herdr-sdk-policy.json} r,
    /proc/[0-9]*/root/home/agentops/.hermes/hermes-agent/ r,
    /proc/[0-9]*/root/home/agentops/.hermes/hermes-agent/** r,
@@ -614,16 +616,18 @@
  }
 --- a/overlays/trusted-preparation.apparmor
 +++ b/overlays/trusted-preparation.apparmor
-@@ -25,7 +25,7 @@
+@@ -25,7 +25,9 @@
    /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/ r,
    /opt/agent-platform/herdr-offline-03414499dd0d1986/native/** rix,
    /opt/agent-platform/herdr-offline-03414499dd0d1986/composed-core/** rix,
 -  /opt/herdr/releases/p0-5035d92-test/python/** rmix,
 +  /opt/herdr-h1-worker01-deb13-9300bde6/python/** rmix,
++  /opt/herdr-h1-worker01-deb13-9300bde6/code/ r,
++  /opt/herdr-h1-worker01-deb13-9300bde6/code/** r,
    /etc/herdr/{host-policy.json,launch-plan-issuer.json,worker-confinement.json,worker-profile.apparmor} r,
    /etc/herdr/offline-03414499dd0d1986/** r,
    /etc/herdr/launch-plans/[0-9a-f]*.json r,
-@@ -64,9 +64,9 @@
+@@ -64,9 +66,9 @@
    pivot_root /run/herdr-offline-private-root-[0-9a-f]*/,
    umount,
    /bin/bash r,
@@ -712,3 +716,23 @@
  SystemCallArchitectures=native
 -ExecStart=/usr/bin/python3.14 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.driver import main; main(["--execute"])'
 +ExecStart=/usr/bin/python3.13 -I -B -c 'import sys; sys.path.insert(0,"/opt/agent-platform/herdr-offline-03414499dd0d1986"); from offline_case.driver import main; main(["--execute"])'
+--- a/native/trusted_prepare.py
++++ b/native/trusted_prepare.py
+@@ -90,7 +90,7 @@
+     arity = {"--tmpfs": 1, "--dir": 1, "--dev": 1, "--proc": 1,
+              "--chdir": 1, "--remount-ro": 1, "--setenv": 2, "--unsetenv": 1,
+              "--ro-bind": 2, "--bind-fd": 2, "--ro-bind-fd": 2, "--ro-bind-data": 2,
+-             "--unshare-pid": 0, "--die-with-parent": 0,
++             "--unshare-pid": 0, "--unshare-net": 0, "--die-with-parent": 0,
+              "--disable-userns": 0, "--cap-drop": 1}
+     index = 1
+     required = set()
+@@ -100,7 +100,7 @@
+         values = argv[index + 1:index + arity[op] + 1]
+         required.add(op)
+         index += arity[op] + 1
+-        if op in {"--unshare-pid", "--die-with-parent", "--disable-userns", "--unsetenv"}:
++        if op in {"--unshare-pid", "--unshare-net", "--die-with-parent", "--disable-userns", "--unsetenv"}:
+             continue
+         if op == "--cap-drop":
+             require(values == ["ALL"], "complete_capability_drop_required")
