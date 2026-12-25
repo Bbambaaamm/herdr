@@ -2,6 +2,8 @@
 Description=Herdr and Hermes agent stack watchdog
 Wants=network-online.target
 After=network-online.target desktop-commander-agentops.service
+StartLimitIntervalSec=15min
+StartLimitBurst=5
 
 [Service]
 Type=simple

@@ -313,6 +313,18 @@ class WorkInvocationGuard(InvocationGuard):
         self._host_result=contextvars.ContextVar("herdr-host-result",default=None)
         self._routing_handoff = None
 
+    def verify_gateway_bootstrap(self, reference):
+        """Read-only check for the credentialless executor constructor."""
+        from .work_authority import WorkAuthorityClient
+        if (reference is None or reference is not getattr(self, "_admitted_host_reference", None)
+                or reference.grant_hash != self.grant.hash
+                or reference.fence != str(self.grant.identity.fencing_token)
+                or reference.lineage != self.grant.identity.parent_task_id
+                or not self.grant.is_active()
+                or type(self.work_authority) is not WorkAuthorityClient):
+            raise PolicyDenied("gateway_reference_not_admitted")
+        self.work_authority.verify_gateway_executor(self.grant.identity, self.grant.hash)
+
     def bind_routing_handoff(self, handoff):
         """Bind one immutable Router v5 handoff; replacement is fail-closed."""
         from .scheduler_routing import ManagedExecutionHandoff, RoutingIntegrationError

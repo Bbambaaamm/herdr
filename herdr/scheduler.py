@@ -666,6 +666,7 @@ class DynamicChildScheduler:
         self.ownership_registry,self.ownership_parent=ownership_registry,ownership_parent
         self._tasks: dict[str, TaskRecord] = {}
         self._claims: dict[str, Lease] = {}
+        self._dispatch_lock = threading.RLock()
         self._next_agent_id_value: int = 1
         self._next_agent_id_lock = threading.Lock()
         self._next_fencing_token_value: int = 1
@@ -1093,6 +1094,12 @@ class DynamicChildScheduler:
 
     def dispatch(self, now: float | None = None, *, task_ids: set[str] | None = None,
                  managed_start: bool = False) -> list[Lease]:
+        # Keep selection, counters and the durable claim in one scheduler turn.
+        # The cross-runtime capacity lock remains AdmissionRegistry's.
+        with self._dispatch_lock:
+            return self._dispatch_locked(now, task_ids, managed_start)
+
+    def _dispatch_locked(self, now, task_ids, managed_start):
         if type(managed_start) is not bool: raise SchedulerError("typed managed start flag required")
         now = now or self.clock()
         ready_nodes = sorted((n for n in self.ready() if task_ids is None or n.id in task_ids),
@@ -1102,7 +1109,18 @@ class DynamicChildScheduler:
         leases: list[Lease] = []
         used_global = 0
         used_repo: dict[str, int] = defaultdict(int)
-        used_issue: dict[str, int] = defaultdict(int)
+        used_issue: dict[tuple[str, str], int] = defaultdict(int)
+        # submit() preallocates leases. Pending rows do not consume execution
+        # slots. An expired lease or a result without a confirmed child exit
+        # does not free one. Apply this across filtered calls and cold replay.
+        for active in self._tasks.values():
+            unresolved_child = (active.delegation_key is not None and active.run_token
+                                and not active.cleanup_complete)
+            if active.state is LifecycleState.RUNNING or unresolved_child:
+                used_global += 1
+                used_repo[active.repo] += 1
+                if active.issue:
+                    used_issue[(active.repo, active.issue)] += 1
         for node in ready_nodes:
             task_id = node.id
             rec = self._tasks[task_id]
@@ -1124,7 +1142,7 @@ class DynamicChildScheduler:
                     blocker=rec.blocker, moment=now,
                 )
                 continue
-            if issue_ctx and used_issue[issue_ctx] >= self.budget.max_per_issue:
+            if issue_ctx and used_issue[(repo_ctx, issue_ctx)] >= self.budget.max_per_issue:
                 rec.blocker = DenyReason.PER_ISSUE_LIMIT.value
                 self._emit_task_telemetry(
                     rec, EventType.BLOCKER, state=LifecycleState.BLOCKED.value,
@@ -1192,7 +1210,7 @@ class DynamicChildScheduler:
             used_global += 1
             used_repo[repo_ctx] += 1
             if issue_ctx:
-                used_issue[issue_ctx] += 1
+                used_issue[(repo_ctx, issue_ctx)] += 1
             leases.append(lease)
             self.audit_log.append(
                 {

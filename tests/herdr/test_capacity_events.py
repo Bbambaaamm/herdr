@@ -1,7 +1,7 @@
 import hashlib
 import json
 import os
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -177,6 +177,29 @@ def test_replay_rejects_receipt_issued_under_old_capacity_floor() -> None:
     )
     with pytest.raises((EvidenceError, ValueError), match="threshold"):
         bridge._sample(high_policy, raw, old_receipt, now=NOW)
+
+
+@pytest.mark.parametrize("field", ["floor", "start_guard"])
+def test_recorded_recovery_cannot_resolve_under_raised_threshold(host, tmp_path, field):
+    store = EvidenceStore(tmp_path)
+    bridge.record_host_observation(store, POLICY, now=NOW)
+    recovery = report(at=NOW, available=REQUIRED + 1)
+    host[:] = [recovery, receipt(recovery, at=NOW)]
+    bridge.record_host_observation(store, POLICY, now=NOW + 1)
+    assert bridge.replay_recorded(store, POLICY, now=NOW + 1)["incident"]["state"] == "RESOLVED"
+    stronger = replace(ATTESTOR, **{field: getattr(ATTESTOR, field) + 1024})
+    policy = replace(POLICY, attestor=stronger)
+    assert bridge.canary(policy, now=NOW + 1)["status"] == bridge.BLOCKED
+    with pytest.raises(IncidentError, match="threshold"):
+        bridge.replay_recorded(EvidenceStore(tmp_path), policy, now=NOW + 1)
+
+
+@pytest.mark.parametrize("field", ["required_bytes", "available_bytes"])
+def test_replay_requires_integer_counters_like_live_attestation(field):
+    raw = report(available=REQUIRED - 1)
+    altered = receipt(raw, **{field: float(json.loads(raw)[field])})
+    with pytest.raises(IncidentError, match="receipt identity"):
+        bridge._sample(POLICY, raw, altered, now=NOW)
 
 
 def test_record_host_observation_capped_at_canonical_attestation_age(tmp_path, monkeypatch):

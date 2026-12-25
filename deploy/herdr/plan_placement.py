@@ -28,6 +28,7 @@ from herdr.placement import (  # noqa: E402
     DryRunReservationLedger,
     PlacementRequest,
     PlacementStatus,
+    unavailable_peers,
 )
 
 BUNDLE_SCHEMA = "herdr-distributed-inventory-bundle-1"
@@ -62,6 +63,8 @@ def _load_bundle(
     max_age_seconds: int,
     now_epoch: int,
     expected_policy_sha256: str,
+    *,
+    allow_unavailable_peers: bool = False,
 ) -> tuple[dict, list]:
     bundle = _load_json(raw, path)
     if bundle.get("schema_version") != BUNDLE_SCHEMA:
@@ -73,7 +76,7 @@ def _load_bundle(
     if bundle.get("policy_sha256") != expected_policy_sha256:
         raise ValueError("bundle_policy_sha256_mismatch")
     errors = bundle.get("collection_errors")
-    if not isinstance(errors, list) or errors:
+    if not isinstance(errors, list) or (errors and not allow_unavailable_peers):
         raise ValueError("bundle_has_collection_errors")
     hosts = bundle.get("hosts")
     if not isinstance(hosts, list) or not hosts:
@@ -84,7 +87,8 @@ def _load_bundle(
     host_ids = [str(host.get("host_id")) for host in hosts]
     if len(host_ids) != len(set(host_ids)):
         raise ValueError("bundle_has_duplicate_host_ids")
-    if set(host_ids) != set(policy.hosts):
+    missing = unavailable_peers(bundle, policy, now_epoch, max_age_seconds)
+    if set(host_ids) != set(policy.hosts) - set(missing):
         raise ValueError("bundle_host_set_does_not_match_policy")
     bundle_policy_sha256 = str(bundle["policy_sha256"])
     clean_hosts: list[dict[str, object]] = []
@@ -117,20 +121,29 @@ def _load_bundle(
         if host.planning_reserve_bytes != config.planning_reserve_bytes:
             raise ValueError("bundle_planning_reserve_mismatch")
     demand = bundle.get("demand")
-    if isinstance(demand, dict):
-        queue = demand.get("queue")
-        if isinstance(queue, dict):
-            observed = queue.get("observed_at_epoch")
-            if observed is None:
-                if demand.get("active_tasks_known") is True:
-                    raise ValueError("bundle_queue_observation_invalid")
-            else:
-                observed = int(observed)
-                if (
-                    now_epoch - observed > QUEUE_MAX_AGE_SECONDS
-                    or observed - now_epoch > QUEUE_SKEW_SECONDS
-                ):
-                    raise ValueError("bundle_queue_stale")
+    if not isinstance(demand, dict):
+        raise ValueError("bundle_demand_invalid")
+    task_ids = demand.get("known_active_task_ids", [])
+    if not isinstance(task_ids, list) or any(not isinstance(item, str) for item in task_ids):
+        raise ValueError("bundle_active_ids_invalid")
+    registry = demand.get("admission_registry")
+    if isinstance(registry, dict) and registry.get("observed_at_epoch") is not None:
+        observed = registry["observed_at_epoch"]
+        if type(observed) is not int or not -QUEUE_SKEW_SECONDS <= now_epoch - observed <= QUEUE_MAX_AGE_SECONDS:
+            raise ValueError("bundle_admission_registry_stale")
+    queue = demand.get("queue")
+    if isinstance(queue, dict):
+        observed = queue.get("observed_at_epoch")
+        if observed is None:
+            if demand.get("active_tasks_known") is True:
+                raise ValueError("bundle_queue_observation_invalid")
+        else:
+            observed = int(observed)
+            if (
+                now_epoch - observed > QUEUE_MAX_AGE_SECONDS
+                or observed - now_epoch > QUEUE_SKEW_SECONDS
+            ):
+                raise ValueError("bundle_queue_stale")
     return bundle, inventories
 
 
@@ -165,7 +178,7 @@ def _write_atomic(path: Path, payload: dict[str, Any]) -> None:
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
     try:
-        os.fchmod(descriptor, 0o644)
+        os.fchmod(descriptor, 0o600)
         with os.fdopen(descriptor, "wb") as handle:
             descriptor = -1
             handle.write(body)
@@ -191,6 +204,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--request", help="single JSON PlacementRequest object")
     parser.add_argument("--now-epoch", type=int)
     parser.add_argument("--max-age-seconds", type=int, default=300)
+    parser.add_argument("--allow-unavailable-peers", action="store_true",
+                        help="Plan independent work during validated worker transport outages")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args(argv)
@@ -222,23 +237,32 @@ def main(argv: list[str] | None = None) -> int:
             args.max_age_seconds,
             now_epoch,
             hashlib.sha256(policy_bytes).hexdigest(),
+            allow_unavailable_peers=args.allow_unavailable_peers,
         )
         specs = _task_specs(args)
         requests = [PlacementRequest(**spec) for spec in specs]
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
         print(json.dumps({"error": str(error)}, sort_keys=True))
         return 2
 
+    unavailable = sorted(set(policy.hosts) - {host.host_id for host in hosts})
+    active_ids = set(bundle["demand"].get("known_active_task_ids", []))
     ledger = DryRunReservationLedger()
     decisions = []
     for request in requests:
+        missing_input = request.data_local_host in unavailable
+        already_active = request.task_id in active_ids
         decision = ledger.try_place(
-            hosts,
+            () if missing_input or already_active else hosts,
             request,
             policy,
             now_epoch,
             args.max_age_seconds,
         )
+        if already_active:
+            decision = dataclasses.replace(decision, reasons=("task_already_active",))
+        elif missing_input:
+            decision = dataclasses.replace(decision, reasons=("data_source_unavailable",))
         record = dataclasses.asdict(decision)
         reservation_id = None
         if decision.status is PlacementStatus.SELECTED:
@@ -263,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
             "requested": len(decisions),
             "selected": selected,
             "blocked": blocked,
+            "unavailable_peers": unavailable,
             "dry_run": True,
             "admission_required": True,
             "recheck_before_reservation": True,

@@ -510,6 +510,21 @@ def inspect_hermes_security_surface() -> dict[str, Any]:
     except Exception as exc:
         raise HermesCompatibilityError(f"required Hermes modules unavailable: {exc}") from exc
 
+    try:
+        from tools import calls as canonical_calls
+    except ImportError:
+        canonical_calls = None
+    candidate = canonical_calls is not None
+    if candidate:
+        from .hermes_sdk_migration import (
+            MigrationContractError, candidate_tool_call_owners,
+            validate_candidate_dispatch,
+        )
+        try:
+            candidate_tool_call_owners(model_tools, canonical_calls)
+        except MigrationContractError as exc:
+            raise HermesCompatibilityError(str(exc)) from exc
+
     params = inspect.signature(model_tools.handle_function_call).parameters
     required_params = {
         "function_name",
@@ -531,14 +546,25 @@ def inspect_hermes_security_surface() -> dict[str, Any]:
         "tool_call_id", "execute", "scope_block", "display_index",
         "middleware_trace", "begin_execution", "authorization_gate",
     }
+    if candidate:
+        try:
+            validate_candidate_dispatch(
+                tool_executor._run_agent_tool_execution_middleware,
+                tool_executor._dispatch_authorized_once,
+                connectors.dispatch_connector_call,
+            )
+        except (AttributeError, MigrationContractError) as exc:
+            raise HermesCompatibilityError("candidate dispatch surface drifted") from exc
     seam = getattr(tool_executor, "_run_agent_tool_execution_middleware", None)
     if not callable(seam) or tuple(inspect.signature(seam).parameters) != (
         "agent", "function_name", "function_args", "effective_task_id", "tool_call_id",
         "execute", "scope_block", "display_index", "middleware_trace",
         "begin_execution", "authorization_gate",
-    ):
+    ) + (("emit_tool_start",) if candidate else ()):
         raise HermesCompatibilityError("agent tool-execution seam drifted")
     seam_params = inspect.signature(seam).parameters
+    if candidate:
+        audited.add("emit_tool_start")
     if set(seam_params) != audited or any(
         seam_params[name].kind is not inspect.Parameter.KEYWORD_ONLY
         for name in audited if name != "agent"
@@ -548,7 +574,7 @@ def inspect_hermes_security_surface() -> dict[str, Any]:
     if not callable(dispatch_once) or tuple(inspect.signature(dispatch_once).parameters) != (
         "agent", "state", "ref", "execute", "scope_block", "display_index",
         "begin_execution", "authorization_gate",
-    ):
+    ) + (("emit_tool_start",) if candidate else ()):
         raise HermesCompatibilityError("agent authorized-dispatch seam drifted")
     if not callable(getattr(connectors, "dispatch_connector_call", None)):
         raise HermesCompatibilityError("connector dispatch unavailable")
@@ -622,6 +648,7 @@ def inspect_hermes_security_surface() -> dict[str, Any]:
         "task_path_resolver": True,
         "hosted_ocr_disabled_under_guard": True,
         "security_authority": "herdr_dispatch_guard",
+        "candidate_hermes_1": candidate,
     }
 
 
@@ -1232,7 +1259,18 @@ def install_hermes_guard(guard: InvocationGuard, *, private_sdk_policy=None,
 
     installation._remember(tool_executor, "_run_agent_tool_execution_middleware", guarded_agent_execution)
 
+    # Hermes 1.0 executes through tools.calls; model_tools is only a facade.
+    # Require the facade and canonical owner to share one original callable
+    # before patching either reference. Older Hermes has no canonical module.
+    try:
+        from tools import calls as canonical_calls
+    except ImportError:
+        canonical_calls = None
     original_handle = model_tools.handle_function_call
+    if canonical_calls is not None:
+        if canonical_calls.handle_function_call is not original_handle:
+            installation.uninstall()
+            raise HermesCompatibilityError("canonical tool-call alias drifted")
 
     @functools.wraps(original_handle)
     def guarded_handle(
@@ -1268,6 +1306,8 @@ def install_hermes_guard(guard: InvocationGuard, *, private_sdk_policy=None,
 
         return original_handle(function_name, checked, task_id, *args, **kwargs)
 
+    if canonical_calls is not None:
+        installation._remember(canonical_calls, "handle_function_call", guarded_handle)
     installation._remember(model_tools, "handle_function_call", guarded_handle)
 
     # Patch the class, not only the singleton instance: any alternate ToolRegistry
@@ -1316,22 +1356,34 @@ def install_hermes_guard(guard: InvocationGuard, *, private_sdk_policy=None,
         name: str,
         arguments: Mapping[str, Any] | None,
         tool_call_id: str | None = None,
+        turn_id: str | None = None,
+        task_id: str | None = None,
     ) -> Any:
         try:
+            if surface.get("candidate_hermes_1"):
+                if cli_invocation_binding is None:
+                    raise PolicyDenied("connector_turn_binding_required")
+                cli_invocation_binding.caller_turn_id(turn_id)
             canonical = guard.canonical_tool(name)
             digest = _call_digest(canonical, arguments)
             already = _AUTHORIZED_CALL.get()
             _, checked = guard.authorize_tool_call(
                 canonical,
                 arguments,
-                caller_task_id=(caller_task_id(None) if cli_invocation_binding is not None
-                                else guard.grant.identity.task_id),
+                caller_task_id=(caller_task_id(task_id) if cli_invocation_binding is not None
+                                else (task_id or guard.grant.identity.task_id)),
                 consume_approval=(already != (guard.grant.hash, canonical, digest)),
             )
         except PolicyDenied as exc:
             return _denied_result(exc.reason, exc.detail)
         except (SecurityError, TypeError, ValueError):
             return _denied_result("security_contract_invalid")
+        if surface.get("candidate_hermes_1"):
+            return original_connector_call(
+                name, checked, tool_call_id, turn_id=turn_id, task_id=task_id,
+            )
+        if turn_id is not None or task_id is not None:
+            return _denied_result("connector_identity_unsupported")
         return original_connector_call(name, checked, tool_call_id)
 
     installation._remember(

@@ -10,33 +10,58 @@ REMOTE_NAME="${HERMES_OFFSITE_REMOTE_NAME:-hermes-gdrive}"
 REMOTE_DIR="${HERMES_OFFSITE_REMOTE_DIR:-quantlab-staging-01}"
 REMOTE="$REMOTE_NAME:$REMOTE_DIR"
 
-if ! "$RCLONE" listremotes 2>/dev/null | grep -Fxq "$REMOTE_NAME:"; then
-  echo "Remote '$REMOTE_NAME' is not configured." >&2
-  exit 3
-fi
-
-LATEST_META="$(ls -1t "$OUT_DIR"/hermes-offsite-full-*.meta 2>/dev/null | head -n 1)"
-if [[ -z "$LATEST_META" ]]; then
-  echo "No encrypted off-site package found." >&2
-  exit 4
-fi
-ENCRYPTED_NAME="$(awk -F= '$1=="encrypted_file"{print $2}' "$LATEST_META")"
+fail() { printf '%s\n' "$1" >&2; exit 5; }
+digest() { sha256sum | awk '{print $1}'; }
+[[ -d "$OUT_DIR" && ! -L "$OUT_DIR" && ! -L "$STATE_DIR" ]] || fail unsafe_directory
+# Serialize with preparation. An in-progress package cannot be selected.
+exec 9<"$OUT_DIR"
+flock -n 9 || fail offsite_busy
+"$RCLONE" listremotes 2>/dev/null | grep -Fx "$REMOTE_NAME:" >/dev/null || fail remote_unavailable
+shopt -s nullglob
+LATEST_META=""
+for candidate in "$OUT_DIR"/hermes-offsite-full-*.meta; do
+  [[ -f "$candidate" && ! -L "$candidate" ]] || fail unsafe_metadata
+  if [[ -z "$LATEST_META" || "$candidate" -nt "$LATEST_META" ]]; then
+    LATEST_META="$candidate"
+  fi
+done
+[[ -n "$LATEST_META" && -s "$LATEST_META" ]] || fail missing_metadata
+META_NAME="${LATEST_META##*/}"
+[[ "$META_NAME" =~ ^hermes-offsite-full-[0-9]{8}-[0-9]{6}\.meta$ ]] || fail invalid_metadata_name
+# Derive the object path from the approved basename, never from file contents.
+ENCRYPTED_NAME="${META_NAME%.meta}.tar.gz.enc"
 ENCRYPTED="$OUT_DIR/$ENCRYPTED_NAME"
-META_NAME="$(basename "$LATEST_META")"
-[[ -s "$ENCRYPTED" ]] || { echo "Missing $ENCRYPTED" >&2; exit 5; }
+[[ -f "$ENCRYPTED" && ! -L "$ENCRYPTED" && -s "$ENCRYPTED" ]] || fail unsafe_ciphertext
+META_SHA="$(digest < "$LATEST_META")"
+ENCRYPTED_SHA="$(digest < "$ENCRYPTED")"
+field() { awk -v key="$1" -F= '$1==key {print substr($0,length(key)+2); n++} END {exit n!=1}' "$LATEST_META"; }
+EXPECTED_NAME="$(field encrypted_file)"
+EXPECTED_SHA="$(field encrypted_sha256)"
+EXPECTED_BYTES="$(field encrypted_bytes)"
+SOURCE="$(field source_backup)"
+[[ "$SOURCE" =~ ^hermes-backup-auto-[0-9]{8}-[0-9]{6}\.zip$ ]] || fail invalid_source
+[[ "$EXPECTED_NAME" == "$ENCRYPTED_NAME" && "$EXPECTED_SHA" == "$ENCRYPTED_SHA" &&
+   "$EXPECTED_BYTES" == "$(stat -c %s "$ENCRYPTED")" ]] || fail local_mismatch
 
-"$RCLONE" copyto "$ENCRYPTED" "$REMOTE/$ENCRYPTED_NAME" \
-  --immutable --transfers 1 --checkers 4
-"$RCLONE" copyto "$LATEST_META" "$REMOTE/$META_NAME" \
-  --immutable --transfers 1 --checkers 4
+for object in "$ENCRYPTED_NAME" "$META_NAME"; do
+  "$RCLONE" copyto "$OUT_DIR/$object" "$REMOTE/$object" --immutable --transfers 1 --checkers 4
+done
 
-"$RCLONE" check "$OUT_DIR" "$REMOTE" \
-  --include "$ENCRYPTED_NAME" --include "$META_NAME" \
-  --one-way --size-only
-
+# Read back both remote byte streams. pipefail also rejects a partial rclone
+# transfer, even if the expected bytes happened to arrive before exit failure.
+verify() {
+  local got
+  got="$("$RCLONE" cat "$REMOTE/$1" | digest)"
+  [[ "$got" == "$2" && -f "$OUT_DIR/$1" && ! -L "$OUT_DIR/$1" &&
+     "$(digest < "$OUT_DIR/$1")" == "$2" ]] || fail verification_failed
+}
+verify "$ENCRYPTED_NAME" "$ENCRYPTED_SHA"
+verify "$META_NAME" "$META_SHA"
 mkdir -p "$STATE_DIR"
-printf 'uploaded_utc=%s\nremote=%s\nencrypted=%s\nmetadata=%s\n' \
+MARKER="$(mktemp "$STATE_DIR/.offsite-marker-XXXXXXXX")"
+trap 'rm -f -- "$MARKER"' EXIT
+printf 'uploaded_utc=%s\nremote=%s\nencrypted=%s\nmetadata=%s\nencrypted_sha256=%s\nmetadata_sha256=%s\nsource_backup=%s\n' \
   "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$REMOTE" "$ENCRYPTED_NAME" "$META_NAME" \
-  > "$STATE_DIR/offsite-last-upload.txt"
-chmod 600 "$STATE_DIR/offsite-last-upload.txt"
-cat "$STATE_DIR/offsite-last-upload.txt"
+  "$ENCRYPTED_SHA" "$META_SHA" "$SOURCE" > "$MARKER"
+mv -fT -- "$MARKER" "$STATE_DIR/offsite-last-upload.txt"
+echo "offsite_hash_readback_verified"

@@ -103,6 +103,8 @@ class TaskKindPolicy:
     allowed_roles: tuple[str, ...]
     required_writable_paths: tuple[str, ...] = ()
     requires_data_locality: bool = False
+    # A missing required mount must not spill data onto its parent filesystem.
+    required_mount: str | None = None
 
 
 @dataclass(frozen=True)
@@ -162,6 +164,7 @@ def _host_config(host_id: str, value: Any) -> HostRoleConfig:
 
 
 def _task_kind(name: str, value: Any) -> TaskKindPolicy:
+    pinned = isinstance(value, dict) and "required_mount" in value
     data = _exact(
         value,
         {
@@ -169,7 +172,7 @@ def _task_kind(name: str, value: Any) -> TaskKindPolicy:
             "allowed_roles",
             "required_writable_paths",
             "requires_data_locality",
-        },
+        } | ({"required_mount"} if pinned else set()),
         f"task_kind:{name}",
     )
     preferred = _string_tuple(data["preferred_roles"], f"task_kind:{name}:preferred_roles")
@@ -184,10 +187,18 @@ def _task_kind(name: str, value: Any) -> TaskKindPolicy:
     for path in probes:
         if not path.startswith("/") or ".." in Path(path).parts:
             raise PolicyError(f"task_kind:{name}_has_an_unsafe_writable_path")
+    mount = None
+    if pinned:
+        mount = _text(data["required_mount"], f"task_kind:{name}:required_mount")
+        if (not mount.startswith("/") or mount.startswith("//") or "\x00" in mount
+                or ".." in Path(mount).parts or str(Path(mount)) != mount
+                or not probes or not all(Path(path).is_relative_to(mount) for path in probes)):
+            raise PolicyError(f"task_kind:{name}_invalid_required_mount")
     return TaskKindPolicy(
         preferred_roles=preferred,
         allowed_roles=allowed,
         required_writable_paths=probes,
+        required_mount=mount,
         requires_data_locality=_boolean(
             data["requires_data_locality"], f"task_kind:{name}:requires_data_locality"
         ),

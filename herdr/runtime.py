@@ -20,7 +20,11 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from .fleet_admission import FleetAdmission
+    from .placement import PlacementRequest
 
 from herdr.admission import (
     AdmissionControl,
@@ -415,6 +419,9 @@ class AdmissionRegistry:
     """Cross-runtime durable child-slot registry requiring explicit release."""
 
     path: Path = DEFAULT_ADMISSION_REGISTRY
+    # Set only by the protected host composition. No environment or request
+    # switch can enable remote execution.
+    fleet: FleetAdmission | None = None
 
     def _read(self) -> list[dict[str, object]]:
         if not self.path.exists():
@@ -437,6 +444,9 @@ class AdmissionRegistry:
                 or not isinstance(item.get("lease_until"), (int, float))
             ):
                 raise HerdrRuntimeError("admission_registry_invalid", "invalid registry entry")
+            if "kind" in item or "reservation_id" in item:
+                from .fleet_admission import validate_entry
+                validate_entry(item)
             entries.append(dict(item))
         return entries
 
@@ -445,7 +455,9 @@ class AdmissionRegistry:
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         with tmp.open("w", encoding="utf-8") as handle:
             handle.write(json.dumps(
-                {"version": 1, "entries": list(entries)},
+                {"version": 1, "entries": list(entries),
+                 **({"observed_at_epoch": int(time.time())} if any(
+                      e.get("kind") == "fleet" for e in entries) else {})},
                 sort_keys=True,
                 separators=(",", ":"),
             ) + "\n")
@@ -467,6 +479,132 @@ class AdmissionRegistry:
         fcntl.flock(fd, fcntl.LOCK_EX)
         return fd
 
+    @staticmethod
+    def _check_budget(admission, identity, spec, usage, child_tools, entries):
+        registry_repo: dict[str, int] = {}
+        registry_issue: dict[tuple[str, str], int] = {}
+        for entry in entries:
+            repo = str(entry["repo"])
+            issue = str(entry["issue"])
+            registry_repo[repo] = registry_repo.get(repo, 0) + 1
+            key = (repo, issue)
+            registry_issue[key] = registry_issue.get(key, 0) + 1
+
+        combined = ResourceUsage(
+            active_agents=max(usage.active_agents, len(entries)),
+            agents_per_repo={
+                **usage.agents_per_repo,
+                identity.repo: max(
+                    usage.agents_per_repo.get(identity.repo, 0),
+                    registry_repo.get(identity.repo, 0),
+                ),
+            },
+            agents_per_issue={
+                **usage.agents_per_issue,
+                (identity.repo, identity.issue): max(
+                    usage.agents_per_issue.get((identity.repo, identity.issue), 0),
+                    registry_issue.get((identity.repo, identity.issue), 0),
+                ),
+            },
+            cpu=usage.cpu,
+            ram=usage.ram,
+            queue_depth=usage.queue_depth,
+            elapsed_seconds=usage.elapsed_seconds,
+            swap_risk=usage.swap_risk,
+            load1=usage.load1,
+            logical_cpus=usage.logical_cpus,
+            total_ram_bytes=usage.total_ram_bytes,
+            mem_available_bytes=usage.mem_available_bytes,
+        )
+        decision = admission.check(identity, spec, combined, child_tools)
+        if isinstance(decision, AdmissionDenyDecision):
+            raise HerdrRuntimeError("child_admission_denied", decision.reason.value)
+
+
+    def capacity_snapshot(self):
+        """Consistent read-only export for the inventory collector."""
+        fd = self._lock_fd()
+        try:
+            entries = self._read()
+            return {"version": 1, "entries": entries, "observed_at_epoch": int(time.time())}
+        finally:
+            os.close(fd)
+
+    def reserve_on_fleet(self, scheduler: DynamicChildScheduler, admission: AdmissionControl,
+                         lease: _Lease, request: PlacementRequest) -> dict:
+        """Select a permitted host and persist the hold in the existing registry.
+
+        Called by the host on a freshly claimed child before any handoff.
+        No fallback to the local pane path. An uncertain write or delivery is
+        reconciled by the host against the same run and fence, never replayed.
+        """
+        from .fleet_admission import FleetBlocked, validate_entry
+        if self.fleet is None:
+            raise FleetBlocked("fleet_authority_unavailable")
+        fd = self._lock_fd()
+        try:
+            entries = self._read()
+            rec = scheduler.record_for(lease.task_id)
+            def current():
+                return (rec.state is LifecycleState.RUNNING and rec.lease == lease
+                        and rec.agent_id == lease.agent_id and rec.run_token
+                        and rec.attempt_state == "accepted" and rec.parent_task_id
+                        and not rec.economic_delivery_attempted and not rec.pane_split_started
+                        and rec.execution_pane is None and not rec.cleanup_complete
+                        and scheduler.current_time() < lease.lease_until)
+            if not current():
+                raise FleetBlocked("stale_or_ineligible_child_claim")
+            _child_toolsets(rec.node.tools)
+            _validate_child_permissions(rec.node.permissions)
+            parent = scheduler.task_node(rec.parent_task_id)
+            identity = AgentIdentity(role=rec.node.role, repo=rec.repo, issue=rec.issue,
+                parent_role=parent.role, parent_tools=frozenset(parent.tools),
+                paper_only=rec.policy_profile in {"quantlab", "quantlab-paper"})
+            spec = TaskGraphSpec(*scheduler.graph_dimensions(), root_task=rec.parent_task_id)
+            attempt = dict(agent_id=lease.agent_id, repo=rec.repo, issue=rec.issue,
+                task_id=lease.task_id, fencing_token=lease.fencing_token,
+                lease_until=lease.lease_until, run_token=rec.run_token)
+            row, usage = self.fleet.bind(request, attempt, entries, scheduler.current_time)
+            validate_entry(row)
+            self._check_budget(admission, identity, spec, usage, rec.node.tools, entries)
+            if (not current() or rec.run_token != row["run_token"]
+                    or scheduler.current_time() - row["measured_at_epoch"] > self.fleet.max_age_seconds):
+                raise FleetBlocked("stale_before_reservation")
+            self._write([*entries, row])
+            return row
+        finally:
+            os.close(fd)
+
+    def release_on_fleet(self, reservation_id: str, receipt: object, *,
+                         scheduler: DynamicChildScheduler) -> None:
+        """A fence match alone never proves that a remote worker has exited."""
+        from .fleet_admission import FleetBlocked
+        from .canonical_case_recovery import require_case_admission_release
+        fd = self._lock_fd()
+        try:
+            entries = self._read()
+            matches = [e for e in entries if e.get("kind") == "fleet"
+                       and e["reservation_id"] == reservation_id]
+            if len(matches) != 1 or self.fleet is None:
+                raise FleetBlocked("unknown_fleet_reservation")
+            entry = matches[0]
+            require_case_admission_release(entry)
+            if self.fleet.authority.exited_and_settled(dict(entry), receipt) is not True:
+                raise FleetBlocked("fleet_exit_or_settlement_unproven")
+            # A host exit alone must never reopen a still-dispatchable claim.
+            rec = scheduler.record_for(entry["task_id"])
+            if (rec.lease is not None or rec.state not in (
+                    LifecycleState.DONE, LifecycleState.FAILED,
+                    LifecycleState.CANCELLED, LifecycleState.BLOCKED)
+                    or (rec.run_token, rec.agent_id, rec.fencing_token, rec.repo, rec.issue)
+                    != tuple(entry[k] for k in ("run_token", "agent_id", "fencing_token", "repo", "issue"))
+                    or (rec.delegation_key is not None and
+                        (rec.attempt_state != "terminal" or not rec.cleanup_complete))):
+                raise FleetBlocked("central_exit_unproven")
+            self._write([e for e in entries if e is not entry])
+        finally:
+            os.close(fd)
+
     def reserve(
         self,
         admission: AdmissionControl,
@@ -481,6 +619,10 @@ class AdmissionRegistry:
         fd = self._lock_fd()
         try:
             existing = self._read()
+            if self.fleet is not None or any(entry.get("kind") == "fleet" and
+                    (entry["agent_id"] == lease.agent_id or entry["task_id"] == lease.task_id)
+                    for entry in existing):
+                raise HerdrRuntimeError("fleet_admission_required", lease.task_id)
             if any(entry["agent_id"] == lease.agent_id and
                    (entry["task_id"], entry["fencing_token"]) !=
                    (lease.task_id, lease.fencing_token) for entry in existing):
@@ -490,44 +632,7 @@ class AdmissionRegistry:
                 for entry in existing
                 if entry["agent_id"] != lease.agent_id
             ]
-            registry_repo: dict[str, int] = {}
-            registry_issue: dict[tuple[str, str], int] = {}
-            for entry in entries:
-                repo = str(entry["repo"])
-                issue = str(entry["issue"])
-                registry_repo[repo] = registry_repo.get(repo, 0) + 1
-                key = (repo, issue)
-                registry_issue[key] = registry_issue.get(key, 0) + 1
-
-            combined = ResourceUsage(
-                active_agents=max(usage.active_agents, len(entries)),
-                agents_per_repo={
-                    **usage.agents_per_repo,
-                    identity.repo: max(
-                        usage.agents_per_repo.get(identity.repo, 0),
-                        registry_repo.get(identity.repo, 0),
-                    ),
-                },
-                agents_per_issue={
-                    **usage.agents_per_issue,
-                    (identity.repo, identity.issue): max(
-                        usage.agents_per_issue.get((identity.repo, identity.issue), 0),
-                        registry_issue.get((identity.repo, identity.issue), 0),
-                    ),
-                },
-                cpu=usage.cpu,
-                ram=usage.ram,
-                queue_depth=usage.queue_depth,
-                elapsed_seconds=usage.elapsed_seconds,
-                swap_risk=usage.swap_risk,
-                load1=usage.load1,
-                logical_cpus=usage.logical_cpus,
-                total_ram_bytes=usage.total_ram_bytes,
-                mem_available_bytes=usage.mem_available_bytes,
-            )
-            decision = admission.check(identity, spec, combined, child_tools)
-            if isinstance(decision, AdmissionDenyDecision):
-                raise HerdrRuntimeError("child_admission_denied", decision.reason.value)
+            self._check_budget(admission, identity, spec, usage, child_tools, entries)
             entries.append(
                 {
                     "agent_id": lease.agent_id,
@@ -553,6 +658,8 @@ class AdmissionRegistry:
             for entry in entries:
                 if (entry["agent_id"] == agent_id and (task_id is None or
                         (entry["task_id"], entry["fencing_token"]) == (task_id, fencing_token))):
+                    if entry.get("kind") == "fleet":
+                        raise HerdrRuntimeError("fleet_exit_required", agent_id)
                     require_case_admission_release(entry)
             entries = [entry for entry in entries if not (
                 entry["agent_id"] == agent_id and

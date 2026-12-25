@@ -499,7 +499,7 @@ def test_inode_reserve_is_subtracted_from_each_candidate(tmp_path):
         inode_reserve=4000,
     )
     assert decision.status is PlacementStatus.SELECTED
-    assert decision.candidates[0].inode_headroom == 2000
+    assert decision.candidates[0].inode_headroom == 6000 - 4000 - 1001
 
 
 def test_disk_choice_prefers_largest_headroom_and_respects_data_mount(tmp_path):
@@ -1017,3 +1017,65 @@ def test_placement_engine_enforces_configured_host_roles_without_policy_hash(tmp
     assert "host_policy_task_kind_mismatch" in reasons
     assert "task_kind_not_allowed" in reasons
     assert "role_not_allowed" in reasons
+
+
+def test_nonlocal_copy_occupies_space_once_and_headroom_is_after_admission(tmp_path):
+    policy = load_distributed_policy(_write_policy(
+        tmp_path, _policy(max_data_transfer_bytes=2*GIB),
+    ))
+    host = _inventory(available_disk=12*GIB)
+    req = _request(data_bytes_to_copy=2*GIB)
+    ledger = DryRunReservationLedger()
+    decision = ledger.try_place([host], req, policy, NOW, 300)
+    assert decision.reservation_plan.disk_bytes == 12*GIB
+    assert decision.candidates[0].disk_headroom_bytes == 0
+    assert ledger.try_place(
+        [host], _request(task_id="another", required_disk_bytes=1), policy, NOW, 300,
+    ).status == PlacementStatus.BLOCKED
+    assert select_host([_inventory(available_disk=12*GIB-1)], req, policy, NOW, 300).status == PlacementStatus.BLOCKED
+    local = select_host([host], replace(req, data_local_host="worker"), policy, NOW, 300)
+    assert local.reservation_plan.disk_bytes == 10*GIB
+    assert local.candidates[0].disk_headroom_bytes == 2*GIB
+
+
+def test_deny_duplicate_physical_machine_and_wrong_hostname(tmp_path):
+    host = _inventory()
+    other = replace(_inventory("second"), machine_id=host.machine_id)
+    assert _select(tmp_path, [host, other]).reasons == ("duplicate_machine_ids",)
+    mismatch = _select(tmp_path, [replace(host, hostname="unknown")])
+    assert "host_policy_hostname_mismatch" in mismatch.blocked_hosts[0].reasons
+
+
+@pytest.mark.parametrize("kind", [
+    "backup", "large_artifact", "inactive_archive", "historical_log", "recovery_data",
+])
+def test_real_storage_policy_never_spills_onto_worker02_root(kind):
+    policy = load_distributed_policy(Path(__file__).resolve().parents[2] / "deploy/herdr/distributed-policy.json")
+    config = policy.hosts["worker02"]
+    disk = _inventory().disks[0]
+    root = replace(disk, mount="/")
+    mount = "/srv/herdr-data"
+    data = replace(disk, mount=mount, available_bytes=21*GIB, device=200, fsid=201)
+    storage = _inventory(
+        "worker02", hostname=config.hostname, roles=config.roles,
+        allowed_task_kinds=config.allowed_task_kinds, planning_reserve_bytes=config.planning_reserve_bytes,
+        writable_paths=config.writable_probe_paths,
+    )
+
+    def plan(*disks, requested=None):
+        return select_host(
+            [replace(storage, disks=disks)], _request(task_kind=kind, data_mount=requested),
+            policy, NOW, 300,
+        )
+
+    for requested in (None, mount):
+        decision = plan(root, data, requested=requested)
+        assert decision.selected_disk == decision.reservation_plan.mount == mount
+        assert decision.candidates[0].disk_headroom_bytes == GIB
+    assert plan(root).status == PlacementStatus.BLOCKED
+    assert plan(data).status == PlacementStatus.BLOCKED
+    assert plan(root, data, requested="/").status == PlacementStatus.BLOCKED
+    assert plan(root, replace(data, available_bytes=19*GIB)).status == PlacementStatus.BLOCKED
+    assert plan(root, replace(root, mount=mount)).status == PlacementStatus.BLOCKED
+    nested = replace(root, mount=mount+"/incoming-herdrsvc")
+    assert plan(root, data, nested).status == PlacementStatus.BLOCKED

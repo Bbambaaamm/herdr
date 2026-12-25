@@ -34,6 +34,21 @@ def test_closed_finite_ownership_and_casefolded_ancestor_collisions():
     with pytest.raises(OwnershipError):ChildOwnership.from_json({**a.to_json(),"new_authority":True})
     with pytest.raises(OwnershipError):replace(a,write_scope=("scalar",))
 
+@pytest.mark.parametrize("kind,key", [
+    ("file", "README.md"), ("file", "herdr/admission.py"), ("directory", "src/nested"),
+])
+def test_root_write_scope_conflicts_with_repository_paths(tmp_path,kind,key):
+    owner=parent()
+    root=WriteScope("directory",".")
+    target=WriteScope(kind,key)
+    assert root.contains(target) and not target.contains(root)
+    assert root.overlaps(target) and target.overlaps(root)
+    assert not root.overlaps(WriteScope("resource",key))
+    store=registry(tmp_path)
+    store.reserve(owner,"first",replace(ownership(owner),write_scope=(root,)))
+    with pytest.raises(OwnershipError,match="write_scope_conflict"):
+        registry(tmp_path).reserve(owner,"second",replace(ownership(owner),write_scope=(target,)))
+
 def test_durable_claim_replays_without_rebinding_and_needs_host_release(tmp_path):
     store=registry(tmp_path);owner=parent();identity=child(owner)
     scope=ownership(owner,files=("src/one.py",))

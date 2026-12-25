@@ -83,30 +83,35 @@
     "backup": {
       "preferred_roles": ["archive", "storage"],
       "allowed_roles": ["storage", "archive"],
+      "required_mount": "/srv/herdr-data",
       "required_writable_paths": ["/srv/herdr-data/incoming-herdrsvc"],
       "requires_data_locality": false
     },
     "inactive_archive": {
       "preferred_roles": ["archive", "storage"],
       "allowed_roles": ["storage", "archive"],
+      "required_mount": "/srv/herdr-data",
       "required_writable_paths": ["/srv/herdr-data/incoming-herdrsvc"],
       "requires_data_locality": false
     },
     "historical_log": {
       "preferred_roles": ["archive", "storage"],
       "allowed_roles": ["storage", "archive"],
+      "required_mount": "/srv/herdr-data",
       "required_writable_paths": ["/srv/herdr-data/incoming-herdrsvc"],
       "requires_data_locality": false
     },
     "large_artifact": {
       "preferred_roles": ["archive", "storage"],
       "allowed_roles": ["storage", "archive"],
+      "required_mount": "/srv/herdr-data",
       "required_writable_paths": ["/srv/herdr-data/incoming-herdrsvc"],
       "requires_data_locality": false
     },
     "recovery_data": {
       "preferred_roles": ["recovery", "archive", "storage"],
       "allowed_roles": ["storage", "archive", "recovery"],
+      "required_mount": "/srv/herdr-data",
       "required_writable_paths": ["/srv/herdr-data/incoming-herdrsvc"],
       "requires_data_locality": false
     }

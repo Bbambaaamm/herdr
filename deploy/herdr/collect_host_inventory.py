@@ -4,7 +4,7 @@
 The collector probes every configured host with ``host_probe.py``, summarizes
 the existing queue/admission state, and writes one deterministic JSON bundle.
 It never dispatches, reserves, cleans, moves or admits work.  Collection errors
-are recorded, not hidden: the placement CLI refuses a bundle with errors.
+are retained. The default placement CLI refuses a bundle with errors.
 
 The remote transport is strict host-key checking and batch mode.  No password,
 passphrase or secret is read or printed by this collector.
@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import host_probe  # noqa: E402
+from herdr.placement import unavailable_peers  # noqa: E402
 from herdr.distributed_policy import (  # noqa: E402
     HostRoleConfig,
     DistributedPolicy,
@@ -166,6 +167,12 @@ def _collect_ssh(
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "remote_probe_timeout"}
     if completed.returncode != 0:
+        message = completed.stderr.strip()
+        if (completed.returncode == 255 and "\n" not in message
+                and message.startswith("ssh: connect to host ")
+                and message.endswith((": No route to host", ": Connection refused",
+                                      ": Connection timed out", ": Network is unreachable"))):
+            return {"ok": False, "error": "remote_probe_unreachable"}
         return {
             "ok": False,
             "error": f"remote_probe_exit_{completed.returncode}:{completed.stderr.strip()}",
@@ -218,6 +225,76 @@ def _queue_observed_epoch(queue: dict[str, Any]) -> int | None:
     return None
 
 
+def _unclaimed_pending(task: dict[str, Any]) -> bool:
+    """Only skip a pristine Scheduler.snapshot row, never a generic queued job."""
+    agent, fence = task.get("agent_id"), task.get("fencing_token")
+    return (
+        str(task.get("state")).lower() == "pending" and task.get("attempt_state") == "dispatching"
+        and "status" not in task and "scheduler_state" not in task
+        and isinstance(task.get("task_id"), str) and bool(task["task_id"])
+        and all(key in task and task[key] is None for key in (
+            "run_token", "ownership_reservation", "execution_agent",
+            "execution_pane", "execution_marker", "economic_delivery_attempted",
+            "pane_split_started", "idempotency_key",
+        ))
+        and task.get("observed_execution") == "unavailable"
+        and task.get("pre_delivery_agent_start_attempted") is False
+        and task.get("pre_delivery_pane_creation_attempted") is False
+        and type(task.get("attempts")) is int and task["attempts"] == 0
+        # submit() preallocates an identity and fence before dispatch.
+        and "agent_id" in task and type(fence) is int
+        and ((agent is None and fence == 0)
+             or (isinstance(agent, str) and bool(agent.strip()) and fence > 0))
+    )
+
+
+def _attempt_key(row: dict[str, Any]) -> tuple[str, str, str, int]:
+    fields = ("task_id", "agent_id", "run_token")
+    if (any(not isinstance(row.get(k), str) or not row[k].strip() for k in fields)
+            or type(row.get("fencing_token")) is not int or row["fencing_token"] <= 0):
+        raise ValueError("invalid_fleet_attempt")
+    return row["task_id"], row["agent_id"], row["run_token"], row["fencing_token"]
+
+
+def _match_fleet(
+    demand: dict[str, Any], active: list[dict[str, Any]],
+    entries: list[dict[str, Any]], now_epoch: int,
+) -> None:
+    """Correlate queue attempts one-to-one. Only the registry charges resources."""
+    fleet = [entry for entry in entries if entry.get("kind") == "fleet"]
+    if not fleet:
+        return
+    try:
+        if (not demand["reservations_known"] or not demand["queue"]
+                or not demand["queue"]["fresh"]
+                or demand["admission_registry"]["observed_at_epoch"] is None):
+            raise ValueError("fleet_observation_unavailable")
+        if any(str(row.get("status") or row.get("state") or "").lower() not in
+               ("running", "blocked", "review") for row in active):
+            raise ValueError("fleet_attempt_state_unknown")
+        attempts = {_attempt_key(row) for row in active}
+        reservations = {_attempt_key(row) for row in fleet}
+        if (attempts != reservations or len(attempts) != len(active)
+                or len({key[0] for key in reservations}) != len(fleet)
+                or len({key[1] for key in reservations}) != len(fleet)):
+            raise ValueError("fleet_attempt_mismatch")
+        leases = []
+        for row in fleet:
+            until = row.get("lease_until")
+            if (type(until) not in (int, float) or not math.isfinite(until) or until <= now_epoch
+                    or not isinstance(row.get("repo"), str) or not row["repo"]
+                    or not isinstance(row.get("issue"), str)):
+                raise ValueError("fleet_lease_invalid")
+            leases.append(until)
+    except (ValueError, OverflowError) as error:
+        demand["source"]["fleet_error"] = str(error)
+        demand["reservations_known"] = False
+        return
+    demand["active_tasks_known"] = True
+    demand["unassigned_active_tasks"] = 0
+    demand["earliest_fleet_expiry"] = min(leases)
+
+
 def _build_demand(
     queue_path: Path | None,
     admission_path: Path | None,
@@ -237,6 +314,7 @@ def _build_demand(
         "unassigned_active_tasks": 0,
         "known_active_task_ids": [],
     }
+    active: list[dict[str, Any]] = []
     if queue_path is not None:
         try:
             queue = json.loads(queue_path.read_bytes())
@@ -250,7 +328,6 @@ def _build_demand(
                 if not isinstance(tasks, list):
                     demand["source"]["queue_error"] = "queue_tasks_not_a_list"
                 else:
-                    active = []
                     for task in tasks:
                         if not isinstance(task, dict):
                             active.append({})
@@ -266,7 +343,14 @@ def _build_demand(
                             or task.get("state")
                             or ""
                         ).strip().lower()
-                        if state not in TERMINAL_STATES:
+                        # A parked task can retain its reservation and execution.
+                        # Never release a capacity hold from the state label alone.
+                        held = (task.get("ownership_reservation") is not None
+                                or task.get("observed_execution") in ("running", "unknown")
+                                or (state == "blocked" and bool(task.get("run_token"))))
+                        if held and task.get("cleanup_complete") is not True:
+                            active.append(task)
+                        elif state not in TERMINAL_STATES and not _unclaimed_pending(task):
                             active.append(task)
                     observed_at_epoch = _queue_observed_epoch(queue)
                     queue_fresh = (
@@ -324,12 +408,20 @@ def _build_demand(
                     demand["source"]["admission_error"] = "admission_entries_not_a_list"
                 else:
                     reservations: list[Reservation] = []
+                    identifiers: set[str] = set()
                     valid = True
                     for entry in entries:
                         if not isinstance(entry, dict):
                             valid = False
                             break
                         try:
+                            if (not isinstance(entry.get("reservation_id"), str)
+                                    or not entry["reservation_id"]
+                                    or entry["reservation_id"] in identifiers
+                                    or not isinstance(entry.get("host_id"), str)
+                                    or not entry["host_id"]):
+                                raise ValueError("invalid_reservation_identity")
+                            identifiers.add(entry["reservation_id"])
                             reservations.append(
                                 Reservation(
                                     reservation_id=str(entry["reservation_id"]),
@@ -363,10 +455,18 @@ def _build_demand(
                             demand["reservations_known"] = False
                         else:
                             demand["reservations_known"] = True
+                        observed = _queue_observed_epoch(admission)
+                        if (("observed_at" in admission or "observed_at_epoch" in admission)
+                                and (observed is None or not -QUEUE_SKEW_SECONDS
+                                     <= now_epoch - observed <= QUEUE_MAX_AGE_SECONDS)):
+                            demand["reservations_known"] = False
+                            demand["source"]["admission_error"] = "admission_observation_stale"
                         demand["admission_registry"] = {
                             "path": str(admission_path),
                             "entry_count": len(entries),
+                            "observed_at_epoch": observed,
                         }
+                        _match_fleet(demand, active, entries, now_epoch)
                     else:
                         demand["source"]["admission_error"] = "admission_entries_invalid"
         demand["source"]["admission_registry"] = str(admission_path) if admission_path is not None else None
@@ -472,7 +572,7 @@ def _write_atomic(path: Path, payload: dict[str, Any], *, force: bool) -> None:
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
     try:
-        os.fchmod(descriptor, 0o644)
+        os.fchmod(descriptor, 0o600)
         with os.fdopen(descriptor, "wb") as handle:
             descriptor = -1
             handle.write(body)
@@ -509,6 +609,8 @@ def main(argv: list[str] | None = None) -> int:
         default=Path.home() / ".ssh" / "known_hosts",
     )
     parser.add_argument("--now-epoch", type=int)
+    parser.add_argument("--allow-unavailable-peers", action="store_true",
+                        help="Allow isolated worker transport outages with fresh, complete demand")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args(argv)
 
@@ -575,6 +677,11 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(raw, dict):
             errors.append({"host_id": host_id, "error": "probe_root_must_be_object"})
             continue
+        if (raw.get("schema_version") != host_probe.SCHEMA
+                or raw.get("measurement_id") != host_probe.compute_measurement_id(raw)
+                or type(raw.get("network_known")) is not bool):
+            errors.append({"host_id": host_id, "error": "probe_measurement_invalid"})
+            continue
         if raw.get("hostname") != host.hostname:
             errors.append(
                 {
@@ -601,7 +708,7 @@ def main(argv: list[str] | None = None) -> int:
         "policy_sha256": policy_sha256,
         "queue": str(args.queue) if args.queue else None,
         "admission_registry": str(args.admission_registry) if args.admission_registry else None,
-        "targets": targets,
+        "targets": {name: {"local": target["local"]} for name, target in targets.items()},
         "collection_errors": errors,
         "demand": demand,
         "hosts": [dataclasses.asdict(host) for host in hosts],
@@ -616,6 +723,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 2
+    unavailable = ()
+    if args.allow_unavailable_peers and errors:
+        try:
+            current = int(time.time()) if args.now_epoch is None else now_epoch
+            unavailable = unavailable_peers(bundle, policy, current, QUEUE_MAX_AGE_SECONDS)
+        except ValueError:
+            pass  # Keep the failure status and full diagnostic bundle.
     trusted = sum(1 for host in hosts if host.trust == "trusted" and host.health == "healthy")
     print(
         json.dumps(
@@ -624,6 +738,7 @@ def main(argv: list[str] | None = None) -> int:
                 "hosts": len(hosts),
                 "trusted_healthy": trusted,
                 "collection_errors": len(errors),
+                "unavailable_peers": unavailable,
                 "demand": {
                     "active_tasks_known": demand["active_tasks_known"],
                     "reservations_known": demand["reservations_known"],
@@ -633,7 +748,7 @@ def main(argv: list[str] | None = None) -> int:
             sort_keys=True,
         )
     )
-    return 0 if not errors else 2
+    return 0 if not errors or unavailable else 2
 
 
 if __name__ == "__main__":

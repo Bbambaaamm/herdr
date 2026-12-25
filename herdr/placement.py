@@ -26,7 +26,7 @@ import threading
 import uuid
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import Sequence
+from typing import Any, Sequence
 
 from .distributed_policy import DistributedPolicy, HostRoleConfig, TaskKindPolicy
 from .host_inventory import ActiveTask, HostInventory, Reservation
@@ -40,8 +40,77 @@ class PlacementStatus(StrEnum):
 _GIB = 1024 ** 3
 
 
+def unavailable_peers(
+    bundle: dict[str, Any], policy: DistributedPolicy, now_epoch: int, max_age_seconds: int,
+) -> tuple[str, ...]:
+    """Validate an opt-in, partial observation for independent planning only.
+
+    Only attributed worker transport failures are isolatable. A missing
+    controller, unknown demand or mismatched peer identity is a global error.
+    Both producer and consumer check the evidence against their own clocks.
+    """
+    missing = set()
+    for item in bundle["collection_errors"]:
+        if not isinstance(item, dict) or item.get("error") not in (
+            "remote_probe_timeout", "remote_probe_unreachable",
+        ):
+            raise ValueError("bundle_has_collection_errors")
+        peer = item.get("host_id")
+        if (not isinstance(peer, str) or peer not in policy.hosts or peer in missing
+                or policy.control_plane_role in policy.hosts[peer].roles):
+            raise ValueError("bundle_invalid_unavailable_peer")
+        missing.add(peer)
+    fleet = any(
+        isinstance(entry, dict) and entry.get("kind") == "fleet"
+        for host in bundle["hosts"] for entry in host.get("reservations", ())
+    )
+    if not missing and not fleet:
+        return ()
+    present = {host["host_id"] for host in bundle["hosts"]}
+    if not present or present != set(policy.hosts) - missing:
+        raise ValueError("bundle_host_set_does_not_match_policy")
+    demand = bundle.get("demand")
+    if (not isinstance(demand, dict) or demand.get("active_tasks_known") is not True
+            or demand.get("reservations_known") is not True
+            or demand.get("unassigned_active_tasks") != 0
+            or demand.get("active_tasks") != []):
+        raise ValueError("bundle_unknown_peer_demand")
+    for key in ("queue", "admission_registry"):
+        source = demand.get(key)
+        observed = source.get("observed_at_epoch") if isinstance(source, dict) else None
+        if type(observed) is not int or not -30 <= now_epoch - observed <= min(300, max_age_seconds):
+            raise ValueError(f"bundle_{key}_observation_invalid")
+    entries = demand.get("reservations")
+    if (not isinstance(entries, list) or demand["admission_registry"].get("entry_count") != len(entries)
+            or any(not isinstance(entry, dict) or entry.get("host_id") not in policy.hosts
+                   for entry in entries)):
+        raise ValueError("bundle_unknown_peer_demand")
+    task_ids = demand.get("known_active_task_ids")
+    expiry = demand.get("earliest_fleet_expiry")
+    if (not isinstance(task_ids, list)
+            or any(not isinstance(item, str) or not item for item in task_ids)
+            or len(set(task_ids)) != len(task_ids)
+            or len(task_ids) != demand["queue"].get("active_count")
+            or len(task_ids) != sum(row.get("kind") == "fleet" for row in entries)
+            or (task_ids and (type(expiry) not in (float, int)
+                              or not math.isfinite(expiry) or expiry <= now_epoch))):
+        raise ValueError("bundle_unverified_peer_attempts")
+    for host in bundle["hosts"]:
+        expected = [entry for entry in entries if entry["host_id"] == host["host_id"]]
+        if (list(host["reservations"]) != expected or host["active_tasks"]
+                or host["active_tasks_known"] is not True or host["reservations_known"] is not True
+                or host["unassigned_active_tasks"] != 0):
+            raise ValueError("bundle_inconsistent_peer_demand")
+    return tuple(sorted(missing))
+
+
 @dataclass(frozen=True)
 class PlacementRequest:
+    """Workspace/output peak excludes the extra nonlocal input copy.
+
+    required_inodes includes all files for this task, including its inputs.
+    """
+
     task_id: str
     task_kind: str
     required_cpu: int
@@ -82,6 +151,11 @@ class PlacementRequest:
                 raise ValueError("data_mount_must_be_absolute_without_dotdot")
         if not isinstance(self.requires_data_locality, bool):
             raise ValueError("requires_data_locality_must_be_boolean")
+
+    def disk_peak_bytes(self, host_id: str) -> int:
+        return self.required_disk_bytes + (
+            0 if self.data_local_host == host_id else self.data_bytes_to_copy
+        )
 
 
 @dataclass(frozen=True)
@@ -165,20 +239,44 @@ def _preference_rank(host: HostInventory, preferred: tuple[str, ...]) -> int:
     return min(ranks) if ranks else len(preferred)
 
 
+def _mount_for_path(host: HostInventory, path: str) -> str | None:
+    return max(
+        (disk.mount for disk in host.disks
+         if path == disk.mount or path.startswith(disk.mount.rstrip("/") + "/")),
+        key=len,
+        default=None,
+    )
+
+
 def _disk_choice(
     host: HostInventory,
     request: PlacementRequest,
     policy: DistributedPolicy,
+    task_kind: TaskKindPolicy,
 ) -> tuple[str | None, int | None, int | None, str | None]:
     """Return (mount, disk_headroom, inode_headroom, blocked_reason)."""
-    if request.data_mount is not None:
-        disk = host.disk(request.data_mount)
+    required_disk = request.disk_peak_bytes(host.host_id)
+    mount = task_kind.required_mount or request.data_mount
+    if mount is not None:
+        disk = host.disk(mount)
         if disk is None:
             return None, None, None, "data_mount_unavailable"
+        if task_kind.required_mount:
+            # A policy pin cannot be overridden by the request, an unmounted
+            # parent directory, a bind alias of /, or a nested mount.
+            config = policy.host(host.host_id)
+            if (request.data_mount not in (None, mount) or config is None
+                    or not task_kind.required_writable_paths
+                    or any(path not in config.writable_probe_paths
+                           or _mount_for_path(host, path) != mount
+                           for path in task_kind.required_writable_paths)
+                    or (mount != "/" and (host.filesystem_key("/") is None
+                        or host.filesystem_key(mount) == host.filesystem_key("/")))):
+                return None, None, None, "required_mount_mismatch"
         headroom = host.disk_headroom(disk.mount)
         if headroom is None:
             return None, None, None, "data_mount_unavailable"
-        if headroom < request.required_disk_bytes:
+        if headroom < required_disk:
             return None, None, None, "insufficient_disk"
         inode_headroom = host.inode_available(disk.mount)
         if inode_headroom is None:
@@ -194,12 +292,7 @@ def _disk_choice(
     # A filesystem is eligible only when an approved path on it was probed
     # writable.  A large unprobed mount is not usable capacity.
     writable_mounts = {
-        max(
-            (disk.mount for disk in host.disks
-             if path.path == disk.mount or path.path.startswith(disk.mount.rstrip("/") + "/")),
-            key=len,
-            default=None,
-        )
+        _mount_for_path(host, path.path)
         for path in host.writable if path.writable
     }
     eligible_disks = tuple(disk for disk in host.disks if disk.mount in writable_mounts)
@@ -210,7 +303,7 @@ def _disk_choice(
         headroom = host.disk_headroom(disk.mount)
         if headroom is None:
             continue
-        if headroom < request.required_disk_bytes:
+        if headroom < required_disk:
             continue
         inode_headroom = host.inode_available(disk.mount)
         if inode_headroom is None:
@@ -226,7 +319,7 @@ def _disk_choice(
 
     if all(
         (headroom := host.disk_headroom(disk.mount)) is None
-        or headroom < request.required_disk_bytes
+        or headroom < required_disk
         for disk in eligible_disks
     ):
         return None, None, None, "insufficient_disk"
@@ -280,6 +373,8 @@ def _host_blockers(
         # binding policy hash, the engine still must not let inventory roles,
         # allowed task kinds, or planning reserve authorize work that the
         # configured host policy does not allow.
+        if host.hostname != host_config.hostname:
+            reasons.append("host_policy_hostname_mismatch")
         if set(host.roles) != set(host_config.roles):
             reasons.append("host_policy_role_mismatch")
         if set(host.allowed_task_kinds) != set(host_config.allowed_task_kinds):
@@ -298,7 +393,8 @@ def _host_blockers(
     for path in task_kind.required_writable_paths:
         if not host.is_writable(path):
             reasons.append(f"writable_storage_unavailable:{path}")
-    if request.data_mount is not None and not host.is_writable(request.data_mount):
+    if (request.data_mount is not None and task_kind.required_mount is None
+            and not host.is_writable(request.data_mount)):
         reasons.append(f"writable_storage_unavailable:{request.data_mount}")
     if host.cpu_available() - policy.cpu_reserve < request.required_cpu:
         reasons.append("insufficient_cpu")
@@ -355,7 +451,8 @@ def select_host(
             measurement_id=None,
             measurement_age_seconds=None,
         )
-    if len({host.host_id for host in hosts}) != len(hosts):
+    duplicate_id = len({host.host_id for host in hosts}) != len(hosts)
+    if duplicate_id or len({host.machine_id for host in hosts}) != len(hosts):
         return PlacementDecision(
             task_id=request.task_id,
             task_kind=request.task_kind,
@@ -365,7 +462,7 @@ def select_host(
             reservation_plan=None,
             candidates=(),
             blocked_hosts=(),
-            reasons=("duplicate_host_ids",),
+            reasons=("duplicate_host_ids" if duplicate_id else "duplicate_machine_ids",),
             selection_reasons=(),
             measurement_id=None,
             measurement_age_seconds=None,
@@ -395,7 +492,7 @@ def select_host(
             skew_seconds=skew_seconds,
         ))
         mount, disk_headroom, inode_headroom, disk_reason = _disk_choice(
-            host, request, policy
+            host, request, policy, task_kind
         )
         if disk_reason is not None:
             blockers.append(disk_reason)
@@ -403,6 +500,8 @@ def select_host(
             blocked.append(BlockedHost(host.host_id, tuple(blockers)))
             continue
         assert mount is not None and disk_headroom is not None and inode_headroom is not None
+        disk_headroom -= request.disk_peak_bytes(host.host_id)
+        inode_headroom -= request.required_inodes
         data_local, data_cost, data_reason = _data_plan(
             host, request, policy, task_kind
         )
@@ -416,6 +515,7 @@ def select_host(
             else "fallback_role",
             f"data_local:{str(data_local).lower()}",
             f"disk_headroom_bytes:{disk_headroom}",
+            f"inode_headroom:{inode_headroom}",
             f"cpu_headroom:{host.cpu_available() - policy.cpu_reserve - request.required_cpu}",
             f"memory_headroom_bytes:"
             f"{host.memory_available_bytes() - policy.memory_reserve_bytes - request.required_memory_bytes}",
@@ -478,7 +578,7 @@ def select_host(
             mount=selected.selected_disk,
             cpu_cores=request.required_cpu,
             memory_bytes=request.required_memory_bytes,
-            disk_bytes=request.required_disk_bytes,
+            disk_bytes=request.disk_peak_bytes(selected.host_id),
             inodes=request.required_inodes,
         ),
         candidates=tuple(candidates),

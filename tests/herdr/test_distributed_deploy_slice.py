@@ -1505,3 +1505,137 @@ def test_collect_policy_sha256_comes_from_the_validated_bytes(tmp_path, monkeypa
     bundle = json.loads(output.read_text())
     assert bundle["policy_sha256"] == hashlib.sha256(validated_bytes).hexdigest()
     assert bundle["policy_sha256"] != hashlib.sha256(rotated_bytes).hexdigest()
+
+
+def test_only_an_unclaimed_scheduler_pending_task_is_idle(tmp_path):
+    pending = {
+        "task_id": "t", "state": "pending", "attempt_state": "dispatching",
+        "run_token": None, "agent_id": None, "ownership_reservation": None,
+        "execution_agent": None, "execution_pane": None, "execution_marker": None,
+        "economic_delivery_attempted": None, "pane_split_started": None,
+        "idempotency_key": None, "observed_execution": "unavailable",
+        "pre_delivery_agent_start_attempted": False, "pre_delivery_pane_creation_attempted": False,
+        "attempts": 0, "fencing_token": 0,
+    }
+
+    def observe(task):
+        path = _write_json(tmp_path / "queue.json", {"observed_at": NOW, "tasks": [task]})
+        return collector._build_demand(path, None, NOW)["active_tasks_known"]
+
+    assert observe(pending)
+    assert observe({**pending, "agent_id": "agent-task-1", "fencing_token": 7})
+    assert not observe({"task_id": "t", "state": "pending"})
+    for field, value in (("run_token","x"), ("ownership_reservation","held"), ("attempts",1),
+                         ("fencing_token",1), ("economic_delivery_attempted",True)):
+        assert not observe({**pending, field: value})
+    assert not observe({"state": "blocked", "task_id": "t", "run_token": "x"})
+
+
+def test_degraded_mode_isolates_only_attributed_peer_outage(tmp_path, monkeypatch):
+    policy = _policy()
+    policy["hosts"]["archive"] = _host_policy("archive-01", ["/data"])
+    path = write_policy(tmp_path, policy)
+    queue = _write_json(tmp_path / "queue.json", {"observed_at": NOW, "tasks": []})
+    admission = _write_json(tmp_path / "admission.json", {"observed_at": NOW, "entries": []})
+    bundle_path = tmp_path / "bundle.json"
+    output = tmp_path / "plan.json"
+    monkeypatch.setattr(collector, "_collect_local", lambda *a: {"ok": True, "raw": _raw_probe()})
+    monkeypatch.setattr(collector, "_collect_ssh", lambda *a: {"ok": False, "error": "remote_probe_timeout"})
+    args = [
+        "--policy-file", str(path), "--output", str(bundle_path), "--local", "worker",
+        "--ssh", "archive=user:host:22:/private-key-path", "--now-epoch", str(NOW),
+        "--queue", str(queue), "--admission-registry", str(admission), "--force",
+    ]
+    assert collector.main(args) == 2
+    assert collector.main([*args, "--allow-unavailable-peers"]) == 0
+    assert "/private-key-path" not in bundle_path.read_text()
+    bundle = json.loads(bundle_path.read_text())
+    assert bundle["collection_errors"] == [{"host_id": "archive", "error": "remote_probe_timeout"}]
+    tasks = _write_json(tmp_path / "tasks.json", [
+        _request(), {**_request(), "task_id": "second", "data_local_host": "archive"},
+    ])
+    command = [
+        "--inventory", str(bundle_path), "--policy", str(path), "--tasks-file", str(tasks),
+        "--now-epoch", str(NOW), "--out", str(output), "--force",
+    ]
+    assert plan_placement.main(command) == 2
+    command += ["--allow-unavailable-peers"]
+    assert plan_placement.main(command) == 0
+    result = json.loads(output.read_text())
+    assert result["summary"]["unavailable_peers"] == ["archive"]
+    assert result["decisions"][0]["selected_host_id"] == "worker"
+    assert result["decisions"][1]["reasons"] == ["data_source_unavailable"]
+    assert result["decisions"][1]["reservation_id"] is None
+
+    for error in ("hostname_mismatch", "remote_probe_exit_255:auth", "missing_target"):
+        altered = {**bundle, "collection_errors": [{"host_id": "archive", "error": error}]}
+        _write_json(bundle_path, altered)
+        assert plan_placement.main(command) == 2
+    for name in ("active_tasks_known", "reservations_known"):
+        _write_json(bundle_path, {**bundle, "demand": {**bundle["demand"], name: False}})
+        assert plan_placement.main(command) == 2
+    for stamp in (None, NOW - 301, NOW + 31):
+        _write_json(admission, {"observed_at": stamp, "entries": []})
+        assert collector.main([*args, "--allow-unavailable-peers"]) == 2
+        assert plan_placement.main(command) == 2
+
+
+def test_collector_rejects_changed_measurement(tmp_path, monkeypatch):
+    raw = _raw_probe()
+    raw["memory"]["available_bytes"] += 1
+    monkeypatch.setattr(collector, "_collect_local", lambda *a: {"ok": True, "raw": raw})
+    out = tmp_path / "out.json"
+    args = ["--policy-file", str(write_policy(tmp_path)), "--local", "worker", "--output", str(out)]
+    assert collector.main(args) == 2
+    assert json.loads(out.read_text())["collection_errors"][0]["error"] == "probe_measurement_invalid"
+
+
+def test_fleet_attempt_correlated_exactly_once_and_expiry_rechecked(tmp_path, monkeypatch):
+    policy_path = write_policy(tmp_path)
+    queue = tmp_path / "queue.json"
+    admission = tmp_path / "registry.json"
+    bundle = tmp_path / "bundle.json"
+    out = tmp_path / "output.json"
+    identity = {"task_id": "a", "agent_id": "agent-a", "run_token": "opaque", "fencing_token": 7}
+    row = {
+        **identity, "reservation_id": "r-a", "host_id": "worker", "mount": "/data", "repo": "a/b",
+        "issue": "1", "lease_until": NOW + 8, "kind": "fleet", "cpu_cores": 5, "memory_bytes": 1024,
+        "disk_bytes": 4 * GIB, "inodes": 101,
+    }
+    running = {**identity, "state": "running", "attempt_state": "accepted"}
+    _write_json(queue, {"observed_at": NOW, "tasks": [running]})
+    _write_json(admission, {"version": 1, "observed_at_epoch": NOW, "entries": [row]})
+    monkeypatch.setattr(collector, "_collect_local", lambda *a: {"ok": True, "raw": _raw_probe()})
+    assert collector.main(["--policy-file", str(policy_path), "--output", str(bundle),
+                           "--local", "worker", "--queue", str(queue), "--admission-registry", str(admission),
+                           "--now-epoch", str(NOW)]) == 0
+    demand = json.loads(bundle.read_text())["demand"]
+    assert demand["active_tasks_known"] and demand["reservations_known"]
+    assert demand["active_tasks"] == [] and demand["unassigned_active_tasks"] == 0
+    assert "opaque" not in bundle.read_text()
+    tasks = _write_json(tmp_path / "tasks.json", [
+        {**_request(), "task_id": "a"}, {**_request(), "task_id": "b", "required_cpu": 3},
+        {**_request(), "task_id": "c", "required_cpu": 1},
+    ])
+    args = ["--inventory", str(bundle), "--policy", str(policy_path), "--tasks-file", str(tasks),
+            "--out", str(out), "--force", "--now-epoch"]
+    assert plan_placement.main([*args, str(NOW)]) == 0
+    decisions = json.loads(out.read_text())["decisions"]
+    assert decisions[0]["reasons"] == ["task_already_active"]
+    assert decisions[1]["status"] == "selected"
+    assert decisions[1]["candidates"][0]["cpu_headroom"] == 0
+    assert decisions[2]["status"] == "blocked"
+    assert plan_placement.main([*args, str(NOW+8)]) == 2
+    _write_json(queue, {"observed_at": NOW, "tasks": [{**running, "state": "unknown"}]})
+    assert not collector._build_demand(queue, admission, NOW)["reservations_known"]
+    _write_json(queue, {"observed_at": NOW, "tasks": [running]})
+    for altered in ({"run_token": "next"}, {"run_token": ""}, {"fencing_token": True},
+                    {"agent_id": "wrong"}, {"task_id": "wrong"}, {"lease_until": NOW}):
+        _write_json(admission, {"observed_at_epoch": NOW, "entries": [{**row, **altered}]})
+        demand = collector._build_demand(queue, admission, NOW)
+        assert not demand["active_tasks_known"] and not demand["reservations_known"]
+    for stamp, records in ((NOW - 301, [row]), (NOW, [row, row]),
+                           (NOW, [row, {**row, "reservation_id": "r2", "run_token": "old"}])):
+        _write_json(admission, {"observed_at_epoch": stamp, "entries": records})
+        demand = collector._build_demand(queue, admission, NOW)
+        assert not demand["active_tasks_known"] and not demand["reservations_known"]

@@ -821,12 +821,46 @@ def recovery_mode_authorized(
     return authorized
 
 
+RC12_BASE = ("v0.3.0-router-v5-p1d-rc12",
+             "28726e6f0b8b0c52a6e3d01911c64939bdca6f8e",
+             "d3ad76c0b61514075c7e08175fb36394fd15a6f6ef94ac12060a7194beda159e")
+RC13_TAG = "v0.3.0-router-v5-p1d-rc13"
+RC13_ENSURE = "4ae7f1b599bae7348723c3fe31cf8799260fdc0bebef91fb942da505e1f0c4c7"
+
+
+def require_stopped_watchdog():
+    need(run("/usr/bin/systemctl", "is-enabled", "agent-stack-watchdog.service",
+             check=False) == "disabled", "rc12_watchdog_not_disabled")
+    need(watchdog_runtime_state()[:3] == ("inactive", "dead", 0)
+         and watchdog_lock_available(), "rc12_watchdog_not_quiescent")
+    assert_no_active_durable_worker()
+
+
+def require_stopped_rc12(archive, expected, target, root):
+    need(os.geteuid() == 0 and digest_file(archive) == expected
+         and target["tag"] == RC13_TAG, "rc12_target_not_authorized")
+    need(digest_file(root / "agent-stack/bin/agent-stack-ensure") == RC13_ENSURE,
+         "rc13_agent_restore_policy_mismatch")
+    tag, commit, manifest = RC12_BASE
+    prior = RELEASES / f"{tag}-{commit[:12]}"
+    need(CURRENT.is_symlink() and CURRENT.resolve(strict=True) == prior,
+         "rc12_previous_path_mismatch")
+    old = verify_tree(prior)
+    need((old["tag"], old["commit"], old["payload_manifest_sha256"]) == RC12_BASE,
+         "rc12_previous_identity_mismatch")
+    assert_deployed_coherence(prior, old)
+    require_stopped_watchdog()
+
+
 def preflight(
     archive: Path,
     expected_legacy_commit: str,
     *,
     allow_degraded_rc8: bool = False,
+    stopped_rc12_sha256: str | None = None,
 ) -> dict[str, object]:
+    stopped = stopped_rc12_sha256 is not None
+    need(not (stopped and allow_degraded_rc8), "conflicting_recovery_modes")
     need(
         immutable_preflight_controller(),
         "preflight_root_required_or_controller_not_immutable",
@@ -870,11 +904,15 @@ def preflight(
         statuses,
         allow_degraded_rc8,
     )
+    if stopped:
+        require_stopped_rc12(archive, stopped_rc12_sha256, release, ROOT)
+        need(statuses["agent-platform-web.service"] in {"inactive", "failed"},
+             "rc12_expected_degraded_web")
     if not recovery_mode:
         need(statuses["agent-platform-web.service"] in {"active", "failed", "inactive"}
              and statuses["agent-platform-export.timer"] == "active"
              and statuses["agent-platform-herdr.timer"] == "active"
-             and statuses["agent-stack-watchdog.service"] == "active",
+             and statuses["agent-stack-watchdog.service"] == ("inactive" if stopped else "active"),
              "runtime_not_healthy")
     temporary_capacity = transactions.capacity(globals(), archive, phase='temporary')
     with tempfile.TemporaryDirectory(prefix="herdr-preflight-", dir=filesystem_capacity.TEMP) as folder:
@@ -942,7 +980,7 @@ def preflight(
         "direct_health": direct_health,
         "public_health": public_health,
         "public_root": http_status("https://2.28.67.165/"),
-        "recovery_mode": "rc8_router_overflow" if recovery_mode else None,
+        "recovery_mode": "rc8_router_overflow" if recovery_mode else ("rc12_stopped" if stopped else None),
         "baseline_health": "degraded" if statuses["agent-platform-web.service"] != "active" else "healthy",
     }
     report["transaction_contract"] = verify_transaction_preparation(
@@ -1232,13 +1270,15 @@ def assert_hardening() -> None:
 
 
 def assert_no_active_durable_worker() -> None:
-    workers = run(
-        "/usr/bin/pgrep",
-        "-af",
-        "[a]gent-task-worker",
-        check=False,
-    )
-    need(not workers.strip(), "durable_worker_active")
+    # pgrep exits 1 on confirmed absence. An enumeration error must never
+    # authorize promotion, even when it produces no stdout.
+    try:
+        run("/usr/bin/pgrep", "-af", "[a]gent-task-worker", check=True)
+    except subprocess.CalledProcessError as error:
+        need(error.returncode == 1 and error.stdout == "" and error.stderr == "",
+             "durable_worker_probe_failed")
+        return
+    raise ReleaseError("durable_worker_active")
 
 
 def unit_state(unit: str) -> str:
@@ -1784,9 +1824,12 @@ def start_watchdog_service() -> None:
 
 
 @serialized_deployment
-def apply(archive: Path, expected_legacy_commit: str, confirmation: str) -> dict[str, object]:
+def apply(archive: Path, expected_legacy_commit: str, confirmation: str, *,
+          stopped_rc12_sha256: str | None = None) -> dict[str, object]:
     need(os.geteuid() == 0, "root_required")
-    report = preflight(archive, expected_legacy_commit)
+    stopped = stopped_rc12_sha256 is not None
+    options = {"stopped_rc12_sha256": stopped_rc12_sha256} if stopped else {}
+    report = preflight(archive, expected_legacy_commit, **options)
     approved_release = verify_archive(archive)
     need(confirmation == f"{approved_release['tag']}-{approved_release['commit'][:12]}",
          "confirmation_mismatch")
@@ -1805,6 +1848,8 @@ def apply(archive: Path, expected_legacy_commit: str, confirmation: str) -> dict
     write_evidence(preparation_path, preparation)
     capacity_checkpoint(archive, report)
     archive = pin_archive(archive)
+    if stopped:
+        need(digest_file(archive) == stopped_rc12_sha256, "rc12_pinned_archive_mismatch")
     report['capacity_pinned_archive'] = str(archive)
     preparation.update(status="archive_pinned", pinned_archive=str(archive))
     write_evidence(preparation_path, preparation)
@@ -1905,6 +1950,11 @@ def apply(archive: Path, expected_legacy_commit: str, confirmation: str) -> dict
     watchdog_stopped = False
     evidence_moved = False
     capacity_checkpoint(archive, report)
+    if stopped:
+        require_stopped_rc12(archive, stopped_rc12_sha256, release, candidate)
+        need(CURRENT.resolve(strict=True) == previous
+             and unit_state("agent-platform-web.service") in {"inactive", "failed"},
+             "rc12_baseline_changed")
     transaction = begin_transaction(previous, report, baseline_snapshots, unit_snapshots)
     previous_sigterm = signal.getsignal(signal.SIGTERM)
 
@@ -1915,6 +1965,9 @@ def apply(archive: Path, expected_legacy_commit: str, confirmation: str) -> dict
 
     try:
         capacity_checkpoint(archive, report)
+        if stopped:
+            reconcile_systemd_authority(report["systemd_authority"])
+            require_stopped_watchdog()
         install_consumers(candidate, config_digest)
         atomic_write(
             NGINX_ROUTE,
@@ -1952,7 +2005,8 @@ def apply(archive: Path, expected_legacy_commit: str, confirmation: str) -> dict
         # Candidate #1 — verification, watchdog still stopped.
         # --------------------------------------------------------
 
-        reconcile_systemd_authority(report["systemd_authority"])
+        if not stopped:
+            reconcile_systemd_authority(report["systemd_authority"])
 
         install_units(
             candidate,
@@ -2084,6 +2138,8 @@ def apply(archive: Path, expected_legacy_commit: str, confirmation: str) -> dict
         # The watchdog can dispatch only after deployment identity,
         # route and health evidence are durable.
         verify_candidate_systemd_runtime(candidate, report["systemd_authority"])
+        if stopped:
+            require_stopped_watchdog()
         permit_watchdog_start()
         start_watchdog_service()
         watchdog_stopped = False
@@ -2107,6 +2163,10 @@ def apply(archive: Path, expected_legacy_commit: str, confirmation: str) -> dict
                 evidence_archive if evidence_moved else archive,
                 STATE_DIR / f"{document['deployed_at']}-{identifier}.failed-{os.getpid()}.tar.gz")),
         ]))
+        if stopped:
+            rollback_errors.extend(run_rollback_steps([
+                ("verify_stopped_rc12", require_stopped_watchdog),
+            ]))
         if not rollback_errors and report["services"]["agent-stack-watchdog.service"] == "active":
             rollback_errors.extend(run_rollback_steps([
                 ("verify_watchdog_authority", lambda: verify_systemd_authority(report["systemd_authority"], allow_fence=True)),
@@ -2365,11 +2425,14 @@ def main() -> int:
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--expected-legacy-commit", required=True)
     parser.add_argument("--confirm")
+    parser.add_argument("--stopped-rc12-sha256")
     args = parser.parse_args()
     try:
+        need(args.stopped_rc12_sha256 is None or args.mode in {"preflight", "apply"},
+             "conflicting_recovery_modes")
         archive = args.archive.resolve(strict=True)
         if args.mode == "preflight":
-            result = preflight(archive, args.expected_legacy_commit)
+            result = preflight(archive, args.expected_legacy_commit, stopped_rc12_sha256=args.stopped_rc12_sha256)
         elif args.mode == "recovery-preflight":
             need(os.geteuid() == 0, "recovery_preflight_root_required")
             result = preflight(
@@ -2386,7 +2449,8 @@ def main() -> int:
                 args.confirm or "",
             )
         else:
-            result = apply(archive, args.expected_legacy_commit, args.confirm or "")
+            result = apply(archive, args.expected_legacy_commit, args.confirm or "",
+                           stopped_rc12_sha256=args.stopped_rc12_sha256)
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0
     except (OSError, ReleaseError, subprocess.SubprocessError, ValueError) as exc:

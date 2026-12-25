@@ -29,12 +29,11 @@ BACKUP_DIR="$AGENT_HOME/backups/hermes"
 OUT_DIR="$AGENT_HOME/backups/hermes-offsite"
 KEY_FILE="$AGENT_HOME/.config/hermes-offsite.key"
 STAMP="$(date -u +%Y%m%d-%H%M%S)"
-PLAIN="$OUT_DIR/hermes-offsite-full-$STAMP.tar.gz"
-ENCRYPTED="$PLAIN.enc"
-META="$OUT_DIR/hermes-offsite-full-$STAMP.meta"
-
+[[ ! -L "$OUT_DIR" && ! -L "$BACKUP_DIR" ]] || exit 2
 mkdir -p "$BACKUP_DIR" "$OUT_DIR"
 chmod 700 "$BACKUP_DIR" "$OUT_DIR"
+exec 9<"$OUT_DIR"
+flock -n 9 || { echo offsite_busy >&2; exit 5; }
 if [[ ! -s "$KEY_FILE" ]]; then
   echo "Missing encryption key: $KEY_FILE" >&2
   exit 2
@@ -46,6 +45,8 @@ if [[ -z "$LATEST_BACKUP" ]]; then
   "$HERMES_BIN" backup -o "$LATEST_BACKUP" -k 3
 fi
 LATEST_NAME="$(basename "$LATEST_BACKUP")"
+[[ "$LATEST_NAME" =~ ^hermes-backup-auto-[0-9]{8}-[0-9]{6}\.zip$ &&
+   -f "$LATEST_BACKUP" && ! -L "$LATEST_BACKUP" && -s "$LATEST_BACKUP" ]] || exit 2
 CORE_FILES=(
   ".config/herdr/session.json"
   "workspaces/majak/AGENTS.md"
@@ -75,13 +76,40 @@ TAR_ARGS+=(
   .
 )
 
-tar -czf "$PLAIN" "${TAR_ARGS[@]}"
-
-openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
-  -in "$PLAIN" -out "$ENCRYPTED" -pass file:"$KEY_FILE"
-
+# Write privately and publish metadata last. A failed transfer/prepare must
+# never leave plaintext in the archive directory or replace a prior copy.
+PACKAGE="hermes-offsite-full-$STAMP"
+for suffix in .meta .tar.gz.enc; do
+  [[ ! -e "$OUT_DIR/$PACKAGE$suffix" && ! -L "$OUT_DIR/$PACKAGE$suffix" ]] || exit 5
+done
+TEMP="$(mktemp -d "$OUT_DIR/.prepare-XXXXXXXX")"
+ARCHIVE_DIGEST="$TEMP/archive.sha256"
+ENCRYPTED="$TEMP/$PACKAGE.tar.gz.enc"
+META="$TEMP/$PACKAGE.meta"
+trap 'rm -f -- "$ARCHIVE_DIGEST" "$ENCRYPTED" "$META"; rmdir -- "$TEMP"' EXIT
 SOURCE_SHA="$(sha256sum "$LATEST_BACKUP" | awk '{print $1}')"
-PLAIN_SHA="$(sha256sum "$PLAIN" | awk '{print $1}')"
+# Hash exactly the compressed stream fed to OpenSSL. No plaintext archive
+# touches disk. pipefail propagates tar, digest and encryption failures.
+tar -czf - "${TAR_ARGS[@]}" |
+  python3 -c '
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+while chunk := sys.stdin.buffer.read(1024 * 1024):
+    digest.update(chunk)
+    sys.stdout.buffer.write(chunk)
+sys.stdout.buffer.flush()
+with open(sys.argv[1], "x", encoding="ascii") as output:
+    output.write(digest.hexdigest() + "\n")
+' "$ARCHIVE_DIGEST" |
+  openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+    -out "$ENCRYPTED" -pass file:"$KEY_FILE"
+
+read -r PLAIN_SHA < "$ARCHIVE_DIGEST"
+[[ "$PLAIN_SHA" =~ ^[0-9a-f]{64}$ && -s "$ENCRYPTED" ]] || exit 5
+
+[[ ! -L "$LATEST_BACKUP" && "$(sha256sum "$LATEST_BACKUP" | awk '{print $1}')" == "$SOURCE_SHA" ]] || exit 5
 ENCRYPTED_SHA="$(sha256sum "$ENCRYPTED" | awk '{print $1}')"
 ENCRYPTED_BYTES="$(stat -c %s "$ENCRYPTED")"
 cat > "$META" <<EOF
@@ -100,12 +128,8 @@ iterations=200000
 EOF
 
 chmod 600 "$LATEST_BACKUP" "$ENCRYPTED" "$META"
-rm -f -- "$PLAIN"
-
-mapfile -t OLD_META < <(ls -1t "$OUT_DIR"/hermes-offsite-full-*.meta 2>/dev/null | tail -n +4)
-for old_meta in "${OLD_META[@]}"; do
-  old_base="${old_meta%.meta}"
-  rm -f -- "$old_meta" "$old_base.tar.gz.enc"
-done
-
+ln -T -- "$ENCRYPTED" "$OUT_DIR/$PACKAGE.tar.gz.enc"
+ln -T -- "$META" "$OUT_DIR/$PACKAGE.meta"
+# Age alone does not prove that an older encrypted backup can be restored
+# elsewhere. Retention must have independent evidence before source removal.
 cat "$META"

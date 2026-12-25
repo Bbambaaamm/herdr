@@ -1,0 +1,171 @@
+"""Real TaskGraph, AdmissionControl and registry with offline host authorities."""
+import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from herdr.admission import AdmissionControl, AuditLog, ResourceUsage
+from herdr.consumer_policies import allow_all_consumer_policy
+from herdr.distributed_policy import load_distributed_policy
+from herdr.fleet_admission import AdmissionInputs, FleetAdmission, FleetBlocked
+from herdr.runtime import AdmissionRegistry, HerdrRuntimeError
+from tests.herdr.test_distributed_placement import _inventory, _request, NOW, GIB
+from tests.herdr.test_scheduler import _node, _submit, _scheduler_with_budget
+
+POLICY = load_distributed_policy(Path(__file__).resolve().parents[2] /
+                                  "deploy/herdr/distributed-policy.json")
+
+
+def sample(name, free=24 * GIB):
+    cfg = POLICY.host(name)
+    inv = _inventory(name, hostname=cfg.hostname, roles=cfg.roles,
+                     allowed_task_kinds=cfg.allowed_task_kinds,
+                     writable_paths=cfg.writable_probe_paths,
+                     planning_reserve_bytes=cfg.planning_reserve_bytes,
+                     available_disk=free)
+    root = replace(inv.disks[0], mount="/")
+    disks = (root,)
+    if name == "worker02":
+        disks += (replace(root, mount="/srv/herdr-data", fsid=501, device=301),)
+    inv = replace(inv, disks=disks, policy_sha256=POLICY.sha256)
+    return AdmissionInputs(inv, ResourceUsage(logical_cpus=8,
+        total_ram_bytes=16 * GIB, mem_available_bytes=8 * GIB),
+        free, 900000, 8 * GIB)
+
+
+class Host:
+    allowed = True
+    probes = 0
+
+    def __init__(self):
+        self.inputs = (sample("staging", 80 * GIB), sample("worker01"), sample("worker02"))
+
+    def observe(self):
+        self.probes += 1
+        return self.inputs
+
+    def authorize(self, assignment, observation):
+        return self.allowed
+
+    def exited_and_settled(self, assignment, receipt):
+        return receipt == ("verified", assignment["run_token"], assignment["fencing_token"])
+
+
+@pytest.fixture
+def ctx(tmp_path):
+    host = Host()
+    clock = [NOW]
+    sched = _scheduler_with_budget(tmp_path, clock=lambda: clock[0])
+    _submit(sched, [_node("root", permissions=()),
+                    _node("a", parent_id="root", permissions=()),
+                    _node("b", parent_id="root", permissions=())])
+    leases = {l.task_id: l for l in sched.dispatch(task_ids={"a", "b"})}
+    registry = AdmissionRegistry(tmp_path / "registry.json", FleetAdmission(POLICY, host, 60))
+    admission = AdmissionControl(audit_log=AuditLog(tmp_path / "admission.jsonl"),
+                                 consumer_policy_hook=allow_all_consumer_policy)
+
+    def reserve(task="a", kind="test", **kwargs):
+        return registry.reserve_on_fleet(sched, admission, leases[task],
+                                         _request(task_id=task, task_kind=kind, **kwargs))
+    return host, registry, reserve, clock, sched
+
+
+def test_existing_registry_distributes_and_recovers_without_reissue(ctx):
+    host, registry, reserve, clock, sched = ctx
+    row = reserve()
+    assert host.probes == 2
+    assert (row["host_id"], row["mount"]) == ("worker01", "/")
+    assert registry.capacity_snapshot()["entries"] == [row]
+    with pytest.raises(FleetBlocked, match="already_reserved"):
+        reserve()
+    other = reserve("b", "inactive_archive")
+    assert (other["host_id"], other["mount"]) == ("worker02", "/srv/herdr-data")
+    cold = AdmissionRegistry(registry.path, registry.fleet)
+    receipt = ("verified", row["run_token"], row["fencing_token"])
+    with pytest.raises(FleetBlocked, match="central_exit_unproven"):
+        cold.release_on_fleet(row["reservation_id"], receipt, scheduler=sched)
+    assert sched.complete("a", "ok", agent_id=row["agent_id"], fencing_token=row["fencing_token"])
+    clock[0] += 1900
+    with pytest.raises(HerdrRuntimeError, match="fleet_exit_required"):
+        AdmissionRegistry(registry.path).release(row["agent_id"])
+    with pytest.raises(FleetBlocked, match="unproven"):
+        cold.release_on_fleet(row["reservation_id"], ("verified", row["run_token"], 999), scheduler=sched)
+    assert cold._read() == [row, other]
+    cold.release_on_fleet(row["reservation_id"], receipt, scheduler=sched)
+    assert cold._read() == [other]
+    with pytest.raises(FleetBlocked, match="unknown_fleet"):
+        cold.release_on_fleet(row["reservation_id"], None, scheduler=sched)
+
+
+def test_locked_concurrent_admission_uses_one_registry(ctx):
+    host, registry, reserve, _, _ = ctx
+    def try_one(key):
+        try:
+            return reserve(key)["task_id"]
+        except FleetBlocked as exc:
+            assert "insufficient_disk" in str(exc)
+            return None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(try_one, ("a", "b")))
+    assert sum(bool(v) for v in results) == 1
+    assert len(registry._read()) == 1
+
+
+@pytest.mark.parametrize("field", ["quota_bytes", "quota_inodes", "memory_headroom"])
+def test_per_writer_quota_or_cgroup_cannot_be_ignored(ctx, field):
+    host, registry, reserve, _, _ = ctx
+    host.inputs = (replace(sample("worker01"), **{field: 1}),)
+    with pytest.raises(FleetBlocked, match="effective_quota"):
+        reserve()
+    assert not registry.path.exists()
+
+
+def test_unavailable_execution_does_not_fall_back_to_controller_or_storage(ctx):
+    host, registry, reserve, _, _ = ctx
+    host.inputs = (sample("staging", 80*GIB), sample("worker02", 80*GIB))
+    with pytest.raises(FleetBlocked, match="unavailable"):
+        reserve()
+    assert reserve("b", "large_artifact")["host_id"] == "worker02"
+
+
+def test_lease_drift_and_host_denial_do_not_create_holds(ctx):
+    host, registry, reserve, clock, sched = ctx
+    host.allowed = False
+    with pytest.raises(FleetBlocked, match="authorization_missing"):
+        reserve()
+    host.allowed = True
+    clock[0] += 2000
+    with pytest.raises(FleetBlocked, match="stale_or_ineligible"):
+        reserve()
+    assert not registry.path.exists()
+
+
+def test_target_identity_drift_fails_before_commit(ctx):
+    host, registry, reserve, _, _ = ctx
+    first = sample("worker01")
+    second = replace(first, inventory=replace(first.inventory, machine_id="new-machine"))
+    values = iter([(first,), (second,)])
+    host.observe = lambda: next(values)
+    with pytest.raises(FleetBlocked, match="placement_changed"):
+        reserve()
+    assert not registry.path.exists()
+
+
+def test_malformed_hold_cannot_disappear_into_legacy_path(ctx):
+    host, registry, reserve, _, _ = ctx
+    reserve()
+    state = json.loads(registry.path.read_text())
+    state["entries"][0]["disk_bytes"] = 1
+    registry.path.write_text(json.dumps(state))
+    with pytest.raises(FleetBlocked, match="invalid_fleet_reservation"):
+        reserve("b")
+
+
+def test_budget_check_survives_placement(ctx):
+    host, registry, reserve, _, _ = ctx
+    s = sample("worker01")
+    host.inputs = (replace(s, usage=replace(s.usage, cpu=1.0)),)
+    with pytest.raises(HerdrRuntimeError, match="child_admission_denied"):
+        reserve()
+    assert not registry.path.exists()

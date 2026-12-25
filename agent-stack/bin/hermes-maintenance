@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -275,28 +276,85 @@ def daily_offsite_prepare():
     last_line = text.strip().splitlines()[-1] if text.strip() else "complete"
     log(f"off-site encrypted package OK: {last_line}")
 
+def offsite_posture():
+    """Verified transfer freshness only. Independent restore is a separate gate."""
+    marker = STATE / "offsite-last-upload.txt"
+    try:
+        if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 4096:
+            return "missing_or_unsafe_marker"
+        fields = {}
+        for line in marker.read_text(encoding="utf-8").splitlines():
+            key, value = line.split("=", 1)
+            if key in fields:
+                return "invalid_marker"
+            fields[key] = value
+        for key in ("encrypted_sha256", "metadata_sha256"):
+            if not re.fullmatch("[0-9a-f]{64}", fields[key]):
+                return "unverified_marker"
+        remote = os.environ.get("HERMES_OFFSITE_REMOTE_NAME") or "hermes-gdrive"
+        folder = os.environ.get("HERMES_OFFSITE_REMOTE_DIR") or "quantlab-staging-01"
+        if fields["remote"] != f"{remote}:{folder}":
+            return "remote_changed"
+        uploaded = datetime.strptime(fields["uploaded_utc"], "%Y-%m-%dT%H:%M:%SZ")
+        prepared = datetime.strptime(fields["metadata"], "hermes-offsite-full-%Y%m%d-%H%M%S.meta")
+        source = datetime.strptime(fields["source_backup"], "hermes-backup-auto-%Y%m%d-%H%M%S.zip")
+        if fields["encrypted"] != fields["metadata"].removesuffix(".meta") + ".tar.gz.enc":
+            return "mismatched_pair"
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if not source <= prepared <= uploaded <= now:
+            return "invalid_time"
+        for stage, stamp in (("upload", uploaded), ("package", prepared), ("source", source)):
+            if (now - stamp).total_seconds() >= 24 * 3600:
+                return f"stale_{stage}"
+        return "verified_fresh"
+    except (OSError, ValueError, KeyError, OverflowError):
+        return "invalid_marker"
+
+
+def offsite_transition(reason):
+    """Log only changes. Raw remote errors may contain sensitive information."""
+    path = STATE / "offsite-status"
+    try:
+        if path.is_file() and not path.is_symlink() and path.read_text().strip() == reason:
+            return
+        with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as temporary:
+            temporary.write(reason + "\n")
+        os.replace(temporary.name, path)
+    except (OSError, ValueError):
+        pass
+    log(f"offsite status={reason}")
+
+
 def daily_offsite_sync():
     if not due("offsite-sync", 24 * 3600):
-        return
+        # A newly prepared package can supersede a recently transferred old one.
+        prepared = STAMPS / "offsite-prepare"
+        if not prepared.exists() or prepared.stat().st_mtime_ns <= (STAMPS / "offsite-sync").stat().st_mtime_ns:
+            offsite_transition(offsite_posture())
+            return
     rclone = HOME / ".local/bin/rclone"
-    remote_name = os.environ.get("HERMES_OFFSITE_REMOTE_NAME", "hermes-gdrive")
+    remote_name = os.environ.get("HERMES_OFFSITE_REMOTE_NAME") or "hermes-gdrive"
     if not rclone.exists():
-        return
-    rc, remotes = run([rclone, "listremotes"], 30)
-    if rc != 0 or f"{remote_name}:" not in {
-        line.strip() for line in remotes.splitlines()
-    }:
-        return
-    rc, _ = run([rclone, "lsd", f"{remote_name}:", "--max-depth", "1"], 60)
-    if rc != 0:
-        return
-    script = BIN / "hermes-offsite-sync"
-    rc, text = run([script], 1800)
+        return offsite_transition("rclone_missing")
+    try:
+        rc, remotes = run([rclone, "listremotes"], 30)
+        if rc or f"{remote_name}:" not in {line.strip() for line in remotes.splitlines()}:
+            return offsite_transition("remote_unconfigured")
+        rc, _ = run([rclone, "lsd", f"{remote_name}:", "--max-depth", "1"], 60)
+        if rc:
+            return offsite_transition("remote_unavailable")
+        rc, _ = run([BIN / "hermes-offsite-sync"], 1800)
+    except (OSError, subprocess.TimeoutExpired):
+        return offsite_transition("remote_or_sync_error")
     if rc:
-        raise RuntimeError(f"off-site upload failed: {text[-1000:]}")
-    mark("offsite-sync")
-    last_line = text.strip().splitlines()[-1] if text.strip() else "complete"
-    log(f"off-site upload OK: {last_line}")
+        return offsite_transition("sync_verification_failed")
+    status = offsite_posture()
+    offsite_transition(status)
+    # A successful, verified transfer of an older package is useful, but must
+    # not hide the fact that the local writer may still be held for capacity.
+    if status in ("verified_fresh", "stale_package", "stale_source"):
+        mark("offsite-sync")
+
 
 def command_report(wrapper):
     commands = [
@@ -365,19 +423,11 @@ def daily_audit():
         rclone_ready = False
     lines.append(f"rclone_remote={remote_name}")
     lines.append(f"rclone_configured={rclone_ready}")
-    last_upload = STATE / "offsite-last-upload.txt"
-    upload_complete = (
-        rclone_ready and last_upload.exists() and last_upload.stat().st_size > 0
-    )
-    lines.append(f"offsite_upload_completed={upload_complete}")
-    if upload_complete:
-        lines.extend(
-            f"offsite_{line.strip()}"
-            for line in last_upload.read_text(
-                encoding="utf-8", errors="replace"
-            ).splitlines()
-            if line.strip()
-        )
+    upload_status = offsite_posture()
+    lines.append(f"offsite_upload_status={upload_status}")
+    lines.append(f"offsite_upload_completed={rclone_ready and upload_status == 'verified_fresh'}")
+    lines.append("offsite_restore_verified=UNKNOWN")
+    lines.append(f"offsite_retention_review_required={len(list(offsite_dir.glob('hermes-offsite-full-*.meta'))) > 3}")
     for label, args in (
         ("watchdog_enabled", ["systemctl", "is-enabled", "agent-stack-watchdog.service"]),
         ("watchdog_active", ["systemctl", "is-active", "agent-stack-watchdog.service"]),

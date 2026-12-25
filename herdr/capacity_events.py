@@ -132,12 +132,14 @@ def _sample(policy, raw, receipt, *, now, build=None, attestation=None):
             **asdict(policy.scope), "event_at": row.event_at, "source_sha256": raw_hash,
             "available_bytes": facts["available_bytes"],
             "required_bytes": facts["required_bytes"],
-        } and type(data["event_at"]) is int, "capacity receipt identity or digest mismatch")
+        } and all(type(data[key]) is int for key in
+                  ("event_at", "available_bytes", "required_bytes")),
+                "capacity receipt identity or digest mismatch")
         # A receipt is evidence of the exact threshold under which it was
         # issued.  Replay/record boundaries may apply a stricter host policy;
         # a receipt issued under the old threshold must not be trusted under
         # the new one.
-        require(int(data["required_bytes"]) == attestor.floor + attestor.start_guard,
+        require(data["required_bytes"] == attestor.floor + attestor.start_guard,
                 "capacity receipt threshold mismatch")
         receipt = canonical(data)
         refs = (*refs, digest(data))

@@ -42,7 +42,9 @@ class WriteScope:
         a,b=self.key.casefold(),other.key.casefold()
         if self.kind=="resource" or other.kind=="resource":
             return self.kind==other.kind and a==b
-        return a==b or self.kind=="directory" and b.startswith(a+"/")
+        # Child paths are canonical and never start with "./". A directory
+        # rooted at "." therefore contains every repository path directly.
+        return a==b or self.kind=="directory" and (a=="." or b.startswith(a+"/"))
     def overlaps(self,other):
         return self.contains(other) or other.contains(self)
 
