@@ -1020,3 +1020,37 @@ def test_pre_delivery_pending_lease_can_still_be_reclaimed(tmp_path: Path) -> No
 def explicit_host_completion_port_for_lifecycle_only(monkeypatch):
     from tests.policy_launch_fakes import install_child_completion_fixture
     install_child_completion_fixture(monkeypatch)
+
+
+def test_filtered_dispatch_keeps_existing_execution_slots_after_replay(tmp_path):
+    sched = _idle_scheduler(tmp_path)
+    _submit(sched, [_node("a"), _node("b")])
+    first = sched.dispatch(task_ids={"a"})[0]
+    assert not sched.dispatch(task_ids={"b"})
+    cold = _idle_scheduler(tmp_path)
+    cold.replay()
+    assert not cold.dispatch(now=first.lease_until + 1, task_ids={"b"})
+    assert cold.record_for("b").blocker == DenyReason.GLOBAL_CONCURRENCY_LIMIT.value
+    assert cold.complete("a", "verified", agent_id=first.agent_id,
+                         fencing_token=first.fencing_token)
+    assert [item.task_id for item in cold.dispatch()] == ["b"]
+
+
+def test_issue_caps_are_repository_scoped_and_survive_partial_dispatch(tmp_path):
+    sched = _scheduler_with_budget(tmp_path)
+    sched.budget.max_per_issue = 1
+    _submit(sched, [_node("a"), _node("b")], repo="one", issue="5")
+    _submit(sched, [_node("c")], repo="two", issue="5")
+    assert [l.task_id for l in sched.dispatch(task_ids={"a"})] == ["a"]
+    assert [l.task_id for l in sched.dispatch()] == ["c"]
+    assert sched.record_for("b").blocker == DenyReason.PER_ISSUE_LIMIT.value
+
+
+def test_filtered_dispatch_cannot_overbook_repo_in_two_threads(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    sched = _scheduler_with_budget(tmp_path)
+    sched.budget.max_per_repo = 1
+    _submit(sched, [_node("a"), _node("b")])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda key: sched.dispatch(task_ids={key}), ("a", "b")))
+    assert sum(map(len, results)) == 1

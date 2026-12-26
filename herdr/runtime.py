@@ -17,10 +17,14 @@ import time
 import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from .fleet_admission import FleetAdmission
+    from .placement import PlacementRequest
 
 from herdr.admission import (
     AdmissionControl,
@@ -410,11 +414,27 @@ def scheduler_resource_usage(
     )
 
 
+def _fleet_node_digest(scheduler, rec):
+    """Bind a hold to this immutable graph node and its original journal."""
+    source = {
+        "node": rec.node.to_json(), "repo": rec.repo, "issue": rec.issue,
+        "profile": rec.policy_profile, "worktree": rec.worktree_identity,
+        "parent_agent": rec.parent_agent_id, "parent_run": rec.parent_run_token,
+        "ownership": rec.ownership.hash if rec.ownership is not None else None,
+        "journal": str(scheduler.audit_log._path.resolve()),
+    }
+    return hashlib.sha256(json.dumps(source, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
 @dataclass
 class AdmissionRegistry:
     """Cross-runtime durable child-slot registry requiring explicit release."""
 
     path: Path = DEFAULT_ADMISSION_REGISTRY
+    # Set only by the protected host composition. No environment or request
+    # switch can enable remote execution.
+    fleet: FleetAdmission | None = None
 
     def _read(self) -> list[dict[str, object]]:
         if not self.path.exists():
@@ -437,6 +457,9 @@ class AdmissionRegistry:
                 or not isinstance(item.get("lease_until"), (int, float))
             ):
                 raise HerdrRuntimeError("admission_registry_invalid", "invalid registry entry")
+            if "kind" in item or "reservation_id" in item:
+                from .fleet_admission import validate_entry
+                validate_entry(item)
             entries.append(dict(item))
         return entries
 
@@ -445,7 +468,9 @@ class AdmissionRegistry:
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         with tmp.open("w", encoding="utf-8") as handle:
             handle.write(json.dumps(
-                {"version": 1, "entries": list(entries)},
+                {"version": 1, "entries": list(entries),
+                 **({"observed_at_epoch": int(time.time())} if any(
+                      e.get("kind") == "fleet" for e in entries) else {})},
                 sort_keys=True,
                 separators=(",", ":"),
             ) + "\n")
@@ -467,6 +492,365 @@ class AdmissionRegistry:
         fcntl.flock(fd, fcntl.LOCK_EX)
         return fd
 
+    @staticmethod
+    def _check_budget(admission, identity, spec, usage, child_tools, entries, *,
+                      independent_usage=False):
+        registry_repo: dict[str, int] = {}
+        registry_issue: dict[tuple[str, str], int] = {}
+        for entry in entries:
+            repo = str(entry["repo"])
+            issue = str(entry["issue"])
+            registry_repo[repo] = registry_repo.get(repo, 0) + 1
+            key = (repo, issue)
+            registry_issue[key] = registry_issue.get(key, 0) + 1
+
+        # Legacy local observations may already include registry entries.
+        # A fleet observer reports only work outside this registry.
+        def combine(observed, held):
+            if not independent_usage:
+                return max(observed, held)
+            if type(observed) is not int or observed < 0:
+                raise HerdrRuntimeError("child_admission_denied", "invalid_fleet_load")
+            return observed + held
+
+        combined = ResourceUsage(
+            active_agents=combine(usage.active_agents, len(entries)),
+            agents_per_repo={
+                **usage.agents_per_repo,
+                identity.repo: combine(
+                    usage.agents_per_repo.get(identity.repo, 0),
+                    registry_repo.get(identity.repo, 0),
+                ),
+            },
+            agents_per_issue={
+                **usage.agents_per_issue,
+                (identity.repo, identity.issue): combine(
+                    usage.agents_per_issue.get((identity.repo, identity.issue), 0),
+                    registry_issue.get((identity.repo, identity.issue), 0),
+                ),
+            },
+            cpu=usage.cpu,
+            ram=usage.ram,
+            queue_depth=usage.queue_depth,
+            elapsed_seconds=usage.elapsed_seconds,
+            swap_risk=usage.swap_risk,
+            load1=usage.load1,
+            logical_cpus=usage.logical_cpus,
+            total_ram_bytes=usage.total_ram_bytes,
+            mem_available_bytes=usage.mem_available_bytes,
+        )
+        decision = admission.check(identity, spec, combined, child_tools)
+        if isinstance(decision, AdmissionDenyDecision):
+            raise HerdrRuntimeError("child_admission_denied", decision.reason.value)
+
+
+    def capacity_snapshot(self):
+        """Consistent read-only export for the inventory collector."""
+        fd = self._lock_fd()
+        try:
+            entries = self._read()
+            return {"version": 1, "entries": entries, "observed_at_epoch": int(time.time())}
+        finally:
+            os.close(fd)
+
+    def _require_execution_role(self, row):
+        from .fleet_admission import FleetBlocked
+        cfg = self.fleet.policy.host(row["host_id"])
+        if (cfg is None or "execution" not in cfg.roles
+                or self.fleet.policy.control_plane_role in cfg.roles
+                or row["task_kind"] not in cfg.allowed_task_kinds):
+            raise FleetBlocked("worker_execution_role_required")
+
+    def reserve_on_fleet(self, scheduler: DynamicChildScheduler, admission: AdmissionControl,
+                         request: PlacementRequest, *, for_execution: bool = False) -> dict:
+        """Admit one ready task through the scheduler's normal dispatch path.
+
+        Hold both locks until the resource row and claim are durable. A denial
+        leaves the node pending. A crash between writes retains the hold for
+        explicit reconciliation. Neither a row nor a claim alone permits work.
+        """
+        from .fleet_admission import FleetBlocked, validate_entry
+        from .placement import PlacementRequest
+        if self.fleet is None or not isinstance(request, PlacementRequest):
+            raise FleetBlocked("fleet_authority_or_request_unavailable")
+        with scheduler._dispatch_lock:
+            fd = self._lock_fd()
+            try:
+                entries = self._read()
+                if any(e["task_id"] == request.task_id for e in entries):
+                    raise FleetBlocked("attempt_already_reserved")
+                row = None
+
+                def prepare(rec, lease, run_token):
+                    nonlocal row
+                    def pending():
+                        return (rec.state is LifecycleState.PENDING and rec.parent_task_id
+                                and rec.attempt_state == "dispatching" and rec.run_token is None
+                                and not rec.economic_delivery_attempted and not rec.pane_split_started
+                                and not rec.pre_delivery_agent_start_attempted
+                                and not rec.pre_delivery_pane_creation_attempted
+                                and rec.execution_pane is None and not rec.cleanup_complete
+                                and scheduler.current_time() < lease.lease_until)
+                    if not pending():
+                        raise FleetBlocked("stale_or_ineligible_child_claim")
+                    _child_toolsets(rec.node.tools)
+                    _validate_child_permissions(rec.node.permissions)
+                    parent = scheduler.task_node(rec.parent_task_id)
+                    identity = AgentIdentity(role=rec.node.role, repo=rec.repo, issue=rec.issue,
+                        parent_role=parent.role, parent_tools=frozenset(parent.tools),
+                        paper_only=rec.policy_profile in {"quantlab", "quantlab-paper"})
+                    spec = TaskGraphSpec(*scheduler.graph_dimensions(), root_task=rec.parent_task_id)
+                    # submit() buffers the node definitions. They must survive a
+                    # crash between this hold and the later durable claim.
+                    scheduler.audit_log.flush(sync_existing=True)
+                    attempt = dict(agent_id=lease.agent_id, repo=rec.repo, issue=rec.issue,
+                        task_id=lease.task_id, fencing_token=lease.fencing_token,
+                        lease_until=lease.lease_until, run_token=run_token,
+                        pending_agent=rec.agent_id, pending_fence=rec.fencing_token,
+                        node_sha256=_fleet_node_digest(scheduler, rec),
+                        request_json=json.dumps(asdict(request), sort_keys=True, separators=(",", ":")))
+                    row, usage = self.fleet.bind(request, attempt, entries, scheduler.current_time)
+                    validate_entry(row)
+                    if for_execution:
+                        # Archive holds remain valid through the registry, but a
+                        # worker launch must not consume one or claim this node.
+                        self._require_execution_role(row)
+                    self._check_budget(admission, identity, spec, usage, rec.node.tools, entries,
+                                       independent_usage=True)
+
+                    def persist():
+                        age = scheduler.current_time() - row["measured_at_epoch"]
+                        if (not pending() or not 0 <= age <= self.fleet.max_age_seconds
+                                or row["node_sha256"] != _fleet_node_digest(scheduler, rec)):
+                            raise FleetBlocked("stale_before_reservation")
+                        self._write([*entries, row])
+
+                    return persist
+
+                claims = scheduler._dispatch_locked(None, {request.task_id}, False, before_claim=prepare)
+                if not claims or row is None:
+                    raise FleetBlocked("task_not_dispatchable")
+                if scheduler.current_time() >= row["lease_until"]:
+                    raise FleetBlocked("expired_after_claim_reconcile")
+                return row
+            finally:
+                os.close(fd)
+
+    def _fleet_attempt(self, scheduler, entries, task_id):
+        from .fleet_admission import FleetBlocked
+        matches = [row for row in entries if row["task_id"] == task_id]
+        if self.fleet is None or len(matches) != 1 or matches[0].get("kind") != "fleet":
+            raise FleetBlocked("unknown_fleet_reservation")
+        row = matches[0]
+        rec = scheduler.record_for(task_id)
+        # A replayed submit may lack a lease. Dispatch then allocates a new
+        # fence, which is not installed on the node until the claim succeeds.
+        fields = (("pending_agent", "pending_fence") if rec.state is LifecycleState.PENDING
+                  else ("agent_id", "fencing_token"))
+        if (row.get("node_sha256") != _fleet_node_digest(scheduler, rec)
+                or (rec.agent_id, rec.fencing_token, rec.repo, rec.issue) !=
+                    tuple(row.get(k) for k in (*fields, "repo", "issue"))):
+            raise FleetBlocked("fleet_node_mismatch")
+        return row, rec
+
+    def reconcile_unstarted(self, reservation_id: str, receipt: object, *,
+                            scheduler: DynamicChildScheduler) -> None:
+        """Retire only a host-fenced, never-started attempt. Timeouts are not evidence.
+
+        The protected verifier must revoke this exact grant against late starts
+        and verify absence of execution, ownership effects and unpaid charges.
+        An unclaimed node remains pending. Never fabricate its missing claim.
+        """
+        from .canonical_case_recovery import require_case_admission_release
+        from .fleet_admission import FleetBlocked
+        with scheduler._dispatch_lock:
+            fd = self._lock_fd()
+            try:
+                entries = self._read()
+                matches = [e for e in entries if e.get("reservation_id") == reservation_id]
+                if len(matches) != 1:
+                    raise FleetBlocked("unknown_fleet_reservation")
+                row, rec = self._fleet_attempt(scheduler, entries, matches[0]["task_id"])
+                verify = getattr(self.fleet.authority, "never_started_and_settled", None)
+                if (not callable(verify) or receipt is None
+                        or rec.execution_pane or rec.execution_agent or rec.execution_marker
+                        or rec.pre_delivery_pane_creation_attempted or rec.pane_split_started
+                        or rec.pre_delivery_agent_start_attempted or rec.economic_delivery_attempted
+                        or rec.observed_execution != "unavailable" or rec.result_status):
+                    raise FleetBlocked("fleet_nonstart_unproven")
+                journal = scheduler.audit_log.replay()
+                claims = [e for e in journal if e.get("event") == "claim"
+                          and e.get("task_id") == rec.id]
+                origins = [e for e in journal if (e.get("event") == "submit"
+                           and e.get("task_id") == rec.id) or (e.get("event") == "spawn_child"
+                           and e.get("child_id") == rec.id)]
+                pending = (rec.state is LifecycleState.PENDING and rec.run_token is None
+                           and rec.attempt_state == "dispatching" and not claims
+                           and not any(e.get("event") == "fleet_handoff"
+                                       and e.get("reservation_id") == reservation_id for e in journal))
+                claimed = (rec.state is LifecycleState.RUNNING and rec.run_token == row["run_token"]
+                           and rec.attempt_state == "accepted" and len(claims) == 1
+                           and all(claims[0].get(k) == row[k] for k in
+                                   ("run_token", "agent_id", "fencing_token")))
+                recorded = any(e.get("event") == "fleet_nonstart_verified"
+                               and e.get("reservation_id") == reservation_id
+                               and e.get("run_token") == row["run_token"] for e in journal)
+                finished = (recorded and rec.run_token == row["run_token"] and rec.lease is None
+                            and ((rec.delegation_key is None and rec.state is LifecycleState.FAILED)
+                                 or (rec.delegation_key is not None and rec.state is LifecycleState.BLOCKED
+                                     and rec.pre_delivery_failure == "fleet_nonstart_verified")))
+                if (len(origins) != 1 or not (pending or claimed or finished)
+                        or (rec.cleanup_complete and not finished)):
+                    raise FleetBlocked("fleet_nonstart_conflict")
+                require_case_admission_release(row)
+                if verify(dict(row), receipt) is not True:
+                    raise FleetBlocked("fleet_nonstart_unproven")
+                scheduler.audit_log.append_if_absent(
+                    {"event": "fleet_nonstart_verified", "reservation_id": reservation_id,
+                     "task_id": rec.id, "run_token": row["run_token"]},
+                    identity_fields=("event", "reservation_id"))
+                if claimed:
+                    if rec.delegation_key is None:
+                        scheduler.fail(rec.id)
+                    elif not scheduler.fail_child_pre_delivery(
+                            rec.id, rec.run_token, rec.agent_id, rec.fencing_token,
+                            rec.idempotency_key, "fleet_nonstart_verified", cleanup_complete=False):
+                        raise FleetBlocked("fleet_nonstart_conflict")
+                if ((claimed or finished) and rec.delegation_key is not None
+                        and not scheduler.mark_pre_delivery_cleanup_complete(rec.id)):
+                    raise FleetBlocked("fleet_nonstart_conflict")
+                if (claimed or finished) and rec.delegation_key is None:
+                    self._require_durable_terminal(scheduler, row, rec,
+                        markers=[{"event": "fleet_nonstart_verified", "reservation_id": reservation_id,
+                                  "task_id": rec.id, "run_token": row["run_token"]}])
+                self._write([e for e in entries if e is not row])
+            finally:
+                os.close(fd)
+
+    @staticmethod
+    def _require_durable_terminal(scheduler, row, rec, *, markers=None, receipt=None):
+        """A failed journal append can leave a terminal object but a live on-disk claim."""
+        from .fleet_admission import FleetBlocked
+        scheduler.audit_log.flush(sync_existing=True)
+        # replay() also returns buffered events. Use a fresh reader after fsync
+        # so only a terminal event that would survive restart can retire a hold.
+        journal = AuditLog(scheduler.audit_log._path).replay()
+        task = [e for e in journal if e.get("task_id") == rec.id]
+        claims = [e for e in task if e.get("event") == "claim"]
+        ends = [e for e in task if e.get("event") in ("complete", "fail", "cancel")]
+        linked = [e for e in journal if e.get("reservation_id") == row["reservation_id"]]
+        expected = {LifecycleState.DONE: "complete", LifecycleState.FAILED: "fail",
+                    LifecycleState.CANCELLED: "cancel"}.get(rec.state)
+        if (len(claims) != 1 or len(ends) != 1 or expected is None
+                or any(claims[0].get(k) != row[k] for k in
+                       ("agent_id", "run_token", "fencing_token", "lease_until"))
+                or ends[0].get("event") != expected or ends[0].get("state") != rec.state.value
+                or journal.index(claims[0]) >= journal.index(ends[0])
+                or markers is not None and linked != markers
+                or any(not journal.index(claims[0]) < journal.index(e) < journal.index(ends[0])
+                       for e in linked)):
+            raise FleetBlocked("fleet_terminal_unproven")
+        if expected == "complete" and (ends[0].get("agent_id") != row["agent_id"]
+                or ends[0].get("fencing_token") != row["fencing_token"]
+                or receipt is not None and ends[0].get("result") != receipt.get("result")):
+            raise FleetBlocked("fleet_terminal_unproven")
+
+    def release_on_fleet(self, reservation_id: str, receipt: object, *,
+                         scheduler: DynamicChildScheduler, accept_worker_reply: bool = False) -> bool | None:
+        """A fence match alone never proves that a remote worker has exited."""
+        from .fleet_admission import FleetBlocked
+        from .canonical_case_recovery import require_case_admission_release
+        fd = self._lock_fd()
+        try:
+            entries = self._read()
+            matches = [e for e in entries if e.get("kind") == "fleet"
+                       and e["reservation_id"] == reservation_id]
+            if len(matches) != 1 or self.fleet is None:
+                raise FleetBlocked("unknown_fleet_reservation")
+            entry = matches[0]
+            require_case_admission_release(entry)
+            if self.fleet.authority.exited_and_settled(dict(entry), receipt) is not True:
+                raise FleetBlocked("fleet_exit_or_settlement_unproven")
+            rec = scheduler.record_for(entry["task_id"])
+            if accept_worker_reply:
+                self._fleet_attempt(scheduler, entries, rec.id)
+                journal = scheduler.audit_log.replay()
+                events = [e for e in journal if e.get("reservation_id") == reservation_id]
+                claims = [e for e in journal if e.get("event") == "claim" and e.get("task_id") == rec.id]
+                if (len(claims) != 1 or any(claims[0].get(k) != entry[k] for k in
+                        ("agent_id", "run_token", "fencing_token", "lease_until"))
+                        or len(events) not in (1, 2) or events[0].get("event") != "fleet_handoff"
+                        or any(events[0].get(k) != entry[k] for k in ("task_id", "run_token"))
+                        or rec.run_token != entry["run_token"] or not isinstance(receipt, dict)
+                        or receipt.get("reservation_id") != reservation_id
+                        or receipt.get("prompt_sha256") != events[0]["prompt_sha256"]
+                        or receipt.get("status") not in ("completed", "failed", "blocked")):
+                    raise FleetBlocked("fleet_receipt_mismatch")
+                expected = {"completed": LifecycleState.DONE, "failed": LifecycleState.FAILED,
+                            "blocked": LifecycleState.BLOCKED}[receipt["status"]]
+                if expected is LifecycleState.BLOCKED and (
+                        rec.delegation_key is None or rec.result_status != "blocked"):
+                    raise FleetBlocked("fleet_completion_unproven")
+                now = scheduler.current_time()
+                if rec.state is LifecycleState.RUNNING and rec.delegation_key is None:
+                    if (rec.lease is None or rec.lease.holder != claims[0].get("holder")
+                            or any(getattr(rec.lease, k) != entry[k] for k in
+                                   ("task_id", "agent_id", "fencing_token", "lease_until"))
+                            or any(e.get("task_id") == rec.id and e.get("event") in
+                                   ("complete", "fail", "cancel") for e in journal)):
+                        raise FleetBlocked("fleet_claim_mismatch")
+                late = (rec.delegation_key is None and expected is LifecycleState.DONE
+                        and rec.state in (LifecycleState.RUNNING, LifecycleState.FAILED)
+                        and (now >= entry["lease_until"] or len(events) == 2))
+                if late:
+                    # A verified exit permits retiring a slot, never committing
+                    # an expired result. Persist the decision across a crash.
+                    if not isinstance(receipt.get("result"), str) or not receipt["result"]:
+                        raise FleetBlocked("fleet_completion_unproven")
+                    marker = {"event": "fleet_expired_exit", "reservation_id": reservation_id,
+                              "task_id": rec.id, "run_token": rec.run_token,
+                              "fencing_token": rec.fencing_token, "lease_until": entry["lease_until"],
+                              "result_sha256": hashlib.sha256(receipt["result"].encode()).hexdigest()}
+                    if (len(events) == 2 and events[1] != marker
+                            or len(events) == 1 and rec.state is not LifecycleState.RUNNING):
+                        raise FleetBlocked("fleet_receipt_mismatch")
+                    scheduler.audit_log.append_or_get_strict(
+                        marker, identity_fields=("event", "reservation_id"))
+                    if len(events) == 1:
+                        events.append(marker)
+                    expected = LifecycleState.FAILED
+                elif len(events) != 1:
+                    raise FleetBlocked("fleet_receipt_mismatch")
+                if rec.state is LifecycleState.RUNNING and rec.delegation_key is None:
+                    if expected is LifecycleState.FAILED:
+                        scheduler.fail(rec.id)
+                    elif (not isinstance(receipt.get("result"), str) or not receipt["result"]
+                            or not scheduler.complete(rec.id, receipt["result"], now=now, agent_id=entry["agent_id"],
+                                                      fencing_token=entry["fencing_token"])):
+                        raise FleetBlocked("fleet_completion_unproven")
+                # Delegations still need the real host's publish_child_result
+                # and terminal cleanup. A transport reply cannot replace them.
+                if rec.state is not expected:
+                    raise FleetBlocked("fleet_completion_unproven")
+            # A host exit alone must never reopen a still-dispatchable claim.
+            if (rec.lease is not None or rec.state not in (
+                    LifecycleState.DONE, LifecycleState.FAILED,
+                    LifecycleState.CANCELLED, LifecycleState.BLOCKED)
+                    or (rec.run_token, rec.agent_id, rec.fencing_token, rec.repo, rec.issue)
+                    != tuple(entry[k] for k in ("run_token", "agent_id", "fencing_token", "repo", "issue"))
+                    or (rec.delegation_key is not None and
+                        (rec.attempt_state != "terminal" or not rec.cleanup_complete))):
+                raise FleetBlocked("central_exit_unproven")
+            if rec.delegation_key is None:
+                self._require_durable_terminal(scheduler, entry, rec,
+                    markers=events if accept_worker_reply else None,
+                    receipt=receipt if accept_worker_reply else None)
+            self._write([e for e in entries if e is not entry])
+            if accept_worker_reply:
+                return rec.state is LifecycleState.DONE
+        finally:
+            os.close(fd)
+
     def reserve(
         self,
         admission: AdmissionControl,
@@ -481,6 +865,10 @@ class AdmissionRegistry:
         fd = self._lock_fd()
         try:
             existing = self._read()
+            if self.fleet is not None or any(entry.get("kind") == "fleet" and
+                    (entry["agent_id"] == lease.agent_id or entry["task_id"] == lease.task_id)
+                    for entry in existing):
+                raise HerdrRuntimeError("fleet_admission_required", lease.task_id)
             if any(entry["agent_id"] == lease.agent_id and
                    (entry["task_id"], entry["fencing_token"]) !=
                    (lease.task_id, lease.fencing_token) for entry in existing):
@@ -490,44 +878,7 @@ class AdmissionRegistry:
                 for entry in existing
                 if entry["agent_id"] != lease.agent_id
             ]
-            registry_repo: dict[str, int] = {}
-            registry_issue: dict[tuple[str, str], int] = {}
-            for entry in entries:
-                repo = str(entry["repo"])
-                issue = str(entry["issue"])
-                registry_repo[repo] = registry_repo.get(repo, 0) + 1
-                key = (repo, issue)
-                registry_issue[key] = registry_issue.get(key, 0) + 1
-
-            combined = ResourceUsage(
-                active_agents=max(usage.active_agents, len(entries)),
-                agents_per_repo={
-                    **usage.agents_per_repo,
-                    identity.repo: max(
-                        usage.agents_per_repo.get(identity.repo, 0),
-                        registry_repo.get(identity.repo, 0),
-                    ),
-                },
-                agents_per_issue={
-                    **usage.agents_per_issue,
-                    (identity.repo, identity.issue): max(
-                        usage.agents_per_issue.get((identity.repo, identity.issue), 0),
-                        registry_issue.get((identity.repo, identity.issue), 0),
-                    ),
-                },
-                cpu=usage.cpu,
-                ram=usage.ram,
-                queue_depth=usage.queue_depth,
-                elapsed_seconds=usage.elapsed_seconds,
-                swap_risk=usage.swap_risk,
-                load1=usage.load1,
-                logical_cpus=usage.logical_cpus,
-                total_ram_bytes=usage.total_ram_bytes,
-                mem_available_bytes=usage.mem_available_bytes,
-            )
-            decision = admission.check(identity, spec, combined, child_tools)
-            if isinstance(decision, AdmissionDenyDecision):
-                raise HerdrRuntimeError("child_admission_denied", decision.reason.value)
+            self._check_budget(admission, identity, spec, usage, child_tools, entries)
             entries.append(
                 {
                     "agent_id": lease.agent_id,
@@ -553,6 +904,8 @@ class AdmissionRegistry:
             for entry in entries:
                 if (entry["agent_id"] == agent_id and (task_id is None or
                         (entry["task_id"], entry["fencing_token"]) == (task_id, fencing_token))):
+                    if entry.get("kind") == "fleet":
+                        raise HerdrRuntimeError("fleet_exit_required", agent_id)
                     require_case_admission_release(entry)
             entries = [entry for entry in entries if not (
                 entry["agent_id"] == agent_id and
@@ -646,6 +999,103 @@ class HerdrChildRuntime:
         self._require_context()
         if not self._skill_checked:
             raise HerdrRuntimeError("herdr_skill_required", "prepare() must run before control")
+
+    def _worker_hooks(self):
+        """Only the protected composition can supply an authenticated worker transport."""
+        from .fleet_admission import FleetBlocked
+        self._require_context()
+        fleet = self.admission_registry.fleet
+        authority = fleet.authority if fleet is not None else None
+        authorize = getattr(authority, "authorize_worker_start", None)
+        execute = getattr(authority, "execute_worker_once", None)
+        if not all(callable(f) for f in (authorize, execute, getattr(authority, "exited_and_settled", None))):
+            raise FleetBlocked("worker_transport_unavailable")
+        if not self.host_guard():
+            raise FleetBlocked("controller_pressure")
+        return authorize, execute
+
+    def run_fleet_child(self, request: PlacementRequest, prompt: str) -> bool:
+        """Reserve and dispatch through the same scheduler, never the local pane runner."""
+        self._worker_hooks()
+        _managed_prompt_transport(prompt, modern=False)
+        row = self.admission_registry.reserve_on_fleet(self.scheduler, self.admission, request,
+                                                       for_execution=True)
+        record = self.scheduler.record_for(row["task_id"])
+        return self._run_reserved_worker(record.lease, prompt, row["run_token"], record.idempotency_key)
+
+    def _run_reserved_worker(self, lease, prompt, run_token, idempotency_key):
+        """Fence the handoff before transport. A lost reply never permits redelivery.
+
+        authorize_worker_start must verify the selected executor, grant, exact
+        node and prompt digest, isolation, skill and host canary. The transport
+        must enforce the fence at that worker, publish delegated results through
+        the normal host authorities and return a verifiable terminal receipt.
+        """
+        from .fleet_admission import FleetBlocked
+        from .placement import PlacementRequest
+        authorize, execute = self._worker_hooks()
+        scheduler, registry = self.scheduler, self.admission_registry
+        with scheduler._dispatch_lock:
+            fd = registry._lock_fd()
+            try:
+                entries = registry._read()
+                row, rec = registry._fleet_attempt(scheduler, entries, lease.task_id)
+                registry._require_execution_role(row)
+                if (rec.state is not LifecycleState.RUNNING or rec.attempt_state != "accepted"
+                        or rec.lease is None or rec.run_token != row["run_token"]
+                        or (run_token, idempotency_key) != (rec.run_token, rec.idempotency_key)
+                        or any(getattr(lease, k) != row[k] or getattr(rec.lease, k) != row[k]
+                               for k in ("agent_id", "fencing_token", "lease_until"))
+                        or lease.holder != rec.lease.holder or rec.cleanup_complete
+                        or rec.pre_delivery_agent_start_attempted or rec.economic_delivery_attempted
+                        or rec.pre_delivery_pane_creation_attempted or rec.execution_pane):
+                    raise FleetBlocked("fleet_claim_mismatch")
+                delegated = rec.delegation_key is not None
+                if not delegated:
+                    _managed_prompt_transport(prompt, modern=False)
+                digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                if delegated and (not idempotency_key or rec.delivery_prompt_sha256 != digest):
+                    raise FleetBlocked("fleet_prompt_mismatch")
+                journal = scheduler.audit_log.replay()
+                claims = [e for e in journal if e.get("event") == "claim" and e.get("task_id") == rec.id]
+                if (len(claims) != 1 or any(claims[0].get(k) != row[k] for k in
+                        ("agent_id", "run_token", "fencing_token", "lease_until"))
+                        or any(e.get("event") in ("fleet_nonstart_verified", "fleet_handoff")
+                               and e.get("reservation_id") == row["reservation_id"] for e in journal)):
+                    raise FleetBlocked("fleet_handoff_conflict")
+                scheduler._require_current_ownership(rec)
+                if authorize(dict(row), rec.node, digest) is not True:
+                    raise FleetBlocked("worker_start_denied")
+                request = PlacementRequest(**json.loads(row["request_json"]))
+                usage = registry.fleet.recheck(request, row, entries, scheduler.current_time)
+                parent = scheduler.task_node(rec.parent_task_id)
+                identity = AgentIdentity(role=rec.node.role, repo=rec.repo, issue=rec.issue,
+                    parent_role=parent.role, parent_tools=frozenset(parent.tools),
+                    paper_only=rec.policy_profile in {"quantlab", "quantlab-paper"})
+                spec = TaskGraphSpec(*scheduler.graph_dimensions(), root_task=rec.parent_task_id)
+                registry._check_budget(self.admission, identity, spec, usage, rec.node.tools,
+                                       [e for e in entries if e is not row], independent_usage=True)
+                if (rec.state is not LifecycleState.RUNNING or rec.run_token != run_token
+                        or _fleet_node_digest(scheduler, rec) != row["node_sha256"]
+                        or scheduler.current_time() >= row["lease_until"]):
+                    raise FleetBlocked("fleet_claim_mismatch")
+                marker = {"event": "fleet_handoff", "reservation_id": row["reservation_id"],
+                          "task_id": rec.id, "run_token": run_token, "prompt_sha256": digest}
+                if not scheduler.audit_log.append_if_absent(marker, identity_fields=("event", "reservation_id")):
+                    raise FleetBlocked("fleet_handoff_conflict")
+            finally:
+                os.close(fd)
+        # Neither the registry nor the scheduler can remain locked during remote execution.
+        if scheduler.current_time() >= row["lease_until"]:
+            raise FleetBlocked("expired_before_launch")
+        receipt = execute(dict(row), rec.node, prompt)
+        return self.finish_fleet_child(row["reservation_id"], receipt)
+
+    def finish_fleet_child(self, reservation_id: str, receipt: object) -> bool:
+        """Reconcile a worker reply, including a recovered one, without redelivery."""
+        with self.scheduler._dispatch_lock:
+            return self.admission_registry.release_on_fleet(reservation_id, receipt,
+                scheduler=self.scheduler, accept_worker_reply=True) is True
 
     def _admit_child(self, lease: _Lease) -> None:
         """Admit one immutable scheduler node before any child pane/process exists."""
@@ -1410,6 +1860,9 @@ class HerdrChildRuntime:
     def run_managed_child(self, lease: _Lease, prompt: str, *,
                           run_token: str, idempotency_key: str) -> str:
         """Deliver once through the durable scheduler; UI status is observation only."""
+        if getattr(self.admission_registry, "fleet", None) is not None:
+            completed = self._run_reserved_worker(lease, prompt, run_token, idempotency_key)
+            return "settled" if completed else "blocked"
         real = getattr(self.runner, "executable", "")
         marker = f"child-{run_token}"
         policy_bin = Path(__file__).resolve().parents[1] / "agent-stack/policy-bin"
@@ -1693,11 +2146,20 @@ class HerdrChildRuntime:
             raise HerdrRuntimeError("child_cleanup_failed", detail)
 
     def run_parallel(self, leases: Sequence[_Lease], prompts: Mapping[str, str]) -> dict[str, bool]:
-        self.prepare()
+        if getattr(self.admission_registry, "fleet", None) is None:
+            self.prepare()
         if not leases:
             raise HerdrRuntimeError("no_child_leases", "scheduler produced no child work")
         if len(leases) > self.scheduler.budget.max_global_concurrency:
             raise HerdrRuntimeError("global_concurrency_limit", "lease batch exceeds budget")
+        if getattr(self.admission_registry, "fleet", None) is not None:
+            def run(lease):
+                rec = self.scheduler.record_for(lease.task_id)
+                return lease.task_id, self._run_reserved_worker(
+                    lease, prompts[lease.task_id], rec.run_token, rec.idempotency_key)
+
+            with ThreadPoolExecutor(max_workers=len(leases)) as executor:
+                return dict(executor.map(run, leases))
 
         children: list[_OwnedChild] = []
         try:
