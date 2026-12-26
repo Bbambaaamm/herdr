@@ -237,7 +237,8 @@ def test_uncertain_write_keeps_hold_and_cannot_reissue(ctx, monkeypatch):
     assert len(registry._read()) == 1
 
 
-def test_capacity_denial_does_not_lock_a_shared_write_scope(tmp_path):
+@pytest.mark.parametrize("reason", ["insufficient_disk", "stale_before_reservation"])
+def test_capacity_denial_does_not_lock_a_shared_write_scope(tmp_path, monkeypatch, reason):
     from tests.herdr.test_child_ownership import parent, registry, ownership, proposal, scheduler
 
     owner = parent()
@@ -248,15 +249,74 @@ def test_capacity_denial_does_not_lock_a_shared_write_scope(tmp_path):
     first = graph.delegate_child(owner.task_id, owner.run_token, "one", proposal(owner, scope))
     other = graph.delegate_child(owner.task_id, owner.run_token, "two", proposal(owner, scope))
     host = Host()
-    host.inputs = (sample("worker01", 1),)
+    if reason == "insufficient_disk":
+        host.inputs = (sample("worker01", 1),)
+    else:
+        # The capacity sample was current on entering reserve(), but the
+        # ownership store lock was contended long enough to invalidate it.
+        read = store._read
+
+        def delayed_read(directory):
+            data = read(directory)
+            graph.clock = lambda: NOW + 61
+            return data
+
+        monkeypatch.setattr(store, "_read", delayed_read)
     slots = AdmissionRegistry(tmp_path / "slots.json", FleetAdmission(POLICY, host, 60))
     admission = AdmissionControl(audit_log=AuditLog(tmp_path / "admission.jsonl"),
                                  consumer_policy_hook=allow_all_consumer_policy)
-    with pytest.raises(FleetBlocked, match="insufficient_disk"):
+    with pytest.raises(FleetBlocked, match=reason):
         slots.reserve_on_fleet(graph, admission, _request(task_id=first.id, task_kind="test"))
     assert graph.record_for(first.id).ownership_reservation is None
     assert not slots._read()
-    host.inputs = (sample("worker01"),)
+    healthy = sample("worker01")
+    host.inputs = (replace(healthy, inventory=replace(healthy.inventory,
+                   collected_at_epoch=int(graph.current_time()))),)
     row = slots.reserve_on_fleet(graph, admission, _request(task_id=other.id, task_kind="test"))
     assert row["task_id"] == other.id and graph.record_for(other.id).ownership_reservation
     assert graph.record_for(first.id).run_token is None
+    assert slots._read() == [row]
+
+
+@pytest.mark.parametrize("case", ["conflict", "reserved", "claimed", "store_failure"])
+def test_fleet_ownership_commit_order(tmp_path, monkeypatch, case):
+    from tests.herdr.test_child_ownership import child, parent, registry, ownership, proposal, scheduler
+
+    owner = parent()
+    store = registry(tmp_path)
+    graph = scheduler(tmp_path, owner, store)
+    graph.clock = lambda: NOW
+    scope = ownership(owner, files=("src/one.py",))
+    task = graph.delegate_child(owner.task_id, owner.run_token, "one", proposal(owner, scope))
+    slots = AdmissionRegistry(tmp_path / "slots.json", FleetAdmission(POLICY, Host(), 60))
+    admission = AdmissionControl(audit_log=AuditLog(tmp_path / "admission.jsonl"),
+                                 consumer_policy_hook=allow_all_consumer_policy)
+
+    def attempt():
+        return slots.reserve_on_fleet(graph, admission, _request(task_id=task.id, task_kind="test"))
+
+    if case == "store_failure":
+        def fail_write(*args):
+            raise OSError("ownership publication failed")
+
+        monkeypatch.setattr(store, "_write", fail_write)
+        with pytest.raises(OSError, match="ownership publication failed"):
+            attempt()
+        assert graph.record_for(task.id).run_token is None
+        assert len(slots._read()) == 1
+        with pytest.raises(FleetBlocked, match="already_reserved"):
+            attempt()
+        return
+
+    key = store.reserve(owner, "other" if case == "conflict" else task.id, scope)
+    if case == "reserved":
+        row = attempt()
+        assert slots._read() == [row]
+        assert graph.record_for(task.id).ownership_reservation == key
+        return
+    if case == "claimed":
+        store.bind_claim(key, child(owner, task=task.id))
+    with pytest.raises(FleetBlocked, match="task_not_dispatchable"):
+        attempt()
+    assert slots._read() == []
+    assert graph.record_for(task.id).run_token is None

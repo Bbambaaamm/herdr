@@ -1166,16 +1166,18 @@ class DynamicChildScheduler:
                     lease_until=now + self.budget.claim_ttl_seconds,
                 )
             run_token = rec.run_token or uuid.uuid4().hex
-            # First check capacity without acquiring a write scope. Then
-            # persist the hold only after the ownership registry agrees.
+            # Prepare outside the scope lock. Commit under it after conflict
+            # validation, before publishing a new write scope or a claim.
             commit_hold = before_claim(rec, lease, run_token) if before_claim else None
             if self.ownership_registry is not None and rec.parent_task_id is not None:
                 if (rec.parent_task_id,rec.parent_agent_id, "github:"+rec.repo) != (
                         self.ownership_parent.task_id,self.ownership_parent.agent_id,self.ownership_parent.consumer):
                     raise SchedulerError("ownership parent differs from canonical graph")
+                if rec.ownership_reservation not in (None,self.ownership_registry.key(self.ownership_parent,rec.id)):
+                    raise SchedulerError("ownership reservation changed")
                 try:
                     key=self.ownership_registry.reserve(self.ownership_parent,rec.id,rec.ownership,
-                        read_only=self._ownership_read_only(rec))
+                        read_only=self._ownership_read_only(rec),commit_hold=commit_hold)
                 except OwnershipError as exc:
                     rec.blocker=str(exc)
                     continue
@@ -1187,7 +1189,7 @@ class DynamicChildScheduler:
                         "ownership_sha256":rec.ownership.hash if rec.ownership else None})
                     self.audit_log.flush()
                     rec.ownership_reservation=key
-            if commit_hold is not None:
+            elif commit_hold is not None:
                 commit_hold()
             rec.lease = lease
             rec.fencing_token = lease.fencing_token
