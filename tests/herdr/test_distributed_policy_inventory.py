@@ -597,3 +597,55 @@ def test_nonzero_demand_on_unknown_mount_is_rejected():
         inventory_from_mapping(_inventory(
             reservations=[_reservation(mount="/unknown", inodes=1)],
         ))
+
+
+def test_fleet_remaining_peak_uses_only_current_verified_consumption():
+    from herdr.fleet_admission import AccountedAllocation, FleetAdmission, FleetBlocked
+    from tests.herdr.test_fleet_admission import GIB, NOW, POLICY, Host, sample, _request
+
+    operator = Host()
+    admission = FleetAdmission(POLICY, operator, 60)
+    base = sample("worker01", 20 * GIB)
+    operator.inputs = (base,)
+    attempt = dict(task_id="first", run_token="run-1", agent_id="agent-1", repo="a/b",
+                   issue="53", fencing_token=3, lease_until=NOW + 90)
+    request = _request(task_id="first", required_disk_bytes=8 * GIB, required_memory_bytes=4 * GIB)
+    row, _ = admission.bind(request, attempt, [], lambda: NOW)
+    stored = dict(row)
+    other = _request(task_id="next", required_disk_bytes=8 * GIB, required_memory_bytes=5 * GIB)
+    second = dict(attempt, task_id="next", run_token="run-2", agent_id="agent-2", fencing_token=4)
+    host = base.inventory
+    credit = AccountedAllocation(row["reservation_id"], "first", "run-1", 3, host.machine_id,
+                                 row["device"], row["fsid"], host.measurement_id, NOW,
+                                 disk_bytes=6 * GIB, memory_bytes=2 * GIB, inodes=800)
+
+    def place(proofs):
+        operator.inputs = (replace(base, accounted=proofs, quota_bytes=10*GIB, quota_inodes=1200),)
+        return admission.bind(other, second, [row], lambda: NOW)[0]
+
+    assert place((credit,))["disk_bytes"] == 8 * GIB
+    # A fresh assignment recheck does not charge its own reservation twice.
+    operator.inputs = (base,)
+    assert admission.recheck(request, row, [row], lambda: NOW) == base.usage
+    with pytest.raises(FleetBlocked):
+        admission.recheck(replace(request, required_disk_bytes=1), row, [row], lambda: NOW)
+    with pytest.raises(FleetBlocked):
+        admission.recheck(request, row, [], lambda: NOW)
+    operator.allowed = False
+    with pytest.raises(FleetBlocked, match="authorization_missing"):
+        admission.recheck(request, row, [row], lambda: NOW)
+    operator.allowed = True
+    for proofs in [(), (credit, credit), *((replace(credit, **change),) for change in (
+        {"measurement_id": "old"}, {"machine_id": "other"}, {"device": 1}, {"fsid": 22},
+        {"task_id": "other"}, {"run_token": "later"}, {"fencing_token": 4},
+        {"reservation_id": "other"}, {"collected_at_epoch": NOW - 1}, {"disk_bytes": True},
+        {"disk_bytes": 5 * GIB}, {"disk_bytes": 9 * GIB}, {"inodes": 799},
+        {"memory_bytes": 0}, {"memory_bytes": -1},
+    ))]:
+        with pytest.raises(FleetBlocked):
+            place(proofs)
+    # No credit persists after restart or rollback. The durable peak is unchanged.
+    assert row == stored
+    operator.inputs = (base,)
+    with pytest.raises(FleetBlocked):
+        FleetAdmission(POLICY, operator, 60).bind(other, second, [row], lambda: NOW)

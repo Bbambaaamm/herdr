@@ -40,6 +40,37 @@ class PlacementStatus(StrEnum):
 _GIB = 1024 ** 3
 
 
+def _check_external_parents(
+    demand: dict[str, Any], hosts: list[dict[str, Any]], task_ids: list[str],
+    now_epoch: int, max_age_seconds: int,
+) -> None:
+    """An active external parent is a measured load, never a fleet slot."""
+    bindings = demand.get("external_parent_bindings", {})
+    by_host = {host["host_id"]: host for host in hosts}
+    seen = set()
+    for row in demand["active_tasks"]:
+        if (not isinstance(row, dict) or not isinstance(row.get("host_id"), str)
+                or row["host_id"] not in by_host or row.get("task_id") not in task_ids
+                or row["task_id"] in seen or not isinstance(bindings, dict)
+                or not isinstance(bindings.get(row["task_id"]), dict)
+                or any(type(row.get(k)) is not int or row[k] <= 0 for k in
+                       ("cpu_cores", "memory_bytes", "disk_bytes", "inodes"))):
+            raise ValueError("bundle_external_parent_invalid")
+        seen.add(row["task_id"])
+        host = by_host[row["host_id"]]
+        binding = bindings[row["task_id"]]
+        stamp = binding.get("observed_at_epoch")
+        disks = [disk for disk in host.get("disks", []) if disk.get("mount") == row.get("mount")]
+        if (type(stamp) is not int or not -30 <= now_epoch - stamp <= min(300, max_age_seconds)
+                or host.get("health") != "healthy" or host.get("trust") != "trusted"
+                or binding.get("machine_id") != host.get("machine_id") or len(disks) != 1
+                or any(type(binding.get(k)) is not int or binding[k] != disks[0].get(k)
+                       for k in ("device", "fsid"))):
+            raise ValueError("bundle_external_parent_unverified")
+    if not isinstance(bindings, dict) or set(bindings) != seen:
+        raise ValueError("bundle_external_parent_invalid")
+
+
 def unavailable_peers(
     bundle: dict[str, Any], policy: DistributedPolicy, now_epoch: int, max_age_seconds: int,
 ) -> tuple[str, ...]:
@@ -64,16 +95,19 @@ def unavailable_peers(
         isinstance(entry, dict) and entry.get("kind") == "fleet"
         for host in bundle["hosts"] for entry in host.get("reservations", ())
     )
-    if not missing and not fleet:
+    demand = bundle.get("demand")
+    external = (isinstance(demand, dict) and (
+        demand.get("active_tasks") or demand.get("external_parent_bindings")
+    )) or any(host.get("active_tasks") for host in bundle["hosts"])
+    if not missing and not fleet and not external:
         return ()
     present = {host["host_id"] for host in bundle["hosts"]}
     if not present or present != set(policy.hosts) - missing:
         raise ValueError("bundle_host_set_does_not_match_policy")
-    demand = bundle.get("demand")
     if (not isinstance(demand, dict) or demand.get("active_tasks_known") is not True
             or demand.get("reservations_known") is not True
             or demand.get("unassigned_active_tasks") != 0
-            or demand.get("active_tasks") != []):
+            or not isinstance(demand.get("active_tasks"), list)):
         raise ValueError("bundle_unknown_peer_demand")
     for key in ("queue", "admission_registry"):
         source = demand.get(key)
@@ -91,13 +125,15 @@ def unavailable_peers(
             or any(not isinstance(item, str) or not item for item in task_ids)
             or len(set(task_ids)) != len(task_ids)
             or len(task_ids) != demand["queue"].get("active_count")
-            or len(task_ids) != sum(row.get("kind") == "fleet" for row in entries)
+            or len(task_ids) != len(demand["active_tasks"]) + sum(row.get("kind") == "fleet" for row in entries)
             or (task_ids and (type(expiry) not in (float, int)
                               or not math.isfinite(expiry) or expiry <= now_epoch))):
         raise ValueError("bundle_unverified_peer_attempts")
+    _check_external_parents(demand, bundle["hosts"], task_ids, now_epoch, max_age_seconds)
     for host in bundle["hosts"]:
         expected = [entry for entry in entries if entry["host_id"] == host["host_id"]]
-        if (list(host["reservations"]) != expected or host["active_tasks"]
+        measured = [entry for entry in demand["active_tasks"] if entry["host_id"] == host["host_id"]]
+        if (list(host["reservations"]) != expected or list(host["active_tasks"]) != measured
                 or host["active_tasks_known"] is not True or host["reservations_known"] is not True
                 or host["unassigned_active_tasks"] != 0):
             raise ValueError("bundle_inconsistent_peer_demand")

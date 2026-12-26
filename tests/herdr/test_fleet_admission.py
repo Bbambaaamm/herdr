@@ -1,4 +1,5 @@
 """Real TaskGraph, AdmissionControl and registry with offline host authorities."""
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -9,7 +10,7 @@ from herdr.admission import AdmissionControl, AuditLog, ResourceUsage
 from herdr.consumer_policies import allow_all_consumer_policy
 from herdr.distributed_policy import load_distributed_policy
 from herdr.fleet_admission import AdmissionInputs, FleetAdmission, FleetBlocked
-from herdr.runtime import AdmissionRegistry, HerdrRuntimeError
+from herdr.runtime import AdmissionRegistry, HerdrChildRuntime, HerdrRuntimeError
 from tests.herdr.test_distributed_placement import _inventory, _request, NOW, GIB
 from tests.herdr.test_scheduler import _node, _submit, _scheduler_with_budget
 
@@ -320,3 +321,205 @@ def test_fleet_ownership_commit_order(tmp_path, monkeypatch, case):
         attempt()
     assert slots._read() == []
     assert graph.record_for(task.id).run_token is None
+
+
+def _worker_runtime(tmp_path, host, registry, sched):
+    """A trusted offline transport with no fallback to a local start."""
+    class NoLocal:
+        def run(self, *args, **kwargs):
+            pytest.fail("fleet execution reached the controller runner")
+
+    host.launches = []
+    host.receipts = []
+    host.approve_start = True
+    host.lose_reply = False
+
+    def authorize(row, node, digest):
+        return host.approve_start and row["host_id"] == "worker01" and node.id == row["task_id"]
+
+    def execute(row, node, prompt):
+        assert registry.capacity_snapshot()["entries"] == [row]
+        host.launches.append(row["reservation_id"])
+        receipt = {"reservation_id": row["reservation_id"], "status": "completed",
+                   "result": "verified build", "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+        host.receipts.append(receipt)
+        if host.lose_reply:
+            raise TimeoutError("lost worker reply")
+        return receipt
+
+    host.authorize_worker_start = authorize
+    host.execute_worker_once = execute
+    host.exited_and_settled = lambda row, proof: proof in host.receipts
+    host.never_started_and_settled = lambda row, proof: (
+        proof == ("fenced", row["reservation_id"]) and row["reservation_id"] not in host.launches)
+    return HerdrChildRuntime(sched, NoLocal(), cwd=tmp_path, admission_registry=registry,
+        admission=AdmissionControl(audit_log=AuditLog(tmp_path / "worker-admission.jsonl"),
+                                   consumer_policy_hook=allow_all_consumer_policy),
+        env={"HERDR_ENV": "1", "HERDR_PANE_ID": "host"}, host_guard=lambda: True)
+
+
+@pytest.mark.parametrize("reserved", [True, False])
+def test_runtime_uses_exact_reservation_once_without_local_runner(ctx, tmp_path, reserved):
+    host, registry, reserve, _, sched = ctx
+    runtime = _worker_runtime(tmp_path, host, registry, sched)
+    if reserved:
+        row = reserve()
+        assert runtime.run_parallel([sched.record_for("a").lease], {"a": "test"}) == {"a": True}
+        assert host.launches == [row["reservation_id"]]
+    else:
+        assert runtime.run_fleet_child(_request(task_id="a"), "test")
+    assert host.probes == 3 and len(host.launches) == 1
+    assert registry._read() == []
+    assert sched.record_for("a").state.value == "done"
+    assert sum(e["event"] == "fleet_handoff" for e in sched.audit_log.replay()) == 1
+
+
+@pytest.mark.parametrize("case", ["no_transport", "host_denied", "bad_fence", "node_changed",
+                                  "full", "quota", "storage", "expired", "wrong_machine"])
+def test_runtime_refuses_to_launch_and_retains_nonstart_without_proof(ctx, tmp_path, case):
+    host, registry, reserve, clock, sched = ctx
+    runtime = _worker_runtime(tmp_path, host, registry, sched)
+    row = reserve(kind="inactive_archive" if case == "storage" else "test")
+    rec = sched.record_for("a")
+    lease = rec.lease
+    if case == "no_transport":
+        host.execute_worker_once = None
+    elif case == "host_denied":
+        host.approve_start = False
+    elif case == "bad_fence":
+        lease = replace(lease, fencing_token=lease.fencing_token + 1)
+    elif case == "node_changed":
+        rec.node = replace(rec.node, objective="different")
+    elif case == "full":
+        host.inputs = (sample("worker01", 1),)
+    elif case == "quota":
+        host.inputs = (replace(sample("worker01"), quota_bytes=1),)
+    elif case == "expired":
+        clock[0] += 2000
+    elif case == "wrong_machine":
+        s = sample("worker01")
+        host.inputs = (replace(s, inventory=replace(s.inventory, machine_id="changed")),)
+    with pytest.raises(FleetBlocked):
+        runtime.run_parallel([lease], {"a": "test"})
+    assert not host.launches
+    assert registry._read() == [row]
+    if case == "host_denied":
+        with pytest.raises(FleetBlocked, match="nonstart_unproven"):
+            registry.reconcile_unstarted(row["reservation_id"], ("fenced", "wrong"), scheduler=sched)
+        assert registry._read() == [row]
+        registry.reconcile_unstarted(row["reservation_id"], ("fenced", row["reservation_id"]), scheduler=sched)
+        assert sched.record_for("a").lease is None and not registry._read()
+
+
+def test_worker_timeout_cold_replay_accepts_receipt_without_second_start(ctx, tmp_path):
+    host, registry, reserve, clock, sched = ctx
+    runtime = _worker_runtime(tmp_path, host, registry, sched)
+    row = reserve()
+    host.lose_reply = True
+    with pytest.raises(TimeoutError):
+        runtime.run_parallel([sched.record_for("a").lease], {"a": "test"})
+    restored = _scheduler_with_budget(tmp_path, clock=lambda: clock[0])
+    restored.replay()
+    runtime.scheduler = restored
+    with pytest.raises(FleetBlocked, match="handoff_conflict"):
+        runtime.run_parallel([restored.record_for("a").lease], {"a": "test"})
+    with pytest.raises(FleetBlocked, match="nonstart_unproven"):
+        registry.reconcile_unstarted(row["reservation_id"], ("fenced", row["reservation_id"]), scheduler=restored)
+    receipt = host.receipts[0]
+    with pytest.raises(FleetBlocked):
+        runtime.finish_fleet_child(row["reservation_id"], {**receipt, "result": "different"})
+    assert registry._read() == [row]
+    assert runtime.finish_fleet_child(row["reservation_id"], receipt)
+    assert host.launches == [row["reservation_id"]] and not registry._read()
+
+
+def test_reconcile_unclaimed_hold_after_cold_restart_only_on_exact_proof(ctx, tmp_path, monkeypatch):
+    host, registry, reserve, clock, sched = ctx
+    _worker_runtime(tmp_path, host, registry, sched)
+    write = registry._write
+
+    def interrupted(entries):
+        write(entries)
+        raise OSError("lost write acknowledgement")
+
+    monkeypatch.setattr(registry, "_write", interrupted)
+    with pytest.raises(OSError):
+        reserve()
+    restored = _scheduler_with_budget(tmp_path, clock=lambda: clock[0])
+    restored.replay()
+    cold = AdmissionRegistry(registry.path, registry.fleet)
+    row, = cold._read()
+    with pytest.raises(FleetBlocked):
+        cold.reconcile_unstarted(row["reservation_id"], None, scheduler=restored)
+    with pytest.raises(FleetBlocked):
+        cold.reconcile_unstarted(row["reservation_id"], ("fenced", "other"), scheduler=restored)
+    assert cold._read() == [row]
+    proof = ("fenced", row["reservation_id"])
+    cold.reconcile_unstarted(row["reservation_id"], proof, scheduler=restored)
+    assert not cold._read() and not host.launches
+    assert restored.record_for("a").run_token is None
+    assert "a" in {node.id for node in restored.ready()}
+    with pytest.raises(FleetBlocked):
+        cold.reconcile_unstarted(row["reservation_id"], proof, scheduler=restored)
+
+    # A second pre-claim crash after replay uses a newly allocated fence.
+    admission = AdmissionControl(audit_log=AuditLog(tmp_path / "again.jsonl"),
+                                 consumer_policy_hook=allow_all_consumer_policy)
+    monkeypatch.setattr(cold, "_write", interrupted)
+    with pytest.raises(OSError):
+        cold.reserve_on_fleet(restored, admission, _request(task_id="a"))
+    again = _scheduler_with_budget(tmp_path, clock=lambda: clock[0])
+    again.replay()
+    fresh = AdmissionRegistry(registry.path, registry.fleet)
+    retry, = fresh._read()
+    assert retry["reservation_id"] != row["reservation_id"]
+    with pytest.raises(FleetBlocked, match="nonstart_unproven"):
+        fresh.reconcile_unstarted(retry["reservation_id"], proof, scheduler=again)
+    fresh.reconcile_unstarted(retry["reservation_id"], ("fenced", retry["reservation_id"]), scheduler=again)
+    assert not fresh._read()
+
+
+def test_managed_worker_requires_bound_prompt_and_real_completion(tmp_path):
+    from tests.herdr.test_child_ownership import parent, registry, ownership, proposal, scheduler
+
+    owner = parent()
+    graph = scheduler(tmp_path, owner, registry(tmp_path))
+    graph.clock = lambda: NOW
+    scope = ownership(owner, files=("src/one.py",))
+    task = graph.delegate_child(owner.task_id, owner.run_token, "one", proposal(owner, scope))
+    graph.bind_child_prompt(task.id, "approved")
+    host = Host()
+    slots = AdmissionRegistry(tmp_path / "slots.json", FleetAdmission(POLICY, host, 60))
+    runtime = _worker_runtime(tmp_path, host, slots, graph)
+    row = slots.reserve_on_fleet(graph, runtime.admission, _request(task_id=task.id))
+    rec = graph.record_for(task.id)
+    identity = {"run_token": rec.run_token, "idempotency_key": rec.idempotency_key}
+    with pytest.raises(FleetBlocked, match="fleet_prompt_mismatch"):
+        runtime.run_managed_child(rec.lease, "wrong", **identity)
+    assert not host.launches
+    # Trusted transport reply alone cannot replace delegated result evidence.
+    with pytest.raises(FleetBlocked, match="fleet_completion_unproven"):
+        runtime.run_managed_child(rec.lease, "approved", **identity)
+    assert host.launches == [row["reservation_id"]]
+    assert not rec.cleanup_complete and slots._read() == [row]
+
+
+def test_recover_interrupted_nonstart_removal_without_double_failure(ctx, tmp_path, monkeypatch):
+    host, registry, reserve, clock, sched = ctx
+    _worker_runtime(tmp_path, host, registry, sched)
+    row = reserve()
+    proof = ("fenced", row["reservation_id"])
+
+    def interrupted(entries):
+        assert not entries
+        raise OSError("interrupted before release")
+
+    monkeypatch.setattr(registry, "_write", interrupted)
+    with pytest.raises(OSError):
+        registry.reconcile_unstarted(row["reservation_id"], proof, scheduler=sched)
+    restored = _scheduler_with_budget(tmp_path, clock=lambda: clock[0])
+    restored.replay()
+    cold = AdmissionRegistry(registry.path, registry.fleet)
+    cold.reconcile_unstarted(row["reservation_id"], proof, scheduler=restored)
+    assert not cold._read()
+    assert sum(e["event"] == "fail" for e in restored.audit_log.replay()) == 1

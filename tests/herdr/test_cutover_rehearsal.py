@@ -11,6 +11,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tarfile
 import time
 from types import SimpleNamespace
@@ -419,14 +420,18 @@ def test_B30_historical_recovery_real_preflight_and_apply(rehearsal, monkeypatch
 
 
 @pytest.mark.parametrize("fail", [False, True, "late"])
-def test_stopped_rc12_rehearsal(rehearsal, monkeypatch, fail):
+@pytest.mark.parametrize("explicit_successor", [False, True])
+def test_stopped_rc12_rehearsal(rehearsal, monkeypatch, fail, explicit_successor):
     r = rehearsal
     watchdog = 'agent-stack-watchdog.service'
     r.states[watchdog] = 'inactive'
     r.states['agent-platform-web.service'] = 'failed'
     old = release.verify_tree(r.previous)
     monkeypatch.setattr(c, 'RC12_BASE', (old['tag'], old['commit'], old['payload_manifest_sha256']))
-    monkeypatch.setattr(c, 'RC13_TAG', r.release['tag'])
+    if not explicit_successor:
+        monkeypatch.setattr(c, 'RC13_TAG', r.release['tag'])
+    else:
+        assert r.release['tag'] != c.RC13_TAG
     original = c.run
     enabled = True
     starts = []
@@ -442,12 +447,34 @@ def test_stopped_rc12_rehearsal(rehearsal, monkeypatch, fail):
 
     monkeypatch.setattr(c, 'run', run)
     digest = c.digest_file(r.archive)
+    identity = dict(stopped_rc12_target_tag=r.release['tag'],
+                    stopped_rc12_target_commit=r.release['commit']) if explicit_successor else {}
+    options = dict(stopped_rc12_sha256=digest, **identity)
     with pytest.raises(release.ReleaseError, match='runtime_not_healthy'):
         c.preflight(r.archive, 'fixture-legacy')
     with pytest.raises(release.ReleaseError, match='rc12_target_not_authorized'):
-        c.preflight(r.archive, 'fixture-legacy', stopped_rc12_sha256='0'*64)
+        c.preflight(r.archive, 'fixture-legacy', stopped_rc12_sha256='0'*64, **identity)
+    if explicit_successor:
+        # No implicit upgrade, no short commit, no partial approval, no drift.
+        for override in ({}, dict(identity, stopped_rc12_target_tag='v9.9.9'),
+                         dict(identity, stopped_rc12_target_commit='e'*40)):
+            with pytest.raises(release.ReleaseError, match='rc12_target_not_authorized'):
+                c.preflight(r.archive, 'fixture-legacy', stopped_rc12_sha256=digest, **override)
+        with pytest.raises(release.ReleaseError, match='rc12_target_identity_invalid'):
+            c.preflight(r.archive, 'fixture-legacy', **dict(options, stopped_rc12_target_commit='b'*12))
+        with pytest.raises(release.ReleaseError, match='rc12_target_identity_incomplete'):
+            c.preflight(r.archive, 'fixture-legacy', stopped_rc12_sha256=digest,
+                        stopped_rc12_target_tag=r.release['tag'])
+        with pytest.raises(release.ReleaseError, match='rc12_target_identity_without_archive_pin'):
+            c.preflight(r.archive, 'fixture-legacy', **identity)
+        with pytest.raises(release.ReleaseError, match='conflicting_recovery_modes'):
+            c.preflight(r.archive, 'fixture-legacy', allow_degraded_rc8=True, **options)
+        with pytest.raises(release.ReleaseError, match='rc12_target_not_authorized'):
+            c.apply(r.archive, 'fixture-legacy', 'unused',
+                    **dict(options, stopped_rc12_target_commit='e'*40))
+        assert not starts and not (c.STATE_DIR/'transaction.json').exists()
     with pytest.raises(release.ReleaseError, match='rc12_watchdog_not_disabled'):
-        c.preflight(r.archive, 'fixture-legacy', stopped_rc12_sha256=digest)
+        c.preflight(r.archive, 'fixture-legacy', **options)
     enabled = False
     with monkeypatch.context() as broken:
         def probe_error(*args, **kwargs):
@@ -456,7 +483,7 @@ def test_stopped_rc12_rehearsal(rehearsal, monkeypatch, fail):
             return run(*args, **kwargs)
         broken.setattr(c, 'run', probe_error)
         with pytest.raises(release.ReleaseError, match='durable_worker_probe_failed'):
-            c.preflight(r.archive, 'fixture-legacy', stopped_rc12_sha256=digest)
+            c.preflight(r.archive, 'fixture-legacy', **options)
         assert not starts and not (c.STATE_DIR/'transaction.json').exists()
     r.fail['candidate'] = fail is True
     if fail == 'late':
@@ -470,14 +497,55 @@ def test_stopped_rc12_rehearsal(rehearsal, monkeypatch, fail):
     confirmation = r.release['tag']+'-'+r.release['commit'][:12]
     if fail:
         with pytest.raises(release.ReleaseError, match='rollback_degraded'):
-            c.apply(r.archive, 'fixture-legacy', confirmation, stopped_rc12_sha256=digest)
+            c.apply(r.archive, 'fixture-legacy', confirmation, **options)
         assert starts == ([c.RELEASES / confirmation] if fail == 'late' else [])
         assert r.states[watchdog]=='inactive'
         assert c.CURRENT.resolve()==r.previous
     else:
-        result = c.apply(r.archive, 'fixture-legacy', confirmation, stopped_rc12_sha256=digest)
+        result = c.apply(r.archive, 'fixture-legacy', confirmation, **options)
         assert result['status']=='success'
         assert starts == [c.RELEASES / confirmation]
     assert not c.watchdog_fence_path().exists()
     assert not c.watchdog_permit_path().exists()
     assert not (c.STATE_DIR/'transaction.json').exists()
+
+
+@pytest.mark.parametrize("mode", ["preflight", "apply", "recovery-preflight", "recovery-apply"])
+def test_stopped_rc12_cli_requires_complete_approval(monkeypatch, capsys, tmp_path, mode):
+    archive = tmp_path / "not-read.tar.gz"
+    args = ["cutover.py", mode, "--archive", str(archive), "--expected-legacy-commit", "legacy"]
+    tag = ["--stopped-rc12-target-tag", "v0.3.0-router-v5-p1d-rc14"]
+    commit = ["--stopped-rc12-target-commit", "b"*40]
+    pin = ["--stopped-rc12-sha256", "a"*64]
+    for extra, reason in [
+        (pin + tag, "rc12_target_identity_incomplete"),
+        (tag + commit, "rc12_target_identity_without_archive_pin"),
+        (pin + tag + ["--stopped-rc12-target-commit", "b"*12], "rc12_target_identity_invalid"),
+        (pin + ["--stopped-rc12-target-tag", c.RC12_BASE[0]] + commit, "rc12_target_identity_invalid"),
+    ] + ([(pin + tag + commit, "conflicting_recovery_modes")] if mode.startswith("recovery") else []):
+        monkeypatch.setattr(sys, "argv", args + extra)
+        assert c.main() == 78
+        assert capsys.readouterr().err.strip() == "cutover_failed:" + reason
+
+
+@pytest.mark.parametrize("mode", ["preflight", "apply"])
+def test_stopped_rc12_cli_propagates_exact_approval(monkeypatch, tmp_path, mode):
+    archive = tmp_path / "fixture.tar.gz"
+    archive.touch()
+    tag, commit, pin = "v0.3.0-router-v5-p1d-rc14", "b"*40, "a"*64
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"status": "fixture"}
+
+    monkeypatch.setattr(c, mode, capture)
+    monkeypatch.setattr(sys, "argv", [
+        "cutover.py", mode, "--archive", str(archive), "--expected-legacy-commit", "legacy",
+        "--confirm", "confirmation", "--stopped-rc12-sha256", pin,
+        "--stopped-rc12-target-tag", tag, "--stopped-rc12-target-commit", commit,
+    ])
+    assert c.main() == 0
+    assert calls == [((archive, "legacy") + (("confirmation",) if mode == "apply" else ()),
+                      dict(stopped_rc12_sha256=pin, stopped_rc12_target_tag=tag,
+                           stopped_rc12_target_commit=commit))]

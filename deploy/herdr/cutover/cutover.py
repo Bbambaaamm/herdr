@@ -40,6 +40,9 @@ sys.path.insert(0, str(ROOT))
 
 from herdr.release import (  # noqa: E402
     CONSUMERS,
+    HEX40,
+    HEX64,
+    TAG,
     ReleaseError,
     canonical_json,
     consumer_digest,
@@ -836,9 +839,35 @@ def require_stopped_watchdog():
     assert_no_active_durable_worker()
 
 
-def require_stopped_rc12(archive, expected, target, root):
-    need(os.geteuid() == 0 and digest_file(archive) == expected
-         and target["tag"] == RC13_TAG, "rc12_target_not_authorized")
+def stopped_rc12_options(expected, target_tag, target_commit):
+    """Validate the optional, out-of-band exact successor approval."""
+    need((target_tag is None) == (target_commit is None),
+         "rc12_target_identity_incomplete")
+    if expected is None:
+        need(target_tag is None, "rc12_target_identity_without_archive_pin")
+        return {}
+    need(HEX64.fullmatch(expected) is not None, "rc12_target_not_authorized")
+    options = {"stopped_rc12_sha256": expected}
+    if target_tag is not None:
+        need(TAG.fullmatch(target_tag) is not None
+             and HEX40.fullmatch(target_commit) is not None
+             and target_tag != RC12_BASE[0] and target_commit != RC12_BASE[1],
+             "rc12_target_identity_invalid")
+        options.update(stopped_rc12_target_tag=target_tag,
+                       stopped_rc12_target_commit=target_commit)
+    return options
+
+
+def require_stopped_rc12(archive, expected, target, root, *,
+                         stopped_rc12_target_tag=None, stopped_rc12_target_commit=None):
+    stopped_rc12_options(expected, stopped_rc12_target_tag, stopped_rc12_target_commit)
+    # Keep the historical RC13-only path; all other successors require an
+    # independent exact tag AND full commit, in addition to the archive pin.
+    authorized = (target["tag"] == RC13_TAG if stopped_rc12_target_tag is None else
+                  (target["tag"], target["commit"]) ==
+                  (stopped_rc12_target_tag, stopped_rc12_target_commit))
+    need(os.geteuid() == 0 and expected is not None
+         and digest_file(archive) == expected and authorized, "rc12_target_not_authorized")
     need(digest_file(root / "agent-stack/bin/agent-stack-ensure") == RC13_ENSURE,
          "rc13_agent_restore_policy_mismatch")
     tag, commit, manifest = RC12_BASE
@@ -858,8 +887,12 @@ def preflight(
     *,
     allow_degraded_rc8: bool = False,
     stopped_rc12_sha256: str | None = None,
+    stopped_rc12_target_tag: str | None = None,
+    stopped_rc12_target_commit: str | None = None,
 ) -> dict[str, object]:
     stopped = stopped_rc12_sha256 is not None
+    stopped_rc12_options(stopped_rc12_sha256, stopped_rc12_target_tag,
+                         stopped_rc12_target_commit)
     need(not (stopped and allow_degraded_rc8), "conflicting_recovery_modes")
     need(
         immutable_preflight_controller(),
@@ -905,7 +938,9 @@ def preflight(
         allow_degraded_rc8,
     )
     if stopped:
-        require_stopped_rc12(archive, stopped_rc12_sha256, release, ROOT)
+        require_stopped_rc12(archive, stopped_rc12_sha256, release, ROOT,
+                             stopped_rc12_target_tag=stopped_rc12_target_tag,
+                             stopped_rc12_target_commit=stopped_rc12_target_commit)
         need(statuses["agent-platform-web.service"] in {"inactive", "failed"},
              "rc12_expected_degraded_web")
     if not recovery_mode:
@@ -1825,10 +1860,13 @@ def start_watchdog_service() -> None:
 
 @serialized_deployment
 def apply(archive: Path, expected_legacy_commit: str, confirmation: str, *,
-          stopped_rc12_sha256: str | None = None) -> dict[str, object]:
+          stopped_rc12_sha256: str | None = None,
+          stopped_rc12_target_tag: str | None = None,
+          stopped_rc12_target_commit: str | None = None) -> dict[str, object]:
     need(os.geteuid() == 0, "root_required")
     stopped = stopped_rc12_sha256 is not None
-    options = {"stopped_rc12_sha256": stopped_rc12_sha256} if stopped else {}
+    options = stopped_rc12_options(stopped_rc12_sha256, stopped_rc12_target_tag,
+                                   stopped_rc12_target_commit)
     report = preflight(archive, expected_legacy_commit, **options)
     approved_release = verify_archive(archive)
     need(confirmation == f"{approved_release['tag']}-{approved_release['commit'][:12]}",
@@ -1951,7 +1989,9 @@ def apply(archive: Path, expected_legacy_commit: str, confirmation: str, *,
     evidence_moved = False
     capacity_checkpoint(archive, report)
     if stopped:
-        require_stopped_rc12(archive, stopped_rc12_sha256, release, candidate)
+        require_stopped_rc12(archive, stopped_rc12_sha256, release, candidate,
+                             stopped_rc12_target_tag=stopped_rc12_target_tag,
+                             stopped_rc12_target_commit=stopped_rc12_target_commit)
         need(CURRENT.resolve(strict=True) == previous
              and unit_state("agent-platform-web.service") in {"inactive", "failed"},
              "rc12_baseline_changed")
@@ -2426,13 +2466,17 @@ def main() -> int:
     parser.add_argument("--expected-legacy-commit", required=True)
     parser.add_argument("--confirm")
     parser.add_argument("--stopped-rc12-sha256")
+    parser.add_argument("--stopped-rc12-target-tag")
+    parser.add_argument("--stopped-rc12-target-commit")
     args = parser.parse_args()
     try:
-        need(args.stopped_rc12_sha256 is None or args.mode in {"preflight", "apply"},
+        options = stopped_rc12_options(args.stopped_rc12_sha256, args.stopped_rc12_target_tag,
+                                       args.stopped_rc12_target_commit)
+        need(not options or args.mode in {"preflight", "apply"},
              "conflicting_recovery_modes")
         archive = args.archive.resolve(strict=True)
         if args.mode == "preflight":
-            result = preflight(archive, args.expected_legacy_commit, stopped_rc12_sha256=args.stopped_rc12_sha256)
+            result = preflight(archive, args.expected_legacy_commit, **options)
         elif args.mode == "recovery-preflight":
             need(os.geteuid() == 0, "recovery_preflight_root_required")
             result = preflight(
@@ -2449,8 +2493,7 @@ def main() -> int:
                 args.confirm or "",
             )
         else:
-            result = apply(archive, args.expected_legacy_commit, args.confirm or "",
-                           stopped_rc12_sha256=args.stopped_rc12_sha256)
+            result = apply(archive, args.expected_legacy_commit, args.confirm or "", **options)
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0
     except (OSError, ReleaseError, subprocess.SubprocessError, ValueError) as exc:

@@ -1671,3 +1671,88 @@ def test_fleet_attempt_correlated_exactly_once_and_expiry_rechecked(tmp_path, mo
         _write_json(admission, {"observed_at_epoch": stamp, "entries": records})
         demand = collector._build_demand(queue, admission, NOW)
         assert not demand["active_tasks_known"] and not demand["reservations_known"]
+
+
+def test_external_parent_and_child_charge_once_across_replay(tmp_path, monkeypatch):
+    from herdr.scheduler import AuditLog, ChildProposal, DynamicChildScheduler
+
+    def scheduler():
+        return DynamicChildScheduler(clock=lambda: NOW, audit_log=AuditLog(tmp_path / "graph.jsonl"))
+
+    graph = scheduler()
+    root = graph.register_external_parent_attempt(
+        task_id="parent", run_token="opaque-parent", idempotency_key="key", agent_name="owner",
+        pane_id="one", marker="m", repo="a/b", issue="1", role="writer",
+        tools=("read_file",), permissions=(), policy_profile="test",
+    )
+    policy_path = write_policy(tmp_path)
+    policy = load_distributed_policy(policy_path)
+    queue, admission = tmp_path / "queue.json", tmp_path / "admission.json"
+    bundle, output = tmp_path / "bundle.json", tmp_path / "plan.json"
+    parent = {
+        "task_id": root.id, "agent_id": root.agent_id, "run_token": root.run_token,
+        "fencing_token": root.fencing_token, "host_id": "worker", "machine_id": "machine-1",
+        "device": 4242, "fsid": 4242, "mount": "/data", "observed_at_epoch": NOW - 298,
+        "cpu_cores": 2, "memory_bytes": GIB, "disk_bytes": GIB, "inodes": 100,
+    }
+    snapshot = {"version": 1, "observed_at_epoch": NOW, "entries": []}
+    _write_json(queue, graph.snapshot())
+    _write_json(admission, snapshot)
+    assert not collector._build_demand(queue, admission, NOW, policy=policy)["active_tasks_known"]
+    snapshot["external_parents"] = [parent]
+    _write_json(admission, snapshot)
+    assert collector._build_demand(queue, admission, NOW, policy=policy)["active_tasks_known"]
+
+    proposal = ChildProposal("writer", ("read_file",), "reader", ("read_file",), child_task="read")
+    child = graph.delegate_child(root.id, root.run_token, "first", proposal)
+    pending = graph.delegate_child(root.id, root.run_token, "second", proposal)
+    lease, = graph.dispatch(task_ids={child.id})
+    running = graph.record_for(child.id)
+    snapshot["entries"] = [{
+        "reservation_id": "r-child", "repo": "a/b", "issue": "1", "task_id": child.id,
+        "agent_id": lease.agent_id, "fencing_token": lease.fencing_token, "run_token": running.run_token,
+        "lease_until": lease.lease_until, "kind": "fleet", "host_id": "worker", "mount": "/data",
+        "cpu_cores": 5, "memory_bytes": GIB, "disk_bytes": GIB, "inodes": 1,
+    }]
+    _write_json(admission, snapshot)
+    tasks = _write_json(tmp_path / "tasks.json", [
+        {**_request(), "task_id": root.id}, {**_request(), "task_id": child.id},
+        {**_request(), "task_id": pending.id}, {**_request(), "task_id": "overflow"},
+    ])
+    monkeypatch.setattr(collector, "_collect_local", lambda *a: {"ok": True, "raw": _raw_probe()})
+    collect = ["--policy-file", str(policy_path), "--output", str(bundle), "--force",
+               "--local", "worker", "--queue", str(queue), "--admission-registry", str(admission),
+               "--now-epoch", str(NOW)]
+    plan = ["--inventory", str(bundle), "--policy", str(policy_path), "--tasks-file", str(tasks),
+            "--out", str(output), "--force", "--now-epoch"]
+    restored = scheduler()
+    restored.replay()
+    for current in (graph, restored):
+        _write_json(queue, current.snapshot())
+        assert collector.main(collect) == 0
+        payload = json.loads(bundle.read_text())
+        assert len(payload["hosts"][0]["active_tasks"]) == len(payload["hosts"][0]["reservations"]) == 1
+        assert root.run_token not in bundle.read_text() and running.run_token not in bundle.read_text()
+        assert plan_placement.main([*plan, str(NOW)]) == 0
+        decisions = json.loads(output.read_text())["decisions"]
+        assert all(d["reasons"] == ["task_already_active"] for d in decisions[:2])
+        assert decisions[2]["status"] == "selected" and decisions[2]["candidates"][0]["cpu_headroom"] == 0
+        assert decisions[3]["status"] == "blocked"
+        assert plan_placement.main([*plan, str(NOW + 3)]) == 2
+
+    for change in ({"run_token": "late"}, {"fencing_token": True}, {"host_id": "other"},
+                   {"cpu_cores": 0}, {"memory_bytes": None}, {"observed_at_epoch": NOW - 301}):
+        _write_json(admission, {**snapshot, "external_parents": [{**parent, **change}]})
+        assert not collector._build_demand(queue, admission, NOW, policy=policy)["active_tasks_known"]
+    _write_json(admission, snapshot)
+    for field, value in (("machine_id", "replaced"), ("fsid", 111)):
+        candidate = json.loads(bundle.read_text())
+        candidate["demand"]["external_parent_bindings"][root.id][field] = value
+        _write_json(bundle, candidate)
+        assert plan_placement.main([*plan, str(NOW)]) == 2
+        _write_json(bundle, payload)
+    for change in ({"holder": "ordinary"}, {"lease_until": NOW}, {"fencing_token": 999}):
+        altered = graph.snapshot()
+        next(row for row in altered["agents"] if row["task_id"] == root.id).update(change)
+        _write_json(queue, altered)
+        assert not collector._build_demand(queue, admission, NOW, policy=policy)["active_tasks_known"]

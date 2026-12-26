@@ -256,13 +256,63 @@ def _attempt_key(row: dict[str, Any]) -> tuple[str, str, str, int]:
     return row["task_id"], row["agent_id"], row["run_token"], row["fencing_token"]
 
 
+def _external_parent(
+    evidence: dict[str, Any], task: dict[str, Any], queue: dict[str, Any],
+    policy: DistributedPolicy | None, now_epoch: int,
+) -> tuple[dict[str, Any], dict[str, Any], float]:
+    """Bind host-observed demand to the scheduler's external lease.
+
+    Only the protected admission snapshot supplies resource measurements.
+    A task or an external holder label alone never establishes attribution.
+    """
+    agents = queue.get("agents")
+    if (queue.get("version") != "v1.2.0" or not isinstance(agents, list)
+            or any(not isinstance(agent, dict) for agent in agents)
+            or task.get("parent_task_id", "") is not None
+            or task.get("parent_agent_id", "") is not None
+            or str(task.get("state")).lower() != "running"
+            or "status" in task or "scheduler_state" in task
+            or task.get("attempt_state") != "accepted"
+            or task.get("cleanup_complete") is not False
+            or "delivery_terminal_unknown" in task
+            or task.get("observed_execution") == "unknown"
+            or task.get("execution_agent") != task["agent_id"]):
+        raise ValueError("external_parent_state_unknown")
+    matches = [agent for agent in agents if agent.get("task_id") == task["task_id"]]
+    if len(matches) != 1:
+        raise ValueError("external_parent_lease_ambiguous")
+    lease = matches[0]
+    until = lease.get("lease_until")
+    if (lease.get("holder") != "external"
+            or any(field not in lease or lease[field] != task[field]
+                   for field in ("state", "agent_id", "parent_task_id", "parent_agent_id", "fencing_token"))
+            or type(lease["fencing_token"]) is not int
+            or type(until) not in (float, int) or not math.isfinite(until) or until <= now_epoch):
+        raise ValueError("external_parent_lease_invalid")
+    stamp = evidence.get("observed_at_epoch")
+    if (type(stamp) is not int or not -QUEUE_SKEW_SECONDS <= now_epoch - stamp <= QUEUE_MAX_AGE_SECONDS
+            or policy is None or not isinstance(evidence.get("host_id"), str)
+            or evidence["host_id"] not in policy.hosts
+            or not isinstance(evidence.get("machine_id"), str) or not evidence["machine_id"].strip()
+            or not isinstance(evidence.get("mount"), str) or not evidence["mount"].startswith("/")
+            or any(type(evidence.get(k)) is not int or evidence[k] < 0 for k in ("device", "fsid"))
+            or any(_reservation_int(evidence, key) <= 0 for key in
+                   ("cpu_cores", "memory_bytes", "disk_bytes", "inodes"))):
+        raise ValueError("external_parent_evidence_invalid")
+    # Retain enough information to check the live probe without disclosing tokens.
+    usage = {key: evidence[key] for key in ActiveTask.__dataclass_fields__}
+    binding = {key: evidence[key] for key in ("machine_id", "device", "fsid", "observed_at_epoch")}
+    return usage, binding, until
+
+
 def _match_fleet(
     demand: dict[str, Any], active: list[dict[str, Any]],
-    entries: list[dict[str, Any]], now_epoch: int,
+    entries: list[dict[str, Any]], now_epoch: int, *, queue: dict[str, Any],
+    external_parents: object, policy: DistributedPolicy | None,
 ) -> None:
-    """Correlate queue attempts one-to-one. Only the registry charges resources."""
+    """Charge each active attempt once, via fleet hold or external host usage."""
     fleet = [entry for entry in entries if entry.get("kind") == "fleet"]
-    if not fleet:
+    if not fleet and external_parents == []:
         return
     try:
         if (not demand["reservations_known"] or not demand["queue"]
@@ -272,14 +322,27 @@ def _match_fleet(
         if any(str(row.get("status") or row.get("state") or "").lower() not in
                ("running", "blocked", "review") for row in active):
             raise ValueError("fleet_attempt_state_unknown")
-        attempts = {_attempt_key(row) for row in active}
-        reservations = {_attempt_key(row) for row in fleet}
-        if (attempts != reservations or len(attempts) != len(active)
-                or len({key[0] for key in reservations}) != len(fleet)
-                or len({key[1] for key in reservations}) != len(fleet)):
+        if not isinstance(external_parents, list) or any(not isinstance(p, dict) for p in external_parents):
+            raise ValueError("external_parent_evidence_invalid")
+        attempts = {_attempt_key(row): row for row in active}
+        sources = [*fleet, *external_parents]
+        attributed = {_attempt_key(row) for row in sources}
+        if (set(attempts) != attributed or len(attempts) != len(active)
+                or len({key[0] for key in attributed}) != len(sources)
+                or len({key[1] for key in attributed}) != len(sources)):
             raise ValueError("fleet_attempt_mismatch")
         leases = []
+        parents, bindings = [], {}
+        for evidence in external_parents:
+            usage, binding, until = _external_parent(
+                evidence, attempts[_attempt_key(evidence)], queue, policy, now_epoch,
+            )
+            parents.append(usage)
+            bindings[usage["task_id"]] = binding
+            leases.append(until)
         for row in fleet:
+            if attempts[_attempt_key(row)].get("parent_task_id", "") is None:
+                raise ValueError("external_parent_cannot_use_fleet_hold")
             until = row.get("lease_until")
             if (type(until) not in (int, float) or not math.isfinite(until) or until <= now_epoch
                     or not isinstance(row.get("repo"), str) or not row["repo"]
@@ -291,6 +354,9 @@ def _match_fleet(
         demand["reservations_known"] = False
         return
     demand["active_tasks_known"] = True
+    demand["active_tasks"] = parents
+    if bindings:
+        demand["external_parent_bindings"] = bindings
     demand["unassigned_active_tasks"] = 0
     demand["earliest_fleet_expiry"] = min(leases)
 
@@ -315,6 +381,7 @@ def _build_demand(
         "known_active_task_ids": [],
     }
     active: list[dict[str, Any]] = []
+    queue = {}
     if queue_path is not None:
         try:
             queue = json.loads(queue_path.read_bytes())
@@ -476,7 +543,8 @@ def _build_demand(
                             "entry_count": len(entries),
                             "observed_at_epoch": observed,
                         }
-                        _match_fleet(demand, active, entries, now_epoch)
+                        _match_fleet(demand, active, entries, now_epoch, queue=queue,
+                                     external_parents=admission.get("external_parents", []), policy=policy)
                     else:
                         demand["source"]["admission_error"] = "admission_entries_invalid"
         demand["source"]["admission_registry"] = str(admission_path) if admission_path is not None else None
@@ -607,7 +675,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--queue", type=Path,
                         help="Fresh complete Scheduler.snapshot() JSON. The capped "
                              "agent-task-export v3 dashboard view cannot establish demand.")
-    parser.add_argument("--admission-registry", type=Path)
+    parser.add_argument("--admission-registry", type=Path,
+                        help="Fresh admission snapshot. For external parents the host must "
+                             "also supply external_parents with observed attempt, machine, "
+                             "filesystem and resource demand. Never edit the durable registry.")
     parser.add_argument("--local", action="append", default=[], metavar="HOST_ID")
     parser.add_argument(
         "--ssh",

@@ -418,17 +418,27 @@ unverified query and preserve the reported errno. Recheck all filesystem and
 memory domains, backup peak and bootstrap allocations before creating input
 files. The normal preflight and apply each perform their own admission.
 
-### Stopped RC12 to RC13 on quantlab-staging-01
+### Stopped RC12 to an explicitly authorized successor on quantlab-staging-01
 
 Use only with separate release authorization, an independently reviewed immutable
-RC13 controller and the matching official archive. Record the approved archive
+successor controller implementing this contract and the matching official archive.
+Record the approved exact release tag, full 40-character commit and archive
 SHA-256 out of band. Do not derive approval from the file presented for deployment.
+The historical RC13-only invocation remains supported. Any other successor requires
+both exact identity arguments; a wildcard, shortened commit, missing argument or
+mismatch is rejected. No prior immutable release is made deployable by this change.
 For this degraded baseline the operator must first verify that the RC12 watchdog
 is stopped, disable its boot activation and confirm that no other supervisor
 will start it. Never start the RC12 watchdog to satisfy an active-state check.
 
 Supply `--stopped-rc12-sha256 <approved-archive-sha256>` on both standard
 `preflight` and `apply`, retaining the normal legacy commit and apply confirmation.
+For successors other than the historical RC13 also supply
+`--stopped-rc12-target-tag <approved-tag>` and
+`--stopped-rc12-target-commit <approved-full-commit>` on both invocations.
+These identity arguments cannot be used without the pinned archive or in RC8
+recovery modes. The exact stopped RC12 prior identity, passive restore digest,
+immutable controller/archive equality and all capacity and rollback gates remain mandatory.
 Check for `rc12_stopped`, the exact target commit, inactive web service, live
 bridge, protected public boundary and per-phase capacity. Verify memory headroom,
 maintenance windows, dispatch grants and rollback rehearsal before apply.
