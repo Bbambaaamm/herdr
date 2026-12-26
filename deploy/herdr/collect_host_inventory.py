@@ -323,6 +323,11 @@ def _build_demand(
         else:
             if not isinstance(queue, dict):
                 demand["source"]["queue_error"] = "queue_root_must_be_object"
+            elif queue.get("version") in (3, "3"):
+                # agent-task-export limits rows per profile and drops attempt
+                # identity and ownership. Even a just-written, empty view cannot
+                # establish complete demand or be matched to the fleet ledger.
+                demand["source"]["queue_error"] = "queue_projection_incomplete"
             else:
                 tasks = queue.get("tasks")
                 if not isinstance(tasks, list):
@@ -348,7 +353,12 @@ def _build_demand(
                         held = (task.get("ownership_reservation") is not None
                                 or task.get("observed_execution") in ("running", "unknown")
                                 or (state == "blocked" and bool(task.get("run_token"))))
-                        if held and task.get("cleanup_complete") is not True:
+                        if (task.get("attempt_state") in ("terminal_unknown", "delivery_uncertain")
+                                or "delivery_terminal_unknown" in task):
+                            # A legacy blocked row can carry an unresolved
+                            # delivery even without a usable token.
+                            active.append(task)
+                        elif held and task.get("cleanup_complete") is not True:
                             active.append(task)
                         elif state not in TERMINAL_STATES and not _unclaimed_pending(task):
                             active.append(task)
@@ -594,7 +604,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--queue", type=Path)
+    parser.add_argument("--queue", type=Path,
+                        help="Fresh complete Scheduler.snapshot() JSON. The capped "
+                             "agent-task-export v3 dashboard view cannot establish demand.")
     parser.add_argument("--admission-registry", type=Path)
     parser.add_argument("--local", action="append", default=[], metavar="HOST_ID")
     parser.add_argument(

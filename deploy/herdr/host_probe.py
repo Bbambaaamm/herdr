@@ -87,11 +87,18 @@ def parse_df_inodes(output: str) -> dict[str, dict[str, int]]:
             continue
         filesystem, inodes_total, inodes_used, inodes_free, _use, mount = parts
         try:
-            result[mount] = {
+            counts = {
                 "inodes_total": _int(inodes_total),
                 "inodes_used": _int(inodes_used),
                 "inodes_free": _int(inodes_free),
             }
+            # vfat /boot/efi and efivarfs report 0/0/0 with no usable
+            # inode accounting. Preserve the disk but mark this dimension
+            # unknown. A real volume with zero *free* inodes stays full.
+            if any(counts.values()):
+                result[mount] = counts
+            else:
+                result.pop(mount, None)
         except ValueError:
             continue
     return result

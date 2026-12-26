@@ -259,6 +259,20 @@ inet 192.0.2.11/24 brd 192.0.2.255 scope global eth0
     ) == ["192.0.2.10", "192.0.2.11"]
 
 
+def test_efi_inode_reporting_does_not_invalidate_root_or_hide_exhaustion():
+    inodes = host_probe.parse_df_inodes(
+        """Filesystem Inodes IUsed IFree IUse% Mounted on
+/dev/sda1 4940208 1254773 3685435 26% /
+/dev/sda2 0 0 0 - /boot/efi
+efivarfs 0 0 0 - /sys/firmware/efi/efivars
+/dev/sdb 30000 30000 0 100% /full
+"""
+    )
+    assert set(inodes) == {"/", "/full"}
+    assert inodes["/"]["inodes_free"] == 3685435
+    assert inodes["/full"]["inodes_free"] == 0
+
+
 def test_host_probe_writable_probe_cleans_up_temporary_file(tmp_path):
     ok, reason = host_probe.writable_probe(str(tmp_path))
     assert ok is True and reason is None
@@ -341,6 +355,18 @@ def test_build_demand_empty_queue_is_known_but_missing_sources_are_not(tmp_path)
     assert demand["active_tasks_known"] is True
     assert demand["reservations_known"] is False
     assert demand["unassigned_active_tasks"] == 0
+
+
+@pytest.mark.parametrize("rows", [[], [{"task_id": "a", "status": "blocked"}]])
+def test_fresh_capped_dashboard_export_cannot_prove_zero_demand(tmp_path, rows):
+    queue = _write_json(tmp_path / "queue.json", {"version": 3, "observed_at": NOW, "tasks": rows})
+    registry = _write_json(tmp_path / "registry.json", {"observed_at": NOW, "entries": []})
+    demand = collector._build_demand(queue, registry, NOW)
+    assert demand["source"]["queue_error"] == "queue_projection_incomplete"
+    assert not demand["active_tasks_known"]
+    assert demand["reservations_known"]
+    _write_json(queue, {"version": "v1.2.0", "observed_at": NOW, "tasks": []})
+    assert collector._build_demand(queue, registry, NOW)["active_tasks_known"]
 
 
 def test_build_demand_accepts_scheduler_epoch_string_observation(tmp_path):
@@ -1529,6 +1555,9 @@ def test_only_an_unclaimed_scheduler_pending_task_is_idle(tmp_path):
                          ("fencing_token",1), ("economic_delivery_attempted",True)):
         assert not observe({**pending, field: value})
     assert not observe({"state": "blocked", "task_id": "t", "run_token": "x"})
+    for marker in ({"attempt_state": "delivery_uncertain"}, {"attempt_state": "terminal_unknown"},
+                   {"delivery_terminal_unknown": {}}):
+        assert not observe({"state": "blocked", "task_id": "t", "cleanup_complete": True, **marker})
 
 
 def test_degraded_mode_isolates_only_attributed_peer_outage(tmp_path, monkeypatch):
@@ -1626,6 +1655,9 @@ def test_fleet_attempt_correlated_exactly_once_and_expiry_rechecked(tmp_path, mo
     assert decisions[1]["candidates"][0]["cpu_headroom"] == 0
     assert decisions[2]["status"] == "blocked"
     assert plan_placement.main([*args, str(NOW+8)]) == 2
+    _write_json(queue, {"version": 3, "observed_at": NOW, "tasks": [running]})
+    capped = collector._build_demand(queue, admission, NOW)
+    assert not capped["active_tasks_known"] and not capped["reservations_known"]
     _write_json(queue, {"observed_at": NOW, "tasks": [{**running, "state": "unknown"}]})
     assert not collector._build_demand(queue, admission, NOW)["reservations_known"]
     _write_json(queue, {"observed_at": NOW, "tasks": [running]})
