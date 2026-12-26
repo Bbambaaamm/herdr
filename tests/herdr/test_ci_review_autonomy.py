@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Mapping, cast
@@ -664,6 +665,141 @@ def test_model_unavailable_waits_without_attempt(tmp_path: Path) -> None:
     assert harness.ledger.get_cycle("cycle-279").status == "WAITING_REPAIR"  # type: ignore[union-attr]
 
 
+@pytest.mark.parametrize("kind", ["ci_fail", "review_fail"])
+@pytest.mark.parametrize("unavailable", ["capacity", "model"])
+def test_preclaim_resource_wait_resumes_once_without_new_delivery(
+    tmp_path: Path, kind: str, unavailable: str
+) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    probe = getattr(h, unavailable)
+    probe.result = (False, "temporarily unavailable")
+    assert h.send("once", kind, check_run_id="123").action == "WAIT"
+    h.ledger.close()
+    resumed = Harness(tmp_path)
+    assert resumed.coord.drain() == []  # no current HEAD authority
+    resumed.coord.authoritative_head = lambda repo, pr: NEXT
+    assert resumed.coord.drain()[0].reason == "unconfirmed-head"
+    assert not resumed.dispatcher.submissions
+    resumed.coord.authoritative_head = lambda repo, pr: HEAD
+    resumed.capacity.result = (False, "still busy")
+    assert resumed.coord.drain()[0].action == "WAIT"
+    resumed.capacity.result = (True, "ok")
+    assert resumed.coord.drain()[0].action == "REPAIR"
+    assert resumed.coord.drain()[0].action == "REPAIRING"
+    assert resumed.send("once", kind, check_run_id="123").action == "DUPLICATE"
+    assert len(resumed.dispatcher.submissions) == 1
+    assert resumed.budget.calls == 2 and resumed.capacity.calls == 2 and resumed.model.calls == 1
+
+
+def test_preclaim_recovery_does_not_retry_uncertain_submission(tmp_path: Path) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "busy")), dispatcher=FakeDispatcher(fail_submit=True))
+    h.open()
+    h.coord.authoritative_head = lambda repo, pr: HEAD
+    assert h.send("first", "ci_fail", check_run_id="123").action == "WAIT"
+    h.capacity.result = (True, "ok")
+    assert h.coord.drain()[0].action == "UNKNOWN"
+    before = h.capacity.calls
+    h.coord.drain()
+    assert h.capacity.calls == before
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.repairs_used == 1 and h.ledger.deferred_failure(cycle) is None
+
+
+@pytest.mark.parametrize("name", ["budget", "capacity", "model"])
+def test_deferred_probe_outage_is_local_to_one_cycle(tmp_path: Path, monkeypatch, name: str) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "busy")))
+    h.coord.authoritative_head = lambda repo, pr: HEAD
+    for pr in (279, 280):
+        h.open(pr=pr)
+        assert h.send(f"d{pr}", "ci_fail", pr=pr, finding=f"job-{pr}",
+                      check_run_id=str(pr)).action == "WAIT"
+    h.capacity.result = (True, "ok")
+    probe = getattr(h, name)
+    method = "available" if name == "model" else "check"
+    original = getattr(probe, method)
+
+    def fail_once(*args):
+        monkeypatch.setattr(probe, method, original)
+        raise TimeoutError("temporary outage")
+
+    monkeypatch.setattr(probe, method, fail_once)
+    waiting, progress = h.coord.drain()
+    assert (waiting.cycle_id, waiting.action, waiting.reason) == (
+        "cycle-279", "WAIT", f"{name}-probe-unavailable"
+    )
+    assert (progress.cycle_id, progress.action) == ("cycle-280", "REPAIR")
+    first = h.ledger.get_cycle("cycle-279")
+    assert first and first.repairs_used == 0 and h.ledger.deferred_failure(first)
+    assert len(h.dispatcher.submissions) == 1
+    assert [a.action for a in h.coord.drain()] == ["REPAIR", "REPAIRING"]
+    h.coord.drain()
+    assert len(h.dispatcher.submissions) == 2
+
+
+@pytest.mark.parametrize("name", ["budget", "capacity", "model"])
+def test_explicit_falsey_probe_still_enforces_denial(tmp_path: Path, monkeypatch, name: str) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "busy")))
+    h.open()
+    assert h.send("d1", "ci_fail", check_run_id="123").action == "WAIT"
+    h.capacity.result = (True, "ok")
+    probe = getattr(h, name)
+    probe.result = (False, "explicit-denial")
+    monkeypatch.setattr(type(probe), "__bool__", lambda self: False, raising=False)
+    coordinator = RecoveryCoordinator(
+        h.ledger, control=h.control, usage=h.usage, journal=h.journal,
+        dispatcher=h.dispatcher, budget=h.budget, capacity=h.capacity, model=h.model,
+        authoritative_head=lambda repo, pr: HEAD, allowed_repositories=frozenset({PROJECT}),
+        clock=lambda: NOW,
+    )
+    action, = coordinator.drain()
+    assert action.action == ("BLOCKED" if name == "budget" else "WAIT")
+    assert action.reason == "explicit-denial"
+    assert not h.dispatcher.submissions
+
+
+def test_preclaim_recovery_revalidates_budget_and_execution(tmp_path: Path) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "busy")))
+    h.open()
+    h.coord.authoritative_head = lambda repo, pr: HEAD
+    assert h.send("first", "ci_fail", check_run_id="123").action == "WAIT"
+    h.send("supersede", "ci_pass", check_run_id="124")
+    h.capacity.result = (True, "ok")
+    h.coord.drain()
+    assert not h.dispatcher.submissions
+    h.capacity.result = (False, "busy")
+    assert h.send("new", "ci_fail", check_run_id="125").action == "WAIT"
+    h.capacity.result = (True, "ok")
+    h.budget.result = (False, "exhausted")
+    assert h.coord.drain()[0].action == "BLOCKED"
+    assert not h.dispatcher.submissions
+
+
+@pytest.mark.parametrize("outcome", ["WAITING_CI", "CLOSED", "REPAIRING"])
+def test_slow_deferred_denial_cannot_block_newer_state(tmp_path: Path, monkeypatch, outcome: str) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "busy")))
+    h.open()
+    h.coord.authoritative_head = lambda repo, pr: HEAD
+    assert h.send("first", "ci_fail", check_run_id="123").action == "WAIT"
+    with WaitingLedger(tmp_path / "ledger.sqlite") as peer:
+        def deny_after_transition(*args):
+            if outcome == "WAITING_CI":
+                peer.reset_for_head("cycle-279", NEXT)
+            elif outcome == "CLOSED":
+                peer.set_status("cycle-279", "CLOSED", reason="closed")
+            else:
+                assert peer.claim_repair("cycle-279", fingerprint="peer", head_sha=HEAD,
+                                         attempt=1, evidence_sha256="e")
+            return False, "late-budget-denial"
+
+        monkeypatch.setattr(h.budget, "check", deny_after_transition)
+        assert h.coord.drain()[0].action == "STALE"
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.status == outcome
+    assert cycle.head_sha == (NEXT if outcome == "WAITING_CI" else HEAD)
+    assert not h.dispatcher.submissions
+
+
 def test_capacity_unavailable_waits_then_recovers(tmp_path: Path) -> None:
     capacity = CapacityProbe((False, "no-capacity"))
     harness = Harness(tmp_path, capacity=capacity)
@@ -1203,6 +1339,19 @@ def test_issue_comment_receipt_on_pr() -> None:
     assert event.accepted is True
     assert event.signals[0].kind == "review_pass"
 
+
+def test_url_only_issue_comment_uses_verified_pr_context() -> None:
+    body = "<!-- herdr-review-receipt " + json.dumps(_receipt(verdict="APPROVED")) + " -->"
+    payload = _comment(body=body, event_type="issue_comment")
+    payload.pop("pull_request")
+    payload["issue"] = {"number": 279, "pull_request": {"url": "https://api.github.com/repos/x/y/pulls/279"}}
+    assert not _parse(payload, event_type="issue_comment").accepted
+    assert _parse(payload, event_type="issue_comment", head_resolver=lambda n: HEAD).accepted
+    assert _parse(payload, event_type="issue_comment",
+                  pr_resolver=lambda n: {"number": n, "head": {"sha": HEAD}}).accepted
+    assert not _parse(payload, event_type="issue_comment",
+                      pr_resolver=lambda n: {"number": n, "head": {"sha": NEXT}}).accepted
+
 def test_restart_during_waiting_does_not_repair_or_resubmit(tmp_path: Path) -> None:
     harness = Harness(tmp_path, model=ModelProbe((False, "model-down")))
     harness.open()
@@ -1367,6 +1516,53 @@ def test_unmerged_closure_preserves_terminal_cycle_during_active_repair(tmp_path
     assert cycle is not None
     assert cycle.status == "CLOSED"
     assert cycle.active_repair_id is None
+
+
+def test_verified_repair_completion_advances_to_new_head(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    assert _run_cycle(h).action == "REPAIR"
+    handle = h.dispatcher.handles[-1]
+    h.ledger.complete_repair(handle.repair_id, handle=handle, status="DONE", new_head=NEXT)
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.status == "WAITING_CI" and cycle.head_sha == NEXT
+    assert cycle.active_repair_id is None and cycle.repairs_used == 1
+    assert cycle.review_state == cycle.ci_state == "PENDING"
+    repair = h.ledger.get_repair(handle.repair_id)
+    assert repair and repair.status == "DONE"
+
+
+@pytest.mark.parametrize("status,head", [("SUBMITTED", NEXT), ("DONE", "malformed"), ("DONE", HEAD)])
+def test_repair_cannot_reset_with_unverified_or_unchanged_head(tmp_path: Path, status: str, head: str) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    assert _run_cycle(h).action == "REPAIR"
+    handle = h.dispatcher.handles[-1]
+    with pytest.raises(RepairUnverifiedError, match="repair-new-head-unverified"):
+        h.ledger.complete_repair(handle.repair_id, handle=handle, status=status, new_head=head)
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.active_repair_id == handle.repair_id and cycle.head_sha == HEAD
+
+
+@pytest.mark.parametrize("outcome", ["DONE", "FAILED", "UNKNOWN"])
+def test_late_repair_never_reopens_closed_head(tmp_path: Path, outcome: str) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    assert _run_cycle(h).action == "REPAIR"
+    handle = h.dispatcher.handles[-1]
+    assert h.send("closed-while-busy", "closed").action == "CLOSED"
+    with WaitingLedger(tmp_path / "ledger.sqlite") as peer:
+        if outcome == "DONE":
+            peer.complete_repair(handle.repair_id, handle=handle, status="DONE", new_head=NEXT)
+        elif outcome == "FAILED":
+            peer.mark_repair_failed(handle.repair_id, "late")
+        else:
+            peer.mark_repair_unknown(handle.repair_id, "uncertain")
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.status == "CLOSED" and cycle.head_sha == HEAD
+    assert cycle.active_repair_id == (handle.repair_id if outcome == "UNKNOWN" else None)
+    assert not h.coord.drain()
+    assert len(h.dispatcher.submissions) == 1
 
 
 def test_select_next_issue_does_not_treat_in_progress_as_completed() -> None:
@@ -1749,6 +1945,35 @@ def test_out_of_order_ci_completion_keeps_newer_failure(tmp_path: Path) -> None:
     assert cycle.ci_state == "FAILED"
     assert cycle.status != "READY"
     assert len(harness.dispatcher.submissions) == 1
+
+
+def test_ci_execution_order_fences_concurrent_writers(tmp_path: Path, monkeypatch) -> None:
+    import herdr.ci_review_autonomy as module
+
+    h = Harness(tmp_path)
+    h.open()
+    h.send("initial", "ci_pass", check_run_id="100")
+    original = module._is_newer_ci_execution
+    with WaitingLedger(tmp_path / "ledger.sqlite") as peer:
+        peer._conn.execute("PRAGMA busy_timeout=0")
+
+        def write_failure() -> bool:
+            return peer.record_ci_check("cycle-279", head_sha=HEAD, finding_id="finding-1",
+                                        state="FAILED", check_run_id="300", observed_at=NOW)
+
+        def interleave(*args):
+            monkeypatch.setattr(module, "_is_newer_ci_execution", original)
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                write_failure()
+            return original(*args)
+
+        monkeypatch.setattr(module, "_is_newer_ci_execution", interleave)
+        assert h.ledger.record_ci_check("cycle-279", head_sha=HEAD, finding_id="finding-1",
+                                        state="PASSED", check_run_id="200", observed_at=NOW)
+        assert write_failure()
+    assert h.send("review", "review_pass", check_run_id="400").action != "READY"
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.ci_state == "FAILED"
 
 
 def test_newer_ci_success_replaces_older_failure(tmp_path: Path) -> None:

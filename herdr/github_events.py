@@ -636,23 +636,26 @@ def parse_event(
 
     head = _head_sha(payload, event_type)
     pr = _pr_number(payload, head)
+    resolved_pr = None
     if head is None and event_type in {"pull_request_review_comment", "issue_comment"} and type(pr) is int:
         if head_resolver is not None:
             resolved = head_resolver(pr)
             if type(resolved) is str and _HEX40.fullmatch(resolved) is not None:
                 head = resolved
-        if head is None and pr_resolver is not None:
+        if pr_resolver is not None:
+            # Resolve once. An issue link is not a PR snapshot, and two reads
+            # could bind a receipt to a different head after a push.
             enriched = pr_resolver(pr)
             if isinstance(enriched, Mapping):
-                resolved_head = enriched.get("head", {}).get("sha")
-                if type(resolved_head) is str and _HEX40.fullmatch(resolved_head) is not None:
-                    head = resolved_head
-        elif pr_resolver is not None:
-            enriched = pr_resolver(pr)
-            if isinstance(enriched, Mapping):
-                resolved_head = enriched.get("head", {}).get("sha")
-                if type(resolved_head) is str and _HEX40.fullmatch(resolved_head) is not None:
-                    head = resolved_head
+                target = enriched.get("head")
+                sha = target.get("sha") if isinstance(target, Mapping) else None
+                if (type(enriched.get("number")) is int and enriched["number"] == pr
+                        and type(sha) is str and _HEX40.fullmatch(sha) is not None
+                        and (head is None or head == sha)):
+                    resolved_pr = enriched
+                    head = sha
+                else:
+                    head = None
     if (
         event_type in {"pull_request_review_comment", "issue_comment"}
         and payload.get("action") == "deleted"
@@ -705,18 +708,19 @@ def parse_event(
                 else:
                     ignored.append("untrusted_or_stale_review")
     elif event_type in {"pull_request_review_comment", "issue_comment"}:
-        review_pull_request = payload.get("pull_request")
+        review_pull_request = resolved_pr or payload.get("pull_request")
         if not isinstance(review_pull_request, Mapping):
             issue = payload.get("issue")
-            if isinstance(issue, Mapping) and isinstance(issue.get("pull_request"), Mapping):
-                review_pull_request = issue.get("pull_request")
-            elif type(pr) is int:
-                if pr_resolver is not None:
-                    enriched = pr_resolver(pr)
-                    if isinstance(enriched, Mapping):
-                        review_pull_request = enriched
-                if not isinstance(review_pull_request, Mapping):
-                    review_pull_request = {"number": pr, "head": {"sha": head}}
+            link = issue.get("pull_request") if isinstance(issue, Mapping) else None
+            if isinstance(link, Mapping) and "head" in link:
+                review_pull_request = link
+            elif link or event_type == "pull_request_review_comment":
+                review_pull_request = {"number": pr, "head": {"sha": head}}
+        if isinstance(review_pull_request, Mapping):
+            target = review_pull_request.get("head")
+            if (review_pull_request.get("number") != pr or not isinstance(target, Mapping)
+                    or target.get("sha") != head):
+                review_pull_request = {}
         signals.extend(_comment_signals(payload, event_type=event_type, repo=repository,
                                         pr=pr, head=head, now=now,
                                         trusted=config.trusted_reviewers,

@@ -1,4 +1,6 @@
 """Real TaskGraph, AdmissionControl and registry with offline host authorities."""
+import builtins
+import errno
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -340,7 +342,7 @@ def _worker_runtime(tmp_path, host, registry, sched):
     def execute(row, node, prompt):
         assert registry.capacity_snapshot()["entries"] == [row]
         host.launches.append(row["reservation_id"])
-        receipt = {"reservation_id": row["reservation_id"], "status": "completed",
+        receipt = {"reservation_id": row["reservation_id"], "status": getattr(host, "outcome", "completed"),
                    "result": "verified build", "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
         host.receipts.append(receipt)
         if host.lose_reply:
@@ -523,3 +525,174 @@ def test_recover_interrupted_nonstart_removal_without_double_failure(ctx, tmp_pa
     cold.reconcile_unstarted(row["reservation_id"], proof, scheduler=restored)
     assert not cold._read()
     assert sum(e["event"] == "fail" for e in restored.audit_log.replay()) == 1
+
+
+def test_execution_rejects_storage_before_a_claim_or_hold(ctx, tmp_path):
+    host, registry, reserve, _, sched = ctx
+    runtime = _worker_runtime(tmp_path, host, registry, sched)
+    with pytest.raises(FleetBlocked, match="worker_execution_role_required"):
+        runtime.run_fleet_child(_request(task_id="a", task_kind="inactive_archive"), "archive")
+    assert not registry._read() and not host.launches
+    assert not any(e["event"] == "claim" for e in sched.audit_log.replay())
+    assert sched.record_for("a").run_token is None
+    assert "a" in {node.id for node in sched.ready()}
+    assert reserve(kind="inactive_archive")["host_id"] == "worker02"
+
+
+def test_verified_blocked_worker_needs_terminal_publication_and_cleanup(tmp_path):
+    from tests.herdr.test_child_ownership import parent, registry, ownership, proposal, scheduler
+
+    owner = parent()
+    graph = scheduler(tmp_path, owner, registry(tmp_path))
+    graph.clock = lambda: NOW
+    task = graph.delegate_child(owner.task_id, owner.run_token, "one",
+                                proposal(owner, ownership(owner), writing=False))
+    graph.bind_child_prompt(task.id, "approved")
+    host = Host()
+    host.outcome = "blocked"
+    slots = AdmissionRegistry(tmp_path / "slots.json", FleetAdmission(POLICY, host, 60))
+    runtime = _worker_runtime(tmp_path, host, slots, graph)
+    row = slots.reserve_on_fleet(graph, runtime.admission, _request(task_id=task.id))
+    rec = graph.record_for(task.id)
+    with pytest.raises(FleetBlocked, match="fleet_completion_unproven"):
+        runtime.run_managed_child(rec.lease, "approved", run_token=rec.run_token,
+                                  idempotency_key=rec.idempotency_key)
+    assert slots._read() == [row]
+    assert graph.bind_execution_session(rec.id, rec.run_token, rec.agent_id, "worker-pane",
+                                        "child-" + rec.run_token)
+    evidence = [{"answer": "blocked"}]
+    digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+    assert graph.publish_child_result(rec.id, rec.run_token, rec.agent_id, rec.fencing_token,
+                                      rec.idempotency_key, digest, evidence, status="blocked")
+    receipt, = host.receipts
+    with pytest.raises(FleetBlocked, match="central_exit_unproven"):
+        runtime.finish_fleet_child(row["reservation_id"], receipt)
+    assert slots._read() == [row]
+    assert graph.mark_child_cleanup_complete(rec.id)
+    assert runtime.finish_fleet_child(row["reservation_id"], receipt) is False
+    assert not slots._read() and host.launches == [row["reservation_id"]]
+    assert rec.state.value == "blocked"
+
+
+@pytest.mark.parametrize("interrupted", ["none", "before_failure", "before_release"])
+def test_verified_late_exit_retires_without_success_or_reissue(ctx, tmp_path, monkeypatch, interrupted):
+    host, registry, reserve, clock, sched = ctx
+    runtime = _worker_runtime(tmp_path, host, registry, sched)
+    host.lose_reply = True
+    row = reserve()
+    rec = sched.record_for("a")
+    with pytest.raises(TimeoutError):
+        runtime.run_parallel([rec.lease], {"a": "test"})
+    clock[0] = row["lease_until"]
+    receipt, = host.receipts
+    rid = row["reservation_id"]
+    with pytest.raises(FleetBlocked, match="settlement_unproven"):
+        runtime.finish_fleet_child(rid, None)
+    with pytest.raises(FleetBlocked, match="settlement_unproven"):
+        runtime.finish_fleet_child(rid, {**receipt, "result": "unverified"})
+    original = rec.lease
+    rec.lease = replace(original, fencing_token=original.fencing_token + 1)
+    with pytest.raises(FleetBlocked, match="fleet_claim_mismatch"):
+        runtime.finish_fleet_child(rid, receipt)
+    rec.lease = original
+    assert registry._read() == [row] and rec.state.value == "running"
+    if interrupted != "none":
+        def interrupt(*args):
+            raise OSError("interrupted")
+
+        with monkeypatch.context() as m:
+            if interrupted == "before_failure":
+                m.setattr(sched, "fail", interrupt)
+            else:
+                m.setattr(registry, "_write", interrupt)
+            with pytest.raises(OSError, match="interrupted"):
+                runtime.finish_fleet_child(rid, receipt)
+        assert registry._read() == [row]
+        restored = _scheduler_with_budget(tmp_path, clock=lambda: clock[0])
+        restored.replay()
+        runtime.scheduler = restored
+        # A clock rollback must not revive a durably rejected result.
+        clock[0] -= 1
+    assert runtime.finish_fleet_child(rid, receipt) is False
+    assert not registry._read() and host.launches == [rid]
+    assert runtime.scheduler.record_for("a").state.value == "failed"
+    events = [e["event"] for e in runtime.scheduler.audit_log.replay()]
+    assert events.count("fail") == events.count("fleet_expired_exit") == 1
+    assert "complete" not in events
+
+
+@pytest.mark.parametrize("case", ["completed", "failed", "expired", "never_started"])
+def test_registry_retains_hold_when_terminal_journal_write_runs_out_of_space(
+        ctx, tmp_path, monkeypatch, case):
+    host, registry, reserve, clock, sched = ctx
+    runtime = _worker_runtime(tmp_path, host, registry, sched)
+    row = reserve()
+    rid = row["reservation_id"]
+    rec = sched.record_for("a")
+    if case != "never_started":
+        host.outcome = "failed" if case == "failed" else "completed"
+        host.lose_reply = True
+        with pytest.raises(TimeoutError):
+            runtime.run_parallel([rec.lease], {"a": "test"})
+    if case == "expired":
+        clock[0] = row["lease_until"]
+
+    def settle():
+        if case == "never_started":
+            return registry.reconcile_unstarted(rid, ("fenced", rid), scheduler=runtime.scheduler)
+        return runtime.finish_fleet_child(rid, host.receipts[0])
+
+    terminal = "done" if case == "completed" else "failed"
+    original_open = builtins.open
+
+    def full_disk(path, mode="r", *args, **kwargs):
+        if path == sched.audit_log._path and mode == "a" and rec.state.value == terminal:
+            assert not sched.audit_log._buffer
+            raise OSError(errno.ENOSPC, "journal full")
+        return original_open(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(builtins, "open", full_disk)
+        with pytest.raises(OSError, match="journal full"):
+            settle()
+    assert rec.state.value == terminal and rec.lease is None
+    assert not any(e["event"] in ("fail", "complete") for e in sched.audit_log.replay())
+    with pytest.raises(FleetBlocked, match="fleet_terminal_unproven"):
+        settle()
+    assert registry._read() == [row]
+
+    restored = _scheduler_with_budget(tmp_path, clock=lambda: clock[0])
+    restored.replay()
+    assert restored.record_for("a").state.value == "running"
+    runtime.scheduler = restored
+    assert settle() is (None if case == "never_started" else case == "completed")
+    assert restored.record_for("a").state.value == terminal
+    assert not registry._read()
+    assert host.launches == ([] if case == "never_started" else [rid])
+
+
+@pytest.mark.parametrize("change", ["result", "fencing_token", "order"])
+def test_recovered_completion_must_follow_handoff_and_match_verified_exit(
+        ctx, tmp_path, monkeypatch, change):
+    host, registry, reserve, _, sched = ctx
+    runtime = _worker_runtime(tmp_path, host, registry, sched)
+    row = reserve()
+
+    def interrupt(entries):
+        raise OSError("lost removal")
+
+    with monkeypatch.context() as m:
+        m.setattr(registry, "_write", interrupt)
+        with pytest.raises(OSError, match="lost removal"):
+            runtime.run_parallel([sched.record_for("a").lease], {"a": "test"})
+    journal = sched.audit_log.replay()
+    end = next(e for e in journal if e["event"] == "complete")
+    if change == "order":
+        journal.remove(end)
+        journal.insert(next(i for i, e in enumerate(journal) if e["event"] == "fleet_handoff"), end)
+    else:
+        end[change] = "other result" if change == "result" else row["fencing_token"] + 1
+    sched.audit_log._path.write_text("".join(json.dumps(e) + "\n" for e in journal))
+    with pytest.raises(FleetBlocked, match="fleet_terminal_unproven"):
+        runtime.finish_fleet_child(row["reservation_id"], host.receipts[0])
+    assert registry._read() == [row]

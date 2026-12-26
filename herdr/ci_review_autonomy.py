@@ -29,7 +29,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -683,6 +683,14 @@ class WaitingLedger:
                 self._conn.execute(
                     "ALTER TABLE ci_checks ADD COLUMN run_attempt INTEGER NOT NULL DEFAULT 1"
                 )
+            # A delivered failure that never reached admission may be reconsidered.
+            # Legacy failures and submitted repairs never acquire this marker.
+            for table in ("ci_checks", "review_checks"):
+                if not any(row["name"] == "deferred_signal" for row in
+                           self._conn.execute(f"PRAGMA table_info({table})")):
+                    self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN deferred_signal TEXT NOT NULL DEFAULT ''"
+                    )
             # Durable replay needs the original event, not only its digest.
             # Older ledgers predate the payload column; new rows are always
             # written with it, and an old RECEIVED row is recovered as UNKNOWN
@@ -1099,6 +1107,9 @@ class WaitingLedger:
         """
         now = self._clock()
         with self._lock, self._conn:
+            # The Python lock is per ledger instance. Fence the read and
+            # upsert together across coordinators, as for review decisions.
+            self._conn.execute("BEGIN IMMEDIATE")
             existing = self._conn.execute(
                 "SELECT check_run_id, observed_at, run_attempt FROM ci_checks "
                 "WHERE cycle_id=? AND head_sha=? AND finding_id=?",
@@ -1121,7 +1132,7 @@ class WaitingLedger:
                 "state=excluded.state, evidence_sha256=excluded.evidence_sha256, "
                 "updated_at=excluded.updated_at, "
                 "check_run_id=excluded.check_run_id, observed_at=excluded.observed_at, "
-                "run_attempt=excluded.run_attempt",
+                "run_attempt=excluded.run_attempt, deferred_signal=''",
                 (
                     cycle_id,
                     head_sha,
@@ -1209,7 +1220,7 @@ class WaitingLedger:
                 "state=excluded.state, evidence_sha256=excluded.evidence_sha256, "
                 "updated_at=excluded.updated_at, "
                 "check_run_id=excluded.check_run_id, observed_at=excluded.observed_at, "
-                "run_attempt=excluded.run_attempt",
+                "run_attempt=excluded.run_attempt, deferred_signal=''",
                 (
                     cycle_id,
                     head_sha,
@@ -1421,6 +1432,20 @@ class WaitingLedger:
                 (reason[:500], self._clock(), cycle_id),
             )
 
+    def block_deferred(self, cycle: Cycle, signal: _Signal, source: str, reason: str) -> bool:
+        """A slow probe must not block a different attempt, HEAD or terminal cycle."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if self.deferred_failure(cycle) != (signal, source):
+                return False
+            result = self._conn.execute(
+                "UPDATE cycles SET status='BLOCKED', last_error=?, updated_at=? "
+                "WHERE cycle_id=? AND head_sha=? AND status='WAITING_REPAIR' "
+                "AND active_repair_id IS NULL AND repairs_used=?",
+                (reason[:500], self._clock(), cycle.cycle_id, cycle.head_sha, cycle.repairs_used),
+            )
+            return result.rowcount == 1
+
     def mark_handoff(
         self, cycle_id: str, kind: str, head_sha: str, payload: Mapping[str, object]
     ) -> None:
@@ -1458,6 +1483,64 @@ class WaitingLedger:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    def defer_unclaimed(self, cycle: Cycle, signal: _Signal, source: str, reason: str) -> bool:
+        """Remember only the exact pre-admission failure, never a started repair."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self.get_cycle(cycle.cycle_id)
+            if (current is None or current.status in _TERM or current.active_repair_id
+                    or current.head_sha != cycle.head_sha or current.repairs_used != cycle.repairs_used):
+                return False
+            if source == "REVIEW" and not self.current_review_failure(
+                cycle.cycle_id, cycle.head_sha, signal.finding_id, signal.check_run_id, signal.run_attempt
+            ):
+                return False
+            table = "review_checks" if source == "REVIEW" else "ci_checks"
+            # Missing execution identity is not sufficient for automatic recovery.
+            marker = _json(asdict(signal)) if signal.check_run_id and signal.evidence_sha256 else ""
+            updated = self._conn.execute(
+                f"UPDATE {table} SET deferred_signal=? WHERE cycle_id=? AND head_sha=? "
+                "AND finding_id=? AND state='FAILED' AND check_run_id=? AND run_attempt=? "
+                "AND evidence_sha256=?",
+                (marker, cycle.cycle_id, cycle.head_sha, signal.finding_id,
+                 signal.check_run_id, signal.run_attempt, "".join(signal.evidence_sha256)),
+            )
+            if not updated.rowcount:
+                return False
+            self._conn.execute(
+                "UPDATE cycles SET status='WAITING_REPAIR', last_error=?, updated_at=? WHERE cycle_id=?",
+                (reason, self._clock(), cycle.cycle_id),
+            )
+            return True
+
+    def deferred_failure(self, cycle: Cycle) -> tuple[_Signal, str] | None:
+        """Recover at most one pending admission per cycle from its current checks."""
+        with self._lock:
+            row = self._latest_review(cycle.cycle_id, cycle.head_sha)
+            source = "REVIEW"
+            if row is None or row["state"] != "FAILED" or not row["deferred_signal"]:
+                source = "CI"
+                row = self._conn.execute(
+                    "SELECT * FROM ci_checks WHERE cycle_id=? AND head_sha=? AND state='FAILED' "
+                    "AND deferred_signal<>'' ORDER BY updated_at, finding_id LIMIT 1",
+                    (cycle.cycle_id, cycle.head_sha),
+                ).fetchone()
+            if row is None:
+                return None
+            try:
+                data = json.loads(row["deferred_signal"])
+                signal = _Signal.from_mapping(data) if isinstance(data, dict) else None
+            except (ValueError, TypeError):
+                return None
+            if (signal is None or signal.kind != source.lower() + "_fail"
+                    or not signal.check_run_id or not signal.evidence_sha256
+                    or signal.pr != cycle.pr or signal.head_sha != cycle.head_sha
+                    or signal.finding_id != row["finding_id"] or signal.check_run_id != row["check_run_id"]
+                    or signal.run_attempt != row["run_attempt"]
+                    or "".join(signal.evidence_sha256) != row["evidence_sha256"]):
+                return None
+            return signal, source
+
     def claim_repair(
         self,
         cycle_id: str,
@@ -1470,6 +1553,7 @@ class WaitingLedger:
         failing_check_run_id: str = "",
         failing_run_attempt: int = 1,
         failing_source: str = "CI",
+        deferred_signal: str = "",
     ) -> RepairRecord | None:
         now = self._clock()
         repair_id = f"rep-{_digest([cycle_id, fingerprint, head_sha, attempt])[:32]}"
@@ -1489,7 +1573,9 @@ class WaitingLedger:
                 if cycle.head_sha != head_sha:
                     self._conn.rollback()
                     return None
-                if cycle.repairs_used >= cycle.max_repairs:
+                if (cycle.repairs_used >= cycle.max_repairs
+                        or (deferred_signal and (cycle.status != "WAITING_REPAIR"
+                            or attempt != cycle.repairs_used + 1 or failing_finding_id is None))):
                     self._conn.rollback()
                     return None
                 if failing_finding_id is not None:
@@ -1503,7 +1589,7 @@ class WaitingLedger:
                         return None
                     table = "review_checks" if failing_source == "REVIEW" else "ci_checks"
                     failure_row = self._conn.execute(
-                        f"SELECT state, check_run_id, run_attempt FROM {table} "
+                        f"SELECT state, check_run_id, run_attempt, deferred_signal FROM {table} "
                         "WHERE cycle_id=? AND head_sha=? AND finding_id=?",
                         (cycle_id, head_sha, failing_finding_id),
                     ).fetchone()
@@ -1512,9 +1598,17 @@ class WaitingLedger:
                         or failure_row["state"] != "FAILED"
                         or str(failure_row["check_run_id"] or "") != failing_check_run_id
                         or int(failure_row["run_attempt"] or 1) != failing_run_attempt
+                        or (deferred_signal and failure_row["deferred_signal"] != deferred_signal)
                     ):
                         self._conn.rollback()
                         return None
+                # Consume pre-admission markers atomically with the claim.
+                # A missing reply or an uncertain start must never reactivate them.
+                for table in ("ci_checks", "review_checks"):
+                    self._conn.execute(
+                        f"UPDATE {table} SET deferred_signal='' WHERE cycle_id=? AND head_sha=?",
+                        (cycle_id, head_sha),
+                    )
                 self._conn.execute(
                     "INSERT INTO repairs (repair_id, cycle_id, fingerprint, head_sha, attempt, "
                     "status, submitted_at, updated_at) VALUES (?,?,?,?,?,'SUBMITTED',?,?)",
@@ -1542,6 +1636,7 @@ class WaitingLedger:
     ) -> None:
         now = self._clock()
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT cycle_id FROM repairs WHERE repair_id=?", (repair_id,)
             ).fetchone()
@@ -1570,6 +1665,10 @@ class WaitingLedger:
                 )
                 self._conn.commit()
                 raise RepairUnverifiedError("repair-not-current-active")
+            if new_head is not None and (
+                status != "DONE" or not _HEX40.fullmatch(new_head) or new_head == cycle.head_sha
+            ):
+                raise RepairUnverifiedError("repair-new-head-unverified")
             if status == "DONE":
                 if (
                     handle is None
@@ -1604,9 +1703,7 @@ class WaitingLedger:
                     repair_id,
                 ),
             )
-            if new_head is not None:
-                self._reset_locked(self.get_cycle(cycle["cycle_id"]), new_head, now)  # type: ignore[arg-type]
-            elif status == "DONE":
+            if status == "DONE":
                 if _terminal_state(cycle) is not None:
                     # A terminal closure (e.g. an unmerged PR) wins over a
                     # late completion: detach the repair without reopening
@@ -1616,6 +1713,10 @@ class WaitingLedger:
                         "WHERE cycle_id=?",
                         (now, row["cycle_id"]),
                     )
+                elif new_head is not None:
+                    # Read back the verified DONE record before resetting so
+                    # it is not superseded as if it were still in flight.
+                    self._reset_locked(self._cycle_from_row(cycle_row), new_head, now)
                 else:
                     self._conn.execute(
                         "UPDATE cycles SET active_repair_id=NULL, status='WAITING_CI', "
@@ -1627,6 +1728,7 @@ class WaitingLedger:
     def mark_repair_unknown(self, repair_id: str, reason: str) -> None:
         now = self._clock()
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT cycle_id FROM repairs WHERE repair_id=?", (repair_id,)
             ).fetchone()
@@ -1646,6 +1748,7 @@ class WaitingLedger:
     def mark_repair_failed(self, repair_id: str, reason: str) -> None:
         now = self._clock()
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT cycle_id FROM repairs WHERE repair_id=?", (repair_id,)
             ).fetchone()
@@ -1707,6 +1810,21 @@ def _fenced_repair_update(
             "WHERE repair_id=? AND status IN ('SUBMITTED','RUNNING','VERIFIED')",
             (now, repair_id),
         )
+        return False
+    if cycle["status"] in _TERM:
+        # Late notifications cannot reopen a closed cycle, resolve an
+        # uncertain start, or release a newer owner's claim.
+        if (cycle["status"] == "CLOSED" and status == "FAILED"
+                and row["status"] in {"SUBMITTED", "RUNNING", "VERIFIED"}):
+            conn.execute(
+                "UPDATE repairs SET status='FAILED', updated_at=? WHERE repair_id=?",
+                (now, repair_id),
+            )
+            conn.execute(
+                "UPDATE cycles SET active_repair_id=NULL, updated_at=? "
+                "WHERE cycle_id=? AND active_repair_id=? AND status='CLOSED'",
+                (now, cycle_id, repair_id),
+            )
         return False
     if status in {"FAILED", "UNKNOWN"}:
         # A FAILED attempt is terminal and is replaced by the next attempt;
@@ -1796,13 +1914,14 @@ class RecoveryCoordinator:
         self.usage = usage
         self.journal = journal
         self.dispatcher = dispatcher
-        self.budget = budget or _DefaultBudget()
-        self.capacity = capacity or _DefaultCapacity()
-        self.model = model or _DefaultModel()
-        self.acceptance = acceptance or NoopAcceptance()
+        self.budget = budget if budget is not None else _DefaultBudget()
+        self.capacity = capacity if capacity is not None else _DefaultCapacity()
+        self.model = model if model is not None else _DefaultModel()
+        self.acceptance = acceptance if acceptance is not None else NoopAcceptance()
         self.clock = clock
         self.allowed_repositories = allowed_repositories
         self.authoritative_head = authoritative_head
+        self._explicit_probes = all(p is not None for p in (budget, capacity, model))
         self._lock = threading.RLock()
 
     # ------------------------------------------------------------- public API
@@ -1953,6 +2072,20 @@ class RecoveryCoordinator:
                 continue
             if cycle.status in {"READY", "COMPLETE", "CLOSED", "BLOCKED", "HUMAN_GATE"}:
                 continue
+            if (cycle.status == "WAITING_REPAIR" and self._explicit_probes
+                    and cycle.repo in self.allowed_repositories and self.authoritative_head is not None):
+                pending = self.ledger.deferred_failure(cycle)
+                if pending is not None:
+                    signal, source = pending
+                    try:
+                        head = self.authoritative_head(cycle.repo, cycle.pr)
+                    except Exception:
+                        head = None
+                    if head != cycle.head_sha:
+                        actions.append(CycleAction(cycle.cycle_id, "WAIT", "unconfirmed-head", cycle=cycle))
+                        continue
+                    actions.append(self._ensure_repair(cycle, signal, source, deferred=True))
+                    continue
             action = self._evaluate(cycle)
             if action.action in {"READY", "BLOCKED", "HUMAN_GATE"}:
                 actions.append(action)
@@ -2187,8 +2320,17 @@ class RecoveryCoordinator:
         )
 
     def _ensure_repair(
-        self, cycle: Cycle, signal: _Signal, source: str
+        self, cycle: Cycle, signal: _Signal, source: str, *, deferred: bool = False
     ) -> CycleAction:
+        def blocked(reason: str) -> CycleAction:
+            if deferred:
+                if not self.ledger.block_deferred(cycle, signal, source, reason):
+                    return CycleAction(cycle.cycle_id, "STALE", "deferred-state-changed",
+                                       cycle=self.ledger.get_cycle(cycle.cycle_id))
+            else:
+                self.ledger.mark_blocked(cycle.cycle_id, reason)
+            return CycleAction(cycle.cycle_id, "BLOCKED", reason, cycle=cycle)
+
         if cycle.status in _TERM and cycle.status != "UNKNOWN":
             return CycleAction(cycle.cycle_id, "NOOP", "terminal", cycle=cycle)
         if cycle.status == "UNKNOWN" and cycle.active_repair_id is None:
@@ -2209,26 +2351,35 @@ class RecoveryCoordinator:
             return CycleAction(cycle.cycle_id, "NOOP", "repair-status", cycle=cycle)
 
         if cycle.repairs_used >= cycle.max_repairs:
-            self.ledger.mark_blocked(cycle.cycle_id, "repair-ceiling")
-            return CycleAction(cycle.cycle_id, "BLOCKED", "repair-ceiling", cycle=cycle)
+            return blocked("repair-ceiling")
         if cycle.repeat_count >= cycle.max_repairs:
-            self.ledger.mark_blocked(cycle.cycle_id, "no-progress-ceiling")
-            return CycleAction(cycle.cycle_id, "BLOCKED", "no-progress-ceiling", cycle=cycle)
+            return blocked("no-progress-ceiling")
         if self.allowed_repositories and cycle.repo not in self.allowed_repositories:
-            self.ledger.mark_blocked(cycle.cycle_id, "repository-not-authorized")
-            return CycleAction(cycle.cycle_id, "BLOCKED", "repository-not-authorized", cycle=cycle)
+            return blocked("repository-not-authorized")
 
-        budget_ok, budget_reason = self.budget.check(cycle, signal.finding_id or "", cycle.head_sha)
+        # Only the read-only probes precede admission. An unavailable probe
+        # leaves an existing deferral intact and must not starve other cycles.
+        # Exceptions after admission must retain the ordinary uncertainty path.
+        try:
+            probe = "budget"
+            budget_ok, budget_reason = self.budget.check(cycle, signal.finding_id or "", cycle.head_sha)
+            if budget_ok:
+                probe = "capacity"
+                capacity_ok, capacity_reason = self.capacity.check(cycle)
+                if capacity_ok:
+                    probe = "model"
+                    model_ok, model_reason = self.model.available()
+        except Exception:
+            if not deferred:
+                raise
+            return CycleAction(cycle.cycle_id, "WAIT", f"{probe}-probe-unavailable", cycle=cycle)
         if not budget_ok:
-            self.ledger.mark_blocked(cycle.cycle_id, budget_reason)
-            return CycleAction(cycle.cycle_id, "BLOCKED", budget_reason, cycle=cycle)
-        capacity_ok, capacity_reason = self.capacity.check(cycle)
+            return blocked(budget_reason)
         if not capacity_ok:
-            self.ledger.set_status(cycle.cycle_id, "WAITING_REPAIR", reason=capacity_reason)
+            self.ledger.defer_unclaimed(cycle, signal, source, capacity_reason)
             return CycleAction(cycle.cycle_id, "WAIT", capacity_reason, cycle=cycle)
-        model_ok, model_reason = self.model.available()
         if not model_ok:
-            self.ledger.set_status(cycle.cycle_id, "WAITING_REPAIR", reason=model_reason)
+            self.ledger.defer_unclaimed(cycle, signal, source, model_reason)
             return CycleAction(cycle.cycle_id, "WAIT", model_reason, cycle=cycle)
 
         defect = self._defect(cycle, signal, source)
@@ -2253,14 +2404,12 @@ class RecoveryCoordinator:
             self.journal,
         )
         if not proposal.get("eligible"):
-            self.ledger.mark_blocked(cycle.cycle_id, str(proposal.get("reason", "not-eligible")))
-            return CycleAction(cycle.cycle_id, "BLOCKED", str(proposal.get("reason", "not-eligible")), cycle=cycle)
+            return blocked(str(proposal.get("reason", "not-eligible")))
         if proposal.get("deduplicated"):
             return CycleAction(cycle.cycle_id, "DEDUPED", "defect-deduplicated", cycle=cycle)
         admission = proposal.get("admission") or {}
         if admission.get("denied"):
-            self.ledger.mark_blocked(cycle.cycle_id, str(admission.get("reason", "admission-denied")))
-            return CycleAction(cycle.cycle_id, "BLOCKED", str(admission.get("reason", "admission-denied")), cycle=cycle)
+            return blocked(str(admission.get("reason", "admission-denied")))
 
         plan = self._plan(cycle, signal, defect, proposal)
         claimed = self.ledger.claim_repair(
@@ -2273,6 +2422,7 @@ class RecoveryCoordinator:
             failing_check_run_id=signal.check_run_id,
             failing_run_attempt=max(1, signal.run_attempt),
             failing_source=source,
+            deferred_signal=_json(asdict(signal)) if deferred else "",
         )
         if claimed is None:
             fresh = self.ledger.get_cycle(cycle.cycle_id)
