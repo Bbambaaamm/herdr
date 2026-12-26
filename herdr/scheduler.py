@@ -1153,6 +1153,22 @@ class DynamicChildScheduler:
             if conflict:
                 rec.blocker=conflict
                 continue
+            if rec.lease is not None:
+                lease = rec.lease
+                lease = replace(lease, lease_until=now + self.budget.claim_ttl_seconds)
+            else:
+                agent_id = f"agent-{self._next_agent_id()}"
+                lease = Lease(
+                    task_id=task_id,
+                    agent_id=agent_id,
+                    holder=agent_id,
+                    fencing_token=self._next_fencing_token(),
+                    lease_until=now + self.budget.claim_ttl_seconds,
+                )
+            run_token = rec.run_token or uuid.uuid4().hex
+            # First check capacity without acquiring a write scope. Then
+            # persist the hold only after the ownership registry agrees.
+            commit_hold = before_claim(rec, lease, run_token) if before_claim else None
             if self.ownership_registry is not None and rec.parent_task_id is not None:
                 if (rec.parent_task_id,rec.parent_agent_id, "github:"+rec.repo) != (
                         self.ownership_parent.task_id,self.ownership_parent.agent_id,self.ownership_parent.consumer):
@@ -1171,23 +1187,8 @@ class DynamicChildScheduler:
                         "ownership_sha256":rec.ownership.hash if rec.ownership else None})
                     self.audit_log.flush()
                     rec.ownership_reservation=key
-            if rec.lease is not None:
-                lease = rec.lease
-                lease = replace(lease, lease_until=now + self.budget.claim_ttl_seconds)
-            else:
-                agent_id = f"agent-{self._next_agent_id()}"
-                lease = Lease(
-                    task_id=task_id,
-                    agent_id=agent_id,
-                    holder=agent_id,
-                    fencing_token=self._next_fencing_token(),
-                    lease_until=now + self.budget.claim_ttl_seconds,
-                )
-            run_token = rec.run_token or uuid.uuid4().hex
-            # A rejected admission must leave the original durable PENDING
-            # record intact. No external delivery before both writes return.
-            if before_claim is not None:
-                before_claim(rec, lease, run_token)
+            if commit_hold is not None:
+                commit_hold()
             rec.lease = lease
             rec.fencing_token = lease.fencing_token
             self._claims[task_id] = lease

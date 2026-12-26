@@ -235,3 +235,28 @@ def test_uncertain_write_keeps_hold_and_cannot_reissue(ctx, monkeypatch):
     with pytest.raises(FleetBlocked, match="already_reserved"):
         reserve()
     assert len(registry._read()) == 1
+
+
+def test_capacity_denial_does_not_lock_a_shared_write_scope(tmp_path):
+    from tests.herdr.test_child_ownership import parent, registry, ownership, proposal, scheduler
+
+    owner = parent()
+    store = registry(tmp_path)
+    graph = scheduler(tmp_path, owner, store)
+    graph.clock = lambda: NOW
+    scope = ownership(owner, files=("src/one.py",))
+    first = graph.delegate_child(owner.task_id, owner.run_token, "one", proposal(owner, scope))
+    other = graph.delegate_child(owner.task_id, owner.run_token, "two", proposal(owner, scope))
+    host = Host()
+    host.inputs = (sample("worker01", 1),)
+    slots = AdmissionRegistry(tmp_path / "slots.json", FleetAdmission(POLICY, host, 60))
+    admission = AdmissionControl(audit_log=AuditLog(tmp_path / "admission.jsonl"),
+                                 consumer_policy_hook=allow_all_consumer_policy)
+    with pytest.raises(FleetBlocked, match="insufficient_disk"):
+        slots.reserve_on_fleet(graph, admission, _request(task_id=first.id, task_kind="test"))
+    assert graph.record_for(first.id).ownership_reservation is None
+    assert not slots._read()
+    host.inputs = (sample("worker01"),)
+    row = slots.reserve_on_fleet(graph, admission, _request(task_id=other.id, task_kind="test"))
+    assert row["task_id"] == other.id and graph.record_for(other.id).ownership_reservation
+    assert graph.record_for(first.id).run_token is None

@@ -586,10 +586,14 @@ class AdmissionRegistry:
                     validate_entry(row)
                     self._check_budget(admission, identity, spec, usage, rec.node.tools, entries,
                                        independent_usage=True)
-                    age = scheduler.current_time() - row["measured_at_epoch"]
-                    if not pending() or not 0 <= age <= self.fleet.max_age_seconds:
-                        raise FleetBlocked("stale_before_reservation")
-                    self._write([*entries, row])
+
+                    def persist():
+                        age = scheduler.current_time() - row["measured_at_epoch"]
+                        if not pending() or not 0 <= age <= self.fleet.max_age_seconds:
+                            raise FleetBlocked("stale_before_reservation")
+                        self._write([*entries, row])
+
+                    return persist
 
                 claims = scheduler._dispatch_locked(None, {request.task_id}, False, before_claim=prepare)
                 if not claims or row is None:
