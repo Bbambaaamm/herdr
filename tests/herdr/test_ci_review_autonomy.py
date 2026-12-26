@@ -692,6 +692,123 @@ def test_preclaim_resource_wait_resumes_once_without_new_delivery(
     assert resumed.budget.calls == 2 and resumed.capacity.calls == 2 and resumed.model.calls == 1
 
 
+@pytest.mark.parametrize("kind", ["ci_fail", "review_fail"])
+def test_deferred_redelivery_cannot_bypass_head_authority(tmp_path: Path, kind: str) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "busy")))
+    h.open()
+    assert h.send("d1", kind, check_run_id="123").action == "WAIT"
+    h.capacity.result = (True, "ok")
+    assert h.send("d2", kind, check_run_id="123").action == "WAIT"
+    h.coord.authoritative_head = lambda repo, pr: NEXT
+    assert h.coord.drain()[0].reason == "unconfirmed-head"
+    assert h.send("d3", kind, check_run_id="123").action == "WAIT"
+    assert not h.dispatcher.submissions
+    heads = iter((HEAD, NEXT))
+    h.coord.authoritative_head = lambda repo, pr: next(heads)
+    assert h.coord.drain()[0].reason == "unconfirmed-head"
+    assert not h.dispatcher.submissions
+    h.coord.authoritative_head = lambda repo, pr: HEAD
+    assert h.coord.drain()[0].action == "REPAIR"
+    assert len(h.dispatcher.submissions) == 1
+    assert h.dispatcher.submissions[0][1].evidence_sha256 == (sha("d1", kind, "finding-1"),)
+
+
+@pytest.mark.parametrize("kind", ["ci_fail", "review_fail"])
+def test_deferral_wins_while_duplicate_is_probing(tmp_path: Path, monkeypatch, kind: str) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    first = Harness(tmp_path)
+    first.open()
+    peer = Harness(tmp_path)
+    ready, probing, release = Event(), Event(), Event()
+
+    def busy(cycle):
+        ready.set()
+        assert probing.wait(10)
+        return False, "busy"
+
+    def slow(cycle):
+        probing.set()
+        assert release.wait(10)
+        return True, "ok"
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(first.capacity, "check", busy)
+        patch.setattr(peer.capacity, "check", slow)
+        a = pool.submit(first.send, "original", kind, check_run_id="123")
+        try:
+            assert ready.wait(10)
+            b = pool.submit(peer.send, "duplicate", kind, check_run_id="123")
+            assert a.result(timeout=12).action == "WAIT"
+        finally:
+            release.set()
+        assert b.result(timeout=12).action == "WAIT"
+    assert not first.dispatcher.submissions and not peer.dispatcher.submissions
+    assert not (tmp_path / "admission.jsonl").exists() or not (tmp_path / "admission.jsonl").stat().st_size
+    first.coord.authoritative_head = lambda repo, pr: HEAD
+    assert first.coord.drain()[0].action == "REPAIR"
+    assert len(first.dispatcher.submissions) == 1
+    assert first.dispatcher.submissions[0][1].evidence_sha256 == (sha("original", kind, "finding-1"),)
+    peer.ledger.close()
+    first.ledger.close()
+
+
+@pytest.mark.parametrize("name", ["budget", "capacity", "model"])
+def test_first_probe_timeout_is_recoverable_before_claim(tmp_path: Path, monkeypatch, name: str) -> None:
+    h = Harness(tmp_path)
+    h.open()
+
+    def unavailable(*args):
+        raise TimeoutError("temporary probe outage")
+
+    monkeypatch.setattr(getattr(h, name), "available" if name == "model" else "check", unavailable)
+    action = h.send("d1", "ci_fail", check_run_id="123")
+    assert (action.action, action.reason) == ("WAIT", f"{name}-probe-unavailable")
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.repairs_used == 0 and h.ledger.deferred_failure(cycle)
+    assert not h.dispatcher.submissions
+    h.ledger.close()
+    resumed = Harness(tmp_path)
+    resumed.coord.authoritative_head = lambda repo, pr: HEAD
+    assert resumed.coord.drain()[0].action == "REPAIR"
+    assert resumed.coord.drain()[0].action == "REPAIRING"
+    assert len(resumed.dispatcher.submissions) == 1
+
+
+@pytest.mark.parametrize("initially_busy", [True, False])
+def test_transient_gate_capacity_denial_rechecks_usage(tmp_path: Path, initially_busy: bool) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    h.coord.authoritative_head = lambda repo, pr: HEAD
+    h.coord.usage = lambda: h.usage
+    h.usage.active_agents = 4
+    h.capacity.result = (not initially_busy, "busy")
+    action = h.send("d1", "ci_fail", check_run_id="123")
+    assert action.action == "WAIT"
+    assert action.reason == ("busy" if initially_busy else "global_agent_limit")
+    h.capacity.result = (True, "ok")
+    assert h.coord.drain()[0].reason == "global_agent_limit"
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.repairs_used == 0 and h.ledger.deferred_failure(cycle)
+    assert not h.dispatcher.submissions
+    h.usage.active_agents = 0
+    assert h.coord.drain()[0].action == "REPAIR"
+    assert h.coord.drain()[0].action == "REPAIRING"
+    assert len(h.dispatcher.submissions) == 1
+
+
+def test_gate_policy_denial_is_not_a_capacity_wait(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    h.coord.authoritative_head = lambda repo, pr: HEAD
+    h.control.consumer_policy_hook = lambda *args: "denied"
+    action = h.send("d1", "ci_fail", check_run_id="123")
+    assert (action.action, action.reason) == ("BLOCKED", "consumer_policy")
+    assert h.coord.drain() == []
+    assert not h.dispatcher.submissions
+
+
 def test_preclaim_recovery_does_not_retry_uncertain_submission(tmp_path: Path) -> None:
     h = Harness(tmp_path, capacity=CapacityProbe((False, "busy")), dispatcher=FakeDispatcher(fail_submit=True))
     h.open()

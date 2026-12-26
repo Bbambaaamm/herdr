@@ -3,6 +3,7 @@ import builtins
 import errno
 import hashlib
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -539,7 +540,9 @@ def test_execution_rejects_storage_before_a_claim_or_hold(ctx, tmp_path):
     assert reserve(kind="inactive_archive")["host_id"] == "worker02"
 
 
-def test_verified_blocked_worker_needs_terminal_publication_and_cleanup(tmp_path):
+@pytest.mark.parametrize("fault", ["none", "open", "fsync", "directory", "cleanup"])
+def test_verified_blocked_worker_needs_terminal_publication_and_cleanup(tmp_path, monkeypatch, fault):
+    from herdr.scheduler import AuditLog as Journal, DynamicChildScheduler, SchedulerError
     from tests.herdr.test_child_ownership import parent, registry, ownership, proposal, scheduler
 
     owner = parent()
@@ -562,16 +565,81 @@ def test_verified_blocked_worker_needs_terminal_publication_and_cleanup(tmp_path
                                         "child-" + rec.run_token)
     evidence = [{"answer": "blocked"}]
     digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
-    assert graph.publish_child_result(rec.id, rec.run_token, rec.agent_id, rec.fencing_token,
-                                      rec.idempotency_key, digest, evidence, status="blocked")
     receipt, = host.receipts
+
+    def publish(status="blocked"):
+        return graph.publish_child_result(rec.id, rec.run_token, rec.agent_id, rec.fencing_token,
+                                           rec.idempotency_key, digest, evidence, status=status)
+
+    path = graph.audit_log._path
+    original_open, original_fsync = builtins.open, os.fsync
+
+    def full_disk(target, mode="r", *args, **kwargs):
+        if target == path and mode == "a":
+            raise OSError(errno.ENOSPC, "journal full")
+        return original_open(target, mode, *args, **kwargs)
+
+    def interrupt(action):
+        journal_synced = False
+
+        def fail_sync(fd):
+            nonlocal journal_synced
+            info = os.fstat(fd)
+            if os.path.samestat(info, path.stat()):
+                if fault != "directory":
+                    raise OSError(errno.ENOSPC, "journal full")
+                journal_synced = True
+            if journal_synced and os.path.samestat(info, path.parent.stat()):
+                raise OSError(errno.ENOSPC, "journal full")
+            return original_fsync(fd)
+
+        with monkeypatch.context() as m:
+            if fault == "open":
+                m.setattr(builtins, "open", full_disk)
+            else:
+                m.setattr(os, "fsync", fail_sync)
+            with pytest.raises(OSError, match="journal full"):
+                action()
+
+    if fault in ("open", "fsync", "directory"):
+        lease = rec.lease
+        interrupt(publish)
+        assert rec.state.value == "running" and rec.lease is lease and graph._claims[rec.id] is lease
+        assert rec.result_status is None and rec.result_handoff is None
+        assert not graph.mark_child_cleanup_complete(rec.id)
+        with pytest.raises(FleetBlocked, match="fleet_completion_unproven"):
+            runtime.finish_fleet_child(row["reservation_id"], receipt)
+        assert slots._read() == [row]
+        written = [e for e in Journal(path).replay() if e["event"] == "child_result"]
+        assert len(written) == (0 if fault == "open" else 1)
+        if written:
+            with pytest.raises(SchedulerError, match="audit identity conflict"):
+                publish("failed")
+            # Even an identical visible result cannot be adopted until sync succeeds.
+            interrupt(publish)
+            assert rec.lease is lease and rec.state.value == "running"
+    assert publish()
     with pytest.raises(FleetBlocked, match="central_exit_unproven"):
         runtime.finish_fleet_child(row["reservation_id"], receipt)
     assert slots._read() == [row]
+    if fault == "cleanup":
+        interrupt(lambda: graph.mark_child_cleanup_complete(rec.id))
+        assert not rec.cleanup_complete
+        with pytest.raises(FleetBlocked, match="central_exit_unproven"):
+            runtime.finish_fleet_child(row["reservation_id"], receipt)
+        assert slots._read() == [row]
     assert graph.mark_child_cleanup_complete(rec.id)
     assert runtime.finish_fleet_child(row["reservation_id"], receipt) is False
     assert not slots._read() and host.launches == [row["reservation_id"]]
     assert rec.state.value == "blocked"
+    events = [e["event"] for e in Journal(path).replay()]
+    assert events.count("child_result") == events.count("child_cleanup_complete") == 1
+    restored = DynamicChildScheduler(audit_log=Journal(path), ownership_parent=owner,
+                                     ownership_registry=graph.ownership_registry)
+    restored.replay()
+    saved = restored.record_for(rec.id)
+    assert saved.cleanup_complete and saved.result_status == "blocked"
+    assert saved.result_artifact_sha256 == digest and saved.result_handoff == rec.result_handoff
 
 
 @pytest.mark.parametrize("interrupted", ["none", "before_failure", "before_release"])

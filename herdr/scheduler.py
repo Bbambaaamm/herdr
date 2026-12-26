@@ -479,19 +479,25 @@ class AuditLog:
         *,
         identity_fields: tuple[str, ...],
         normalize: Callable[[dict[str, object]], dict[str, object]] | None = None,
+        event_family: tuple[str, ...] = (),
     ) -> dict[str, object]:
         """Atomically append or return the exact durable event.
 
         A matching identity with a different payload is a conflict and fails
-        closed. This is used by recovery replay; ordinary callers retain the
+        closed. Mutually exclusive events can share one identity within a
+        family. This is used by recovery replay; ordinary callers retain the
         historical append_if_absent semantics below.
         """
+        if event_family and event.get("event") not in event_family:
+            raise SchedulerError("event outside audit family")
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             with self._lock:
                 def same(candidate: dict[str, object]) -> bool:
+                    if event_family and candidate.get("event") not in event_family:
+                        return False
                     return all(candidate.get(field) == event.get(field) for field in identity_fields)
 
                 matches = [candidate for candidate in self._disk_events_unlocked() if same(candidate)]
@@ -2060,6 +2066,25 @@ class DynamicChildScheduler:
         rec.economic_delivery_attempted=True
         return True
 
+    def _commit_child_event(self, event: dict[str, object]) -> None:
+        """Persist one terminal decision and one cleanup per managed attempt."""
+        terminal = ("child_result", "child_pre_delivery_failed")
+        cleanup = ("child_cleanup_complete", "child_pre_delivery_cleanup_complete")
+
+        def canonical(item):
+            # Only the wall clock of a retry may differ. Compare the wire
+            # representation, including the evidence and its JSON value types.
+            return {"payload": json.dumps({k: v for k, v in item.items() if k != "ts"},
+                                          sort_keys=True, allow_nan=False)}
+
+        self.audit_log.append_or_get_strict(
+            event, identity_fields=("task_id", "run_token", "fencing_token", "idempotency_key"),
+            event_family=terminal if event["event"] in terminal else cleanup,
+            normalize=canonical)
+        # A previous write may already be visible after a failed file or
+        # directory fsync. Confirm it before publishing any in-memory change.
+        self.audit_log.flush(sync_existing=True)
+
     def fail_child_pre_delivery(self, task_id: str, run_token: str, agent_id: str,
                                 fencing_token: int, idempotency_key: str,
                                 reason: str, *, cleanup_complete: bool,
@@ -2075,14 +2100,13 @@ class DynamicChildScheduler:
                 ):
             return False
         pane_creation_attempted = pane_creation_attempted or rec.pre_delivery_pane_creation_attempted
-        self.audit_log.append({"event": "child_pre_delivery_failed", "task_id": task_id,
+        self._commit_child_event({"event": "child_pre_delivery_failed", "task_id": task_id,
                                "run_token": run_token, "agent_id": agent_id,
                                "fencing_token": fencing_token,
                                "idempotency_key": idempotency_key, "reason": reason,
                                "cleanup_complete": cleanup_complete,
                                "pane_creation_attempted": pane_creation_attempted,
                                "ts": datetime.now(UTC).isoformat()})
-        self.audit_log.flush()
         rec.state = LifecycleState.BLOCKED
         rec.attempt_state = "terminal"
         rec.pre_delivery_failure = reason
@@ -2200,32 +2224,32 @@ class DynamicChildScheduler:
                 handoff.require_binding(candidate)
         try:self._require_current_ownership(rec)
         except (OwnershipError,SchedulerError):return False
-        if receipt is not None:
-            rec.completion_receipt=receipt.to_json()
-        rec.completion_failure=rejection
+        completion_receipt = receipt.to_json() if receipt is not None else None
+        result_handoff = handoff.to_json()
+        self._commit_child_event({
+            "event": "child_result", "task_id": task_id,
+            "agent_id": agent_id, "fencing_token": fencing_token,
+            "run_token": run_token, "idempotency_key": idempotency_key,
+            "artifact_sha256": artifact_sha256, "evidence": json.loads(canonical),
+            "handoff": result_handoff,
+            "status": status, "state": states[status].value,
+            "completion_contract_version": rec.completion_contract_version,
+            "completion_receipt": completion_receipt,
+            "completion_failure": rejection,
+            "ownership_sha256": rec.ownership.hash if rec.ownership else None,
+            "handoff_ref": rec.ownership.handoff_ref if rec.ownership else None,
+            "ts": datetime.now(UTC).isoformat()})
+        rec.completion_receipt = completion_receipt
+        rec.completion_failure = rejection
         rec.state = states[status]
         rec.attempt_state = "terminal"
         rec.result_status = status
         rec.result_artifact_sha256 = artifact_sha256
         rec.result_evidence_canonical = canonical
-        rec.result_handoff = handoff.to_json()
+        rec.result_handoff = result_handoff
         rec.fencing_token = fencing_token
         rec.lease = None
         self._claims.pop(task_id, None)
-        self.audit_log.append({"event": "child_result", "task_id": task_id,
-                               "agent_id": agent_id, "fencing_token": fencing_token,
-                               "run_token": run_token, "idempotency_key": idempotency_key,
-                               "artifact_sha256": artifact_sha256, "evidence": json.loads(canonical),
-                               "handoff": rec.result_handoff,
-                               "status": status, "state": rec.state.value,
-                               "completion_contract_version":rec.completion_contract_version,
-                               "completion_receipt":rec.completion_receipt,
-                               "completion_failure":rec.completion_failure,
-                               "completion_failure":rec.completion_failure,
-                               "ownership_sha256":rec.ownership.hash if rec.ownership else None,
-                               "handoff_ref":rec.ownership.handoff_ref if rec.ownership else None,
-                               "ts": datetime.now(UTC).isoformat()})
-        self.audit_log.flush()
         if status == "completed":
             self._mark_dependents_done(task_id)
         return True
@@ -2240,13 +2264,12 @@ class DynamicChildScheduler:
             return False
         if rec.cleanup_complete:
             return True
-        self.audit_log.append({"event": "child_cleanup_complete", "task_id": task_id,
+        self._commit_child_event({"event": "child_cleanup_complete", "task_id": task_id,
                                "run_token": rec.run_token, "fencing_token": rec.fencing_token,
                                "idempotency_key": rec.idempotency_key,
                                "agent_name": rec.execution_agent,
                                "pane_id": rec.execution_pane,
                                "marker": rec.execution_marker})
-        self.audit_log.flush()
         rec.cleanup_complete = True
         return True
 
@@ -2260,11 +2283,10 @@ class DynamicChildScheduler:
             return self.mark_child_cleanup_complete(task_id)
         if rec.pre_delivery_pane_creation_attempted and rec.pane_split_started is not False:
             return False
-        self.audit_log.append({"event": "child_pre_delivery_cleanup_complete",
+        self._commit_child_event({"event": "child_pre_delivery_cleanup_complete",
                                "task_id": task_id, "run_token": rec.run_token,
                                "fencing_token": rec.fencing_token,
                                "idempotency_key": rec.idempotency_key})
-        self.audit_log.flush()
         rec.cleanup_complete = True
         return True
 

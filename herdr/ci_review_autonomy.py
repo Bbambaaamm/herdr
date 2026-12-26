@@ -33,7 +33,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from herdr.admission import AdmissionControl, ResourceUsage
+from herdr.admission import AdmissionControl, DenyReason, ResourceUsage
 from herdr.child_ownership import ChildOwnership, WriteScope
 from herdr.defect_admission import (
     DecisionJournal,
@@ -52,6 +52,12 @@ _HEX40 = __import__("re").compile(r"[0-9a-f]{40}\Z")
 _TERM = frozenset(
     {"COMPLETE", "CLOSED", "BLOCKED", "HUMAN_GATE", "UNKNOWN", "CANCELED"}
 )
+# Only explicit, reversible pre-claim resource denials may be reconsidered.
+_RESOURCE_WAITS = frozenset({
+    DenyReason.GLOBAL_AGENT_LIMIT, DenyReason.PER_REPO_AGENT_LIMIT,
+    DenyReason.PER_ISSUE_AGENT_LIMIT, DenyReason.QUEUE_BACKPRESSURE,
+    DenyReason.RESOURCE_PRESSURE, DenyReason.CPU_BUDGET, DenyReason.RAM_BUDGET,
+})
 
 
 @dataclass(frozen=True)
@@ -1554,6 +1560,7 @@ class WaitingLedger:
         failing_run_attempt: int = 1,
         failing_source: str = "CI",
         deferred_signal: str = "",
+        admit: Callable[[], bool] | None = None,
     ) -> RepairRecord | None:
         now = self._clock()
         repair_id = f"rep-{_digest([cycle_id, fingerprint, head_sha, attempt])[:32]}"
@@ -1598,10 +1605,16 @@ class WaitingLedger:
                         or failure_row["state"] != "FAILED"
                         or str(failure_row["check_run_id"] or "") != failing_check_run_id
                         or int(failure_row["run_attempt"] or 1) != failing_run_attempt
-                        or (deferred_signal and failure_row["deferred_signal"] != deferred_signal)
+                        or failure_row["deferred_signal"] != deferred_signal
                     ):
                         self._conn.rollback()
                         return None
+                # Serialize the local decision journal with the claim. Otherwise
+                # a duplicate can consume ALLOW during a concurrent deferral
+                # and strand the winning delivery. No probes or dispatch here.
+                if admit is not None and not admit():
+                    self._conn.rollback()
+                    return None
                 # Consume pre-admission markers atomically with the claim.
                 # A missing reply or an uncertain start must never reactivate them.
                 for table in ("ci_checks", "review_checks"):
@@ -1898,7 +1911,7 @@ class RecoveryCoordinator:
         ledger: WaitingLedger,
         *,
         control: AdmissionControl,
-        usage: ResourceUsage,
+        usage: ResourceUsage | Callable[[], ResourceUsage],
         journal: DecisionJournal,
         dispatcher: RepairDispatcher,
         budget: BudgetProbe | None = None,
@@ -2226,7 +2239,7 @@ class RecoveryCoordinator:
                     # unclaimed.  Resume the repair for the same execution;
                     # claim_repair's active-repair guard keeps the replay
                     # idempotent when a repair is already in flight.
-                    return self._ensure_repair(fresh, signal, "CI")
+                    return self._resume_unclaimed(fresh, signal, "CI")
                 return CycleAction(
                     cycle.cycle_id, "NOOP", "superseded-ci-execution", cycle=cycle
                 )
@@ -2252,7 +2265,7 @@ class RecoveryCoordinator:
                 ):
                     # Same crash window for review decisions: the result is
                     # durable, but the repair was never claimed.  Resume it.
-                    return self._ensure_repair(fresh, signal, "REVIEW")
+                    return self._resume_unclaimed(fresh, signal, "REVIEW")
                 return CycleAction(
                     cycle.cycle_id, "NOOP", "superseded-review-execution", cycle=cycle
                 )
@@ -2319,9 +2332,22 @@ class RecoveryCoordinator:
             run_attempt=signal.run_attempt,
         )
 
+    def _resume_unclaimed(self, cycle: Cycle, signal: _Signal, source: str) -> CycleAction:
+        # A new delivery ID for an already deferred execution is not a fresh
+        # authorization. Only drain may consume the original, fenced evidence.
+        if cycle.status == "WAITING_REPAIR" and self.ledger.deferred_failure(cycle) is not None:
+            return CycleAction(cycle.cycle_id, "WAIT", "awaiting-deferred-revalidation", cycle=cycle)
+        return self._ensure_repair(cycle, signal, source)
+
     def _ensure_repair(
         self, cycle: Cycle, signal: _Signal, source: str, *, deferred: bool = False
     ) -> CycleAction:
+        def wait(reason: str) -> CycleAction:
+            if not self.ledger.defer_unclaimed(cycle, signal, source, reason):
+                return CycleAction(cycle.cycle_id, "STALE", "failure-state-changed",
+                                   cycle=self.ledger.get_cycle(cycle.cycle_id))
+            return CycleAction(cycle.cycle_id, "WAIT", reason, cycle=cycle)
+
         def blocked(reason: str) -> CycleAction:
             if deferred:
                 if not self.ledger.block_deferred(cycle, signal, source, reason):
@@ -2369,49 +2395,59 @@ class RecoveryCoordinator:
                 if capacity_ok:
                     probe = "model"
                     model_ok, model_reason = self.model.available()
+                    if model_ok:
+                        probe = "usage"
+                        usage = self.usage() if callable(self.usage) else self.usage
         except Exception:
-            if not deferred:
-                raise
-            return CycleAction(cycle.cycle_id, "WAIT", f"{probe}-probe-unavailable", cycle=cycle)
+            return wait(f"{probe}-probe-unavailable")
         if not budget_ok:
             return blocked(budget_reason)
         if not capacity_ok:
-            self.ledger.defer_unclaimed(cycle, signal, source, capacity_reason)
-            return CycleAction(cycle.cycle_id, "WAIT", capacity_reason, cycle=cycle)
+            return wait(capacity_reason)
         if not model_ok:
-            self.ledger.defer_unclaimed(cycle, signal, source, model_reason)
-            return CycleAction(cycle.cycle_id, "WAIT", model_reason, cycle=cycle)
+            return wait(model_reason)
+        if not isinstance(usage, ResourceUsage):
+            return wait("usage-probe-unavailable")
+
+        # A push can occur during slow probes, before the synchronize webhook.
+        authority = self.authoritative_head
+        if authority is not None or deferred:
+            try:
+                head = authority(cycle.repo, cycle.pr) if authority is not None else None
+            except Exception:
+                head = None
+            if head != cycle.head_sha:
+                return wait("unconfirmed-head")
 
         defect = self._defect(cycle, signal, source)
-        proposal = propose_defect(
-            defect,
-            DefectContext(
-                repository_authorized=(
-                    not self.allowed_repositories
-                    or cycle.repo in self.allowed_repositories
-                ),
-                already_resolved=False,
-                active_repairs=0,
-                repeat_count=cycle.repeat_count,
-                budget_state="OK" if budget_ok else "EXHAUSTED",
-                credentials_state="OK",
-                capacity_ok=capacity_ok,
-                max_repairs=cycle.max_repairs,
-                task_id=cycle.task_id,
-            ),
-            self.control,
-            self.usage,
-            self.journal,
-        )
-        if not proposal.get("eligible"):
-            return blocked(str(proposal.get("reason", "not-eligible")))
-        if proposal.get("deduplicated"):
-            return CycleAction(cycle.cycle_id, "DEDUPED", "defect-deduplicated", cycle=cycle)
-        admission = proposal.get("admission") or {}
-        if admission.get("denied"):
-            return blocked(str(admission.get("reason", "admission-denied")))
+        plan = self._plan(cycle, signal, defect, {})
+        proposal: dict = {}
 
-        plan = self._plan(cycle, signal, defect, proposal)
+        def admit() -> bool:
+            nonlocal proposal
+            proposal = propose_defect(
+                defect,
+                DefectContext(
+                    repository_authorized=(
+                        not self.allowed_repositories
+                        or cycle.repo in self.allowed_repositories
+                    ),
+                    already_resolved=False,
+                    active_repairs=0,
+                    repeat_count=cycle.repeat_count,
+                    budget_state="OK" if budget_ok else "EXHAUSTED",
+                    credentials_state="OK",
+                    capacity_ok=capacity_ok,
+                    max_repairs=cycle.max_repairs,
+                    task_id=cycle.task_id,
+                ),
+                self.control,
+                usage,
+                self.journal,
+            )
+            return bool(proposal.get("eligible") and not proposal.get("deduplicated")
+                        and not (proposal.get("admission") or {}).get("denied"))
+
         claimed = self.ledger.claim_repair(
             cycle.cycle_id,
             fingerprint=plan.fingerprint,
@@ -2422,10 +2458,26 @@ class RecoveryCoordinator:
             failing_check_run_id=signal.check_run_id,
             failing_run_attempt=max(1, signal.run_attempt),
             failing_source=source,
+            admit=admit,
             deferred_signal=_json(asdict(signal)) if deferred else "",
         )
+        if proposal:
+            if not proposal.get("eligible"):
+                return blocked(str(proposal.get("reason", "not-eligible")))
+            if proposal.get("deduplicated"):
+                return CycleAction(cycle.cycle_id, "DEDUPED", "defect-deduplicated", cycle=cycle)
+            admission = proposal.get("admission") or {}
+            if admission.get("denied"):
+                reason = str(admission.get("reason", "admission-denied"))
+                if reason in _RESOURCE_WAITS:
+                    return wait(reason)
+                return blocked(reason)
+
         if claimed is None:
             fresh = self.ledger.get_cycle(cycle.cycle_id)
+            if (fresh is not None and fresh.head_sha == cycle.head_sha
+                    and fresh.status == "WAITING_REPAIR" and self.ledger.deferred_failure(fresh)):
+                return CycleAction(cycle.cycle_id, "WAIT", "awaiting-deferred-revalidation", cycle=fresh)
             if fresh is not None and fresh.head_sha != cycle.head_sha:
                 return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=fresh)
             return CycleAction(cycle.cycle_id, "REPAIRING", "claim-lost", cycle=fresh or cycle)
