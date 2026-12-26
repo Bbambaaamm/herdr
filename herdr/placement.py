@@ -40,7 +40,7 @@ class PlacementStatus(StrEnum):
 _GIB = 1024 ** 3
 
 
-def _check_external_parents(
+def check_external_parents(
     demand: dict[str, Any], hosts: list[dict[str, Any]], task_ids: list[str],
     now_epoch: int, max_age_seconds: int,
 ) -> None:
@@ -129,7 +129,7 @@ def unavailable_peers(
             or (task_ids and (type(expiry) not in (float, int)
                               or not math.isfinite(expiry) or expiry <= now_epoch))):
         raise ValueError("bundle_unverified_peer_attempts")
-    _check_external_parents(demand, bundle["hosts"], task_ids, now_epoch, max_age_seconds)
+    check_external_parents(demand, bundle["hosts"], task_ids, now_epoch, max_age_seconds)
     for host in bundle["hosts"]:
         expected = [entry for entry in entries if entry["host_id"] == host["host_id"]]
         measured = [entry for entry in demand["active_tasks"] if entry["host_id"] == host["host_id"]]

@@ -1746,6 +1746,15 @@ def test_external_parent_and_child_charge_once_across_replay(tmp_path, monkeypat
         assert not collector._build_demand(queue, admission, NOW, policy=policy)["active_tasks_known"]
     _write_json(admission, snapshot)
     for field, value in (("machine_id", "replaced"), ("fsid", 111)):
+        _write_json(admission, {**snapshot, "external_parents": [{**parent, field: value}]})
+        assert collector.main(collect) == 2
+        invalid = json.loads(bundle.read_text())
+        assert invalid["demand"]["active_tasks_known"] is False
+        assert invalid["hosts"][0]["active_tasks_known"] is False
+        assert invalid["demand"]["source"]["fleet_error"] == "bundle_external_parent_unverified"
+        assert plan_placement.main([*plan, str(NOW)]) == 2
+        _write_json(admission, snapshot)
+        _write_json(bundle, payload)
         candidate = json.loads(bundle.read_text())
         candidate["demand"]["external_parent_bindings"][root.id][field] = value
         _write_json(bundle, candidate)

@@ -31,7 +31,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import host_probe  # noqa: E402
-from herdr.placement import unavailable_peers  # noqa: E402
+from herdr.placement import check_external_parents, unavailable_peers  # noqa: E402
 from herdr.distributed_policy import (  # noqa: E402
     HostRoleConfig,
     DistributedPolicy,
@@ -796,6 +796,19 @@ def main(argv: list[str] | None = None) -> int:
         "demand": demand,
         "hosts": [dataclasses.asdict(host) for host in hosts],
     }
+    # An attempt can match the registry but refer to a replaced machine or
+    # filesystem. Check actual observations before publishing "known" demand.
+    if demand.get("external_parent_bindings"):
+        current = int(time.time()) if args.now_epoch is None else now_epoch
+        try:
+            check_external_parents(demand, bundle["hosts"], demand["known_active_task_ids"],
+                                   current, QUEUE_MAX_AGE_SECONDS)
+        except ValueError as error:
+            demand["active_tasks_known"] = False
+            demand["source"]["fleet_error"] = str(error)
+            for observed_host in bundle["hosts"]:
+                observed_host["active_tasks_known"] = False
+            errors.append({"error": str(error)})
     try:
         _write_atomic(args.output, bundle, force=args.force)
     except OSError as error:
