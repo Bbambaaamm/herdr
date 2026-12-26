@@ -34,8 +34,10 @@ class AdmissionInputs:
 class FleetAuthority(Protocol):
     """Trusted host hooks. No network or permissive default implementation."""
 
-    def observe(self) -> tuple[AdmissionInputs, ...]:
-        """Fresh host evidence with non-registry demand. Bound each probe."""
+    def observe(self, holds: tuple[dict, ...]) -> tuple[AdmissionInputs, ...]:
+        """Report fresh non-registry demand. Use only the supplied locked
+        snapshot for reconciliation, never recursively open the registry.
+        Bound each probe."""
         ...
 
     def authorize(self, assignment: dict, sample: AdmissionInputs) -> bool:
@@ -54,7 +56,7 @@ class FleetAdmission:
     max_age_seconds: int
 
     def _candidate(self, request, held, now):
-        samples = tuple(self.authority.observe())
+        samples = tuple(self.authority.observe(tuple(dict(e) for e in held)))
         if not all(isinstance(s, AdmissionInputs) for s in samples):
             raise FleetBlocked("invalid_host_evidence")
         if len({s.inventory.host_id for s in samples}) != len(samples):

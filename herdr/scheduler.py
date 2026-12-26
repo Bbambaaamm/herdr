@@ -1099,7 +1099,7 @@ class DynamicChildScheduler:
         with self._dispatch_lock:
             return self._dispatch_locked(now, task_ids, managed_start)
 
-    def _dispatch_locked(self, now, task_ids, managed_start):
+    def _dispatch_locked(self, now, task_ids, managed_start, *, before_claim=None):
         if type(managed_start) is not bool: raise SchedulerError("typed managed start flag required")
         now = now or self.clock()
         ready_nodes = sorted((n for n in self.ready() if task_ids is None or n.id in task_ids),
@@ -1174,7 +1174,6 @@ class DynamicChildScheduler:
             if rec.lease is not None:
                 lease = rec.lease
                 lease = replace(lease, lease_until=now + self.budget.claim_ttl_seconds)
-                rec.lease = lease
             else:
                 agent_id = f"agent-{self._next_agent_id()}"
                 lease = Lease(
@@ -1184,11 +1183,17 @@ class DynamicChildScheduler:
                     fencing_token=self._next_fencing_token(),
                     lease_until=now + self.budget.claim_ttl_seconds,
                 )
-                rec.lease = lease
+            run_token = rec.run_token or uuid.uuid4().hex
+            # A rejected admission must leave the original durable PENDING
+            # record intact. No external delivery before both writes return.
+            if before_claim is not None:
+                before_claim(rec, lease, run_token)
+            rec.lease = lease
+            rec.fencing_token = lease.fencing_token
+            self._claims[task_id] = lease
             rec.state = LifecycleState.RUNNING
             rec.attempt_state = "accepted"
-            if rec.run_token is None:
-                rec.run_token = uuid.uuid4().hex
+            rec.run_token = run_token
             if rec.delegation_key is not None and rec.idempotency_key is None:
                 rec.idempotency_key = hashlib.sha256(
                     f"{task_id}:{rec.run_token}:economic-attempt".encode()
@@ -1415,6 +1420,8 @@ class DynamicChildScheduler:
             else int(max(0.0, now - rec.started_at) * 1000)
         )
         rec.state = LifecycleState.FAILED
+        rec.lease = None
+        self._claims.pop(task_id, None)
         rec.attempts += 1
         self.audit_log.append(
             {

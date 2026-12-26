@@ -544,6 +544,7 @@ class WaitingLedger:
                     repo TEXT NOT NULL,
                     pr INTEGER NOT NULL,
                     head_sha TEXT NOT NULL,
+                    head_event_at INTEGER NOT NULL DEFAULT 0,
                     workspace TEXT NOT NULL,
                     status TEXT NOT NULL,
                     ci_head TEXT,
@@ -652,6 +653,16 @@ class WaitingLedger:
                 CREATE INDEX IF NOT EXISTS idx_repairs_cycle ON repairs(cycle_id);
                 """
             )
+            if not any(row["name"] == "head_event_at" for row in
+                       self._conn.execute("PRAGMA table_info(cycles)")):
+                self._conn.execute(
+                    "ALTER TABLE cycles ADD COLUMN head_event_at INTEGER NOT NULL DEFAULT 0"
+                )
+                self._conn.execute(
+                    "UPDATE cycles SET head_event_at=COALESCE((SELECT MAX(event_at) FROM events "
+                    "WHERE cycle_id=cycles.cycle_id AND head_sha=cycles.head_sha "
+                    "AND event_type='pull_request.synchronize' AND state='PROCESSED'),0)"
+                )
             # CI fences by execution identity, not delivery order.  Older
             # ledgers predate the check_run_id/observed_at columns; add them
             # with defaults so existing rows remain readable (unknown
@@ -802,6 +813,7 @@ class WaitingLedger:
 
     def _cycle_from_row(self, row: sqlite3.Row) -> Cycle:
         data = dict(row)
+        data.pop("head_event_at", None)  # internal ordering fence only
         parent_tools = tuple(json.loads(data.pop("parent_tools") or "[]"))
         parent_permissions = tuple(json.loads(data.pop("parent_permissions") or "[]"))
         waits = tuple(
@@ -865,6 +877,10 @@ class WaitingLedger:
             (cycle.cycle_id, new_head),
         )
         self._conn.execute(
+            "DELETE FROM review_checks WHERE cycle_id=? AND head_sha<>?",
+            (cycle.cycle_id, new_head),
+        )
+        self._conn.execute(
             "DELETE FROM ready_decisions WHERE cycle_id=? AND head_sha<>?",
             (cycle.cycle_id, new_head),
         )
@@ -890,6 +906,27 @@ class WaitingLedger:
             if cycle.status in _TERM:
                 return
             self._reset_locked(cycle, new_head, now)
+
+    def synchronize_head(self, cycle: Cycle, new_head: str, event_at: int, *,
+                         authoritative: bool) -> bool:
+        """Fence webhook transitions by the PR update time, never delivery order."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT * FROM cycles WHERE cycle_id=?", (cycle.cycle_id,)
+            ).fetchone()
+            if (row is None or row["status"] in _TERM or row["head_sha"] != cycle.head_sha
+                    or not _HEX40.fullmatch(new_head)
+                    or (not authoritative and event_at <= row["head_event_at"])):
+                return False
+            if new_head != cycle.head_sha:
+                # Supersede an active repair only in this same transaction.
+                self._reset_locked(self._cycle_from_row(row), new_head, self._clock())
+            self._conn.execute(
+                "UPDATE cycles SET head_event_at=MAX(head_event_at,?) WHERE cycle_id=?",
+                (event_at, cycle.cycle_id),
+            )
+            return True
 
     def _event_seen(self, delivery_id: str) -> bool:
         with self._lock:
@@ -1023,6 +1060,15 @@ class WaitingLedger:
                     (aggregate, head_sha, event_id, now, cycle_id),
                 )
             elif kind == "REVIEW" and apply_current:
+                # A different coordinator can commit a later review between
+                # record_review_check and this wait update.
+                latest = self._latest_review(cycle_id, head_sha)
+                if latest is not None:
+                    state = latest["state"]
+                    self._conn.execute(
+                        "UPDATE waits SET state=? WHERE cycle_id=? AND kind='REVIEW' AND head_sha=?",
+                        (state, cycle_id, head_sha),
+                    )
                 self._conn.execute(
                     "UPDATE cycles SET review_state=?, review_head=?, last_event_id=?, updated_at=? "
                     "WHERE cycle_id=?",
@@ -1104,6 +1150,21 @@ class WaitingLedger:
             )
             return True
 
+    def _latest_review(self, cycle_id: str, head_sha: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM review_checks WHERE cycle_id=? AND head_sha=? "
+            "ORDER BY CAST(check_run_id AS INTEGER) DESC, run_attempt DESC, updated_at DESC, "
+            "rowid DESC LIMIT 1", (cycle_id, head_sha),
+        ).fetchone()
+
+    def current_review_failure(self, cycle_id: str, head_sha: str, finding_id: str,
+                               run_id: str, attempt: int) -> bool:
+        with self._lock:
+            row = self._latest_review(cycle_id, head_sha)
+            return (row is not None and row["state"] == "FAILED"
+                    and row["finding_id"] == finding_id and row["check_run_id"] == run_id
+                    and row["run_attempt"] == attempt)
+
     def record_review_check(
         self,
         cycle_id: str,
@@ -1125,11 +1186,12 @@ class WaitingLedger:
         """
         now = self._clock()
         with self._lock, self._conn:
-            existing = self._conn.execute(
-                "SELECT check_run_id, observed_at, run_attempt FROM review_checks "
-                "WHERE cycle_id=? AND head_sha=? AND finding_id=?",
-                (cycle_id, head_sha, finding_id),
-            ).fetchone()
+            # Native review findings include the review ID in their key.
+            # Compare decisions across the HEAD before any wait or side effect.
+            self._conn.execute("BEGIN IMMEDIATE")
+            existing = self._latest_review(cycle_id, head_sha)
+            if existing is not None and existing["check_run_id"] and not check_run_id:
+                return False
             if existing is not None and not _is_newer_ci_execution(
                 str(existing["check_run_id"] or ""),
                 int(existing["run_attempt"] or 1),
@@ -1160,13 +1222,7 @@ class WaitingLedger:
                     max(1, run_attempt),
                 ),
             )
-            latest = self._conn.execute(
-                "SELECT state, head_sha FROM review_checks "
-                "WHERE cycle_id=? AND head_sha=? "
-                "ORDER BY CAST(check_run_id AS INTEGER) DESC, run_attempt DESC, updated_at DESC "
-                "LIMIT 1",
-                (cycle_id, head_sha),
-            ).fetchone()
+            latest = self._latest_review(cycle_id, head_sha)
             if latest is not None:
                 self._conn.execute(
                     "UPDATE cycles SET review_state=?, review_head=? "
@@ -1217,13 +1273,7 @@ class WaitingLedger:
                     "AND state='FAILED' LIMIT 1",
                     (cycle_id, head_sha),
                 ).fetchone()
-                latest_review = self._conn.execute(
-                    "SELECT state, head_sha FROM review_checks "
-                    "WHERE cycle_id=? AND head_sha=? "
-                    "ORDER BY CAST(check_run_id AS INTEGER) DESC, run_attempt DESC, updated_at DESC "
-                    "LIMIT 1",
-                    (cycle_id, head_sha),
-                ).fetchone()
+                latest_review = self._latest_review(cycle_id, head_sha)
                 if failed is not None or (
                     latest_review is not None
                     and (
@@ -1446,6 +1496,11 @@ class WaitingLedger:
                     # Revalidate inside the claim transaction: a newer
                     # execution may have superseded the triggering failure
                     # while admission/capacity probes were running.
+                    if failing_source == "REVIEW" and not self.current_review_failure(
+                        cycle_id, head_sha, failing_finding_id, failing_check_run_id, failing_run_attempt
+                    ):
+                        self._conn.rollback()
+                        return None
                     table = "review_checks" if failing_source == "REVIEW" else "ci_checks"
                     failure_row = self._conn.execute(
                         f"SELECT state, check_run_id, run_attempt FROM {table} "
@@ -1806,13 +1861,12 @@ class RecoveryCoordinator:
                         else CycleAction(cycle.cycle_id, "WAIT", "recovered", cycle=cycle),
                     )
                     return action
-                self.ledger.finalize_event(delivery, "DUPLICATE", "already-processed")
                 return CycleAction(cycle.cycle_id, "DUPLICATE", "delivery-id-already-seen", cycle=cycle)
             inserted = self.ledger.record_event(
                 event, cycle_id=cycle.cycle_id, state="RECEIVED"
             )
             if inserted == "DUPLICATE":
-                self.ledger.finalize_event(delivery, "DUPLICATE", "race")
+                # A concurrent writer owns the original, possibly still RECEIVED.
                 return CycleAction(cycle.cycle_id, "DUPLICATE", "delivery-id-already-seen", cycle=cycle)
             try:
                 action = self._apply_signals(cycle, event)
@@ -1929,22 +1983,26 @@ class RecoveryCoordinator:
         evidence = tuple(signal.evidence_sha256)
         if signal.kind in {"synchronize", "closed"}:
             if signal.kind == "synchronize":
-                if signal.head_sha == cycle.head_sha:
-                    return CycleAction(cycle.cycle_id, "NONE", "same-head", cycle=cycle)
                 if cycle.status in _TERM and cycle.status != "UNKNOWN":
                     return CycleAction(cycle.cycle_id, "STALE", "terminal", cycle=cycle)
                 if self.authoritative_head is not None:
                     authoritative = self.authoritative_head(cycle.repo, cycle.pr)
-                    if authoritative is not None and authoritative != signal.head_sha:
+                    if authoritative != signal.head_sha:
                         return CycleAction(
                             cycle.cycle_id,
                             "STALE",
                             "head-superseded-by-authoritative",
                             cycle=cycle,
                         )
-                if cycle.active_repair_id is not None:
-                    self.ledger.mark_repair_superseded(cycle.active_repair_id)
-                self.ledger.reset_for_head(cycle.cycle_id, signal.head_sha)
+                changed = self.ledger.synchronize_head(
+                    cycle, signal.head_sha, _as_int(event.get("event_at")),
+                    authoritative=self.authoritative_head is not None,
+                )
+                if signal.head_sha == cycle.head_sha:
+                    return CycleAction(cycle.cycle_id, "NONE", "same-head", cycle=cycle)
+                if not changed:
+                    return CycleAction(cycle.cycle_id, "STALE", "head-order-unproven",
+                                       cycle=self.ledger.get_cycle(cycle.cycle_id))
                 return CycleAction(cycle.cycle_id, "WAIT", "new-head", cycle=self.ledger.get_cycle(cycle.cycle_id))
             merged = bool(signal.detail == "merged")
             if merged:
@@ -2054,6 +2112,10 @@ class RecoveryCoordinator:
                     and fresh.review_state == "FAILED"
                     and fresh.active_repair_id is None
                     and fresh.status not in _TERM
+                    and self.ledger.current_review_failure(
+                        cycle.cycle_id, cycle.head_sha, signal.finding_id,
+                        signal.check_run_id, signal.run_attempt,
+                    )
                 ):
                     # Same crash window for review decisions: the result is
                     # durable, but the repair was never claimed.  Resume it.
@@ -2380,11 +2442,14 @@ class RecoveryCoordinator:
                         "acceptance-rejected-persisted",
                         cycle=self.ledger.get_cycle(cycle.cycle_id) or cycle,
                     )
+                fresh = self._commit_ready(cycle, "ACCEPTED", str(decision["acceptance_json"]))
+                if fresh.status != "READY" or not self._is_ready(fresh):
+                    return CycleAction(cycle.cycle_id, "NOOP", "ready-stale", cycle=fresh)
                 return CycleAction(
                     cycle.cycle_id,
                     "READY",
                     "persisted-acceptance-decision",
-                    cycle=cycle,
+                    cycle=fresh,
                 )
             ok, accepted, reason = self._acceptance(cycle)
             if not ok:

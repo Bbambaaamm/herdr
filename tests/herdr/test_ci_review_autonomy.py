@@ -2054,3 +2054,97 @@ def test_adapter_rejects_structured_review_of_old_commit() -> None:
     )
     assert event.accepted is False
     assert event.signals == ()
+
+
+def test_synchronize_fence_survives_restart_and_preserves_current_repair(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    current = "c" * 40
+    assert h.send("sync-c", "synchronize", current).action == "WAIT"
+    repair = h.send("failure-c", "ci_fail", current)
+    assert repair.action == "REPAIR"
+    h.ledger.close()
+    h = Harness(tmp_path)
+    for name, stamp in (("older", NOW - 1), ("ambiguous", NOW)):
+        event = event_record(name, "synchronize", NEXT)
+        event["event_at"] = stamp
+        assert h.coord.handle(event).action == "STALE"
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.head_sha == current
+    assert cycle.active_repair_id == repair.repair_id
+    h.coord.authoritative_head = lambda repo, pr: None
+    future = event_record("unavailable", "synchronize", NEXT)
+    future["event_at"] = NOW + 1
+    assert h.coord.handle(future).action == "STALE"
+    h.coord.authoritative_head = lambda repo, pr: NEXT
+    assert h.send("confirmed", "synchronize", NEXT).action == "WAIT"
+
+
+def test_coordinator_revalidates_and_restores_persisted_ready(tmp_path: Path) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "capacity")))
+    h.open()
+    h.send("ci1", "ci_pass", check_run_id="10")
+    assert h.send("approve", "review_pass", check_run_id="20").action == "READY"
+    assert h.send("ci2", "ci_fail", check_run_id="11").action == "WAIT"
+    restored = h.send("ci3", "ci_pass", check_run_id="12")
+    assert restored.action == "READY"
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.status == "READY"
+    assert len(h.ledger.handoffs("cycle-279")) == 1
+
+
+@pytest.mark.parametrize("older_kind,newer_kind,expected", [
+    ("review_pass", "review_fail", "FAILED"),
+    ("review_fail", "review_pass", "PASSED"),
+])
+def test_native_review_ids_fence_across_finding_keys(
+    tmp_path: Path, older_kind: str, newer_kind: str, expected: str
+) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "capacity")))
+    h.open()
+    h.send("ci1", "ci_pass", check_run_id="10")
+    assert h.send("initial", "review_pass", finding="review-10", check_run_id="10").action == "READY"
+    h.send("new", newer_kind, finding="review-200", check_run_id="200")
+    h.capacity.result = (True, "ok")
+    delayed = h.send("old", older_kind, finding="review-100", check_run_id="100")
+    assert delayed.action == "NOOP"
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.review_state == expected
+    assert cycle.status == ("READY" if expected == "PASSED" else "WAITING_REPAIR")
+    assert not h.dispatcher.submissions
+
+
+def test_review_claim_rechecks_newer_approval_with_distinct_key(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    for run, state in (("100", "FAILED"), ("200", "PASSED")):
+        assert h.ledger.record_review_check(
+            "cycle-279", head_sha=HEAD, finding_id="review-" + run, state=state, check_run_id=run,
+        )
+    assert h.ledger.claim_repair(
+        "cycle-279", fingerprint="fp", head_sha=HEAD, attempt=1, evidence_sha256="e",
+        failing_source="REVIEW", failing_finding_id="review-100", failing_check_run_id="100",
+    ) is None
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.repairs_used == 0
+
+
+def test_duplicate_insert_race_preserves_winning_received_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "capacity")))
+    h.open()
+    event = event_record("race", "ci_fail", HEAD, check_run_id="41")
+    with WaitingLedger(tmp_path / "ledger.sqlite") as winner:
+        def interleave(delivery_id: str) -> bool:
+            assert delivery_id == "race"
+            assert winner.record_event(event, cycle_id="cycle-279", state="RECEIVED") == "INSERTED"
+            return False
+
+        monkeypatch.setattr(h.ledger, "_event_seen", interleave)
+        assert h.coord.handle(event).action == "DUPLICATE"
+        assert [e["delivery_id"] for e in winner.iter_events(("RECEIVED",))] == ["race"]
+    h.coord.drain()
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.ci_state == "FAILED"
+    assert [e["delivery_id"] for e in h.ledger.iter_events(("PROCESSED",))] == ["race"]

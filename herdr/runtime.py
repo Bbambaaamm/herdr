@@ -480,7 +480,8 @@ class AdmissionRegistry:
         return fd
 
     @staticmethod
-    def _check_budget(admission, identity, spec, usage, child_tools, entries):
+    def _check_budget(admission, identity, spec, usage, child_tools, entries, *,
+                      independent_usage=False):
         registry_repo: dict[str, int] = {}
         registry_issue: dict[tuple[str, str], int] = {}
         for entry in entries:
@@ -490,18 +491,27 @@ class AdmissionRegistry:
             key = (repo, issue)
             registry_issue[key] = registry_issue.get(key, 0) + 1
 
+        # Legacy local observations may already include registry entries.
+        # A fleet observer reports only work outside this registry.
+        def combine(observed, held):
+            if not independent_usage:
+                return max(observed, held)
+            if type(observed) is not int or observed < 0:
+                raise HerdrRuntimeError("child_admission_denied", "invalid_fleet_load")
+            return observed + held
+
         combined = ResourceUsage(
-            active_agents=max(usage.active_agents, len(entries)),
+            active_agents=combine(usage.active_agents, len(entries)),
             agents_per_repo={
                 **usage.agents_per_repo,
-                identity.repo: max(
+                identity.repo: combine(
                     usage.agents_per_repo.get(identity.repo, 0),
                     registry_repo.get(identity.repo, 0),
                 ),
             },
             agents_per_issue={
                 **usage.agents_per_issue,
-                (identity.repo, identity.issue): max(
+                (identity.repo, identity.issue): combine(
                     usage.agents_per_issue.get((identity.repo, identity.issue), 0),
                     registry_issue.get((identity.repo, identity.issue), 0),
                 ),
@@ -531,49 +541,64 @@ class AdmissionRegistry:
             os.close(fd)
 
     def reserve_on_fleet(self, scheduler: DynamicChildScheduler, admission: AdmissionControl,
-                         lease: _Lease, request: PlacementRequest) -> dict:
-        """Select a permitted host and persist the hold in the existing registry.
+                         request: PlacementRequest) -> dict:
+        """Admit one ready task through the scheduler's normal dispatch path.
 
-        Called by the host on a freshly claimed child before any handoff.
-        No fallback to the local pane path. An uncertain write or delivery is
-        reconciled by the host against the same run and fence, never replayed.
+        Hold both locks until the resource row and claim are durable. A denial
+        leaves the node pending. A crash between writes retains the hold for
+        explicit reconciliation. Neither a row nor a claim alone permits work.
         """
         from .fleet_admission import FleetBlocked, validate_entry
-        if self.fleet is None:
-            raise FleetBlocked("fleet_authority_unavailable")
-        fd = self._lock_fd()
-        try:
-            entries = self._read()
-            rec = scheduler.record_for(lease.task_id)
-            def current():
-                return (rec.state is LifecycleState.RUNNING and rec.lease == lease
-                        and rec.agent_id == lease.agent_id and rec.run_token
-                        and rec.attempt_state == "accepted" and rec.parent_task_id
-                        and not rec.economic_delivery_attempted and not rec.pane_split_started
-                        and rec.execution_pane is None and not rec.cleanup_complete
-                        and scheduler.current_time() < lease.lease_until)
-            if not current():
-                raise FleetBlocked("stale_or_ineligible_child_claim")
-            _child_toolsets(rec.node.tools)
-            _validate_child_permissions(rec.node.permissions)
-            parent = scheduler.task_node(rec.parent_task_id)
-            identity = AgentIdentity(role=rec.node.role, repo=rec.repo, issue=rec.issue,
-                parent_role=parent.role, parent_tools=frozenset(parent.tools),
-                paper_only=rec.policy_profile in {"quantlab", "quantlab-paper"})
-            spec = TaskGraphSpec(*scheduler.graph_dimensions(), root_task=rec.parent_task_id)
-            attempt = dict(agent_id=lease.agent_id, repo=rec.repo, issue=rec.issue,
-                task_id=lease.task_id, fencing_token=lease.fencing_token,
-                lease_until=lease.lease_until, run_token=rec.run_token)
-            row, usage = self.fleet.bind(request, attempt, entries, scheduler.current_time)
-            validate_entry(row)
-            self._check_budget(admission, identity, spec, usage, rec.node.tools, entries)
-            if (not current() or rec.run_token != row["run_token"]
-                    or scheduler.current_time() - row["measured_at_epoch"] > self.fleet.max_age_seconds):
-                raise FleetBlocked("stale_before_reservation")
-            self._write([*entries, row])
-            return row
-        finally:
-            os.close(fd)
+        from .placement import PlacementRequest
+        if self.fleet is None or not isinstance(request, PlacementRequest):
+            raise FleetBlocked("fleet_authority_or_request_unavailable")
+        with scheduler._dispatch_lock:
+            fd = self._lock_fd()
+            try:
+                entries = self._read()
+                if any(e["task_id"] == request.task_id for e in entries):
+                    raise FleetBlocked("attempt_already_reserved")
+                row = None
+
+                def prepare(rec, lease, run_token):
+                    nonlocal row
+                    def pending():
+                        return (rec.state is LifecycleState.PENDING and rec.parent_task_id
+                                and rec.attempt_state == "dispatching" and rec.run_token is None
+                                and not rec.economic_delivery_attempted and not rec.pane_split_started
+                                and not rec.pre_delivery_agent_start_attempted
+                                and not rec.pre_delivery_pane_creation_attempted
+                                and rec.execution_pane is None and not rec.cleanup_complete
+                                and scheduler.current_time() < lease.lease_until)
+                    if not pending():
+                        raise FleetBlocked("stale_or_ineligible_child_claim")
+                    _child_toolsets(rec.node.tools)
+                    _validate_child_permissions(rec.node.permissions)
+                    parent = scheduler.task_node(rec.parent_task_id)
+                    identity = AgentIdentity(role=rec.node.role, repo=rec.repo, issue=rec.issue,
+                        parent_role=parent.role, parent_tools=frozenset(parent.tools),
+                        paper_only=rec.policy_profile in {"quantlab", "quantlab-paper"})
+                    spec = TaskGraphSpec(*scheduler.graph_dimensions(), root_task=rec.parent_task_id)
+                    attempt = dict(agent_id=lease.agent_id, repo=rec.repo, issue=rec.issue,
+                        task_id=lease.task_id, fencing_token=lease.fencing_token,
+                        lease_until=lease.lease_until, run_token=run_token)
+                    row, usage = self.fleet.bind(request, attempt, entries, scheduler.current_time)
+                    validate_entry(row)
+                    self._check_budget(admission, identity, spec, usage, rec.node.tools, entries,
+                                       independent_usage=True)
+                    age = scheduler.current_time() - row["measured_at_epoch"]
+                    if not pending() or not 0 <= age <= self.fleet.max_age_seconds:
+                        raise FleetBlocked("stale_before_reservation")
+                    self._write([*entries, row])
+
+                claims = scheduler._dispatch_locked(None, {request.task_id}, False, before_claim=prepare)
+                if not claims or row is None:
+                    raise FleetBlocked("task_not_dispatchable")
+                if scheduler.current_time() >= row["lease_until"]:
+                    raise FleetBlocked("expired_after_claim_reconcile")
+                return row
+            finally:
+                os.close(fd)
 
     def release_on_fleet(self, reservation_id: str, receipt: object, *,
                          scheduler: DynamicChildScheduler) -> None:

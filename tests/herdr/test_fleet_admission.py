@@ -41,7 +41,8 @@ class Host:
     def __init__(self):
         self.inputs = (sample("staging", 80 * GIB), sample("worker01"), sample("worker02"))
 
-    def observe(self):
+    def observe(self, holds):
+        self.last_holds = holds
         self.probes += 1
         return self.inputs
 
@@ -60,13 +61,12 @@ def ctx(tmp_path):
     _submit(sched, [_node("root", permissions=()),
                     _node("a", parent_id="root", permissions=()),
                     _node("b", parent_id="root", permissions=())])
-    leases = {l.task_id: l for l in sched.dispatch(task_ids={"a", "b"})}
     registry = AdmissionRegistry(tmp_path / "registry.json", FleetAdmission(POLICY, host, 60))
     admission = AdmissionControl(audit_log=AuditLog(tmp_path / "admission.jsonl"),
                                  consumer_policy_hook=allow_all_consumer_policy)
 
     def reserve(task="a", kind="test", **kwargs):
-        return registry.reserve_on_fleet(sched, admission, leases[task],
+        return registry.reserve_on_fleet(sched, admission,
                                          _request(task_id=task, task_kind=kind, **kwargs))
     return host, registry, reserve, clock, sched
 
@@ -136,7 +136,7 @@ def test_lease_drift_and_host_denial_do_not_create_holds(ctx):
         reserve()
     host.allowed = True
     clock[0] += 2000
-    with pytest.raises(FleetBlocked, match="stale_or_ineligible"):
+    with pytest.raises(FleetBlocked, match="fleet_unavailable"):
         reserve()
     assert not registry.path.exists()
 
@@ -146,7 +146,7 @@ def test_target_identity_drift_fails_before_commit(ctx):
     first = sample("worker01")
     second = replace(first, inventory=replace(first.inventory, machine_id="new-machine"))
     values = iter([(first,), (second,)])
-    host.observe = lambda: next(values)
+    host.observe = lambda holds: next(values)
     with pytest.raises(FleetBlocked, match="placement_changed"):
         reserve()
     assert not registry.path.exists()
@@ -169,3 +169,69 @@ def test_budget_check_survives_placement(ctx):
     with pytest.raises(HerdrRuntimeError, match="child_admission_denied"):
         reserve()
     assert not registry.path.exists()
+
+
+def test_denial_leaves_other_lane_usable_and_pending_survives_restart(ctx, tmp_path):
+    host, registry, reserve, clock, sched = ctx
+    sched.budget.max_global_concurrency = 1
+    host.inputs = (sample("worker01", 1), sample("worker02"))
+    with pytest.raises(FleetBlocked, match="insufficient_disk"):
+        reserve()
+    assert sched.record_for("a").run_token is None
+    assert not any(e["event"] == "claim" for e in sched.audit_log.replay())
+    row = reserve("b", "inactive_archive")
+    assert row["host_id"] == "worker02"
+    restored = _scheduler_with_budget(tmp_path, max_global=1, clock=lambda: clock[0])
+    restored.replay()
+    assert restored.record_for("a").run_token is None
+    assert {node.id for node in restored.ready()} >= {"a"}
+    assert restored.record_for("b").run_token == row["run_token"]
+    with pytest.raises(FleetBlocked, match="task_not_dispatchable"):
+        reserve()
+
+
+def test_failed_task_releases_only_with_exact_exit(ctx):
+    host, registry, reserve, clock, sched = ctx
+    row = reserve()
+    sched.fail("a")
+    assert sched.record_for("a").lease is None
+    with pytest.raises(FleetBlocked, match="unproven"):
+        registry.release_on_fleet(row["reservation_id"], None, scheduler=sched)
+    receipt = ("verified", row["run_token"], row["fencing_token"])
+    registry.release_on_fleet(row["reservation_id"], receipt, scheduler=sched)
+    assert not registry.capacity_snapshot()["entries"]
+
+
+@pytest.mark.parametrize("load", [
+    {"active_agents": 3}, {"agents_per_repo": {"QuantLab": 3}},
+    {"agents_per_issue": {("QuantLab", "230"): 2}}, {"active_agents": -1},
+    {"active_agents": True},
+])
+def test_external_load_adds_to_existing_holds(ctx, load):
+    host, registry, reserve, clock, sched = ctx
+    first = reserve()
+    store = sample("worker02")
+    host.inputs = (replace(store, usage=replace(store.usage, **load)),)
+    with pytest.raises(HerdrRuntimeError, match="child_admission_denied"):
+        reserve("b", "inactive_archive")
+    assert host.last_holds == (first,)
+    assert registry._read() == [first]
+    assert sched.record_for("b").run_token is None
+
+
+def test_uncertain_write_keeps_hold_and_cannot_reissue(ctx, monkeypatch):
+    host, registry, reserve, clock, sched = ctx
+    write = registry._write
+
+    def interrupted(entries):
+        write(entries)
+        raise OSError("lost acknowledgement")
+
+    monkeypatch.setattr(registry, "_write", interrupted)
+    with pytest.raises(OSError, match="lost acknowledgement"):
+        reserve()
+    assert len(registry._read()) == 1
+    assert sched.record_for("a").run_token is None
+    with pytest.raises(FleetBlocked, match="already_reserved"):
+        reserve()
+    assert len(registry._read()) == 1
