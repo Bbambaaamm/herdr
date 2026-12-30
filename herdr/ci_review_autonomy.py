@@ -1255,8 +1255,10 @@ class WaitingLedger:
         decision: str,
         acceptance_json: str,
         handoff_id: str,
+        *,
+        rejection_reason: str = "acceptance-rejected-persisted",
     ) -> Cycle:
-        """Persist a READY decision, status and handoff in one transaction."""
+        """Persist an exact-head acceptance or rejection and its status atomically."""
         now = self._clock()
         with self._lock, self._conn:
             # Acquire the write lock before revalidating so a newer CI/review
@@ -1271,6 +1273,9 @@ class WaitingLedger:
                 ).fetchone()
                 if current is None:
                     self._conn.rollback()
+                    moved = self.get_cycle(cycle_id)
+                    if moved is not None:
+                        return moved
                     raise RuntimeError(f"cycle {cycle_id} vanished during ready commit")
                 if (
                     current["active_repair_id"] not in (None, "")
@@ -1307,6 +1312,25 @@ class WaitingLedger:
                     "SELECT * FROM ready_decisions WHERE cycle_id=?",
                     (cycle_id,),
                 ).fetchone()
+                if decision != "ACCEPTED" or (existing and existing["decision"] != "ACCEPTED"):
+                    # An acceptance callback can finish after a push or a close.
+                    # Use the same fences as for a successful decision, and never
+                    # generate a READY handoff for a persisted refusal.
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO ready_decisions "
+                        "(cycle_id, head_sha, decision, acceptance_json, handoff_id, created_at) "
+                        "VALUES (?,?,'REJECTED',?,'',?)",
+                        (cycle_id, head_sha, acceptance_json, now),
+                    )
+                    self._conn.execute(
+                        "UPDATE cycles SET status='BLOCKED', last_error=?, updated_at=? "
+                        "WHERE cycle_id=? AND head_sha=?",
+                        (rejection_reason[:500], now, cycle_id, head_sha),
+                    )
+                    refused = self.get_cycle(cycle_id)
+                    if refused is None:
+                        raise RuntimeError(f"cycle {cycle_id} vanished during rejection")
+                    return refused
                 if existing is not None:
                     if str(existing["head_sha"]) != head_sha:
                         self._conn.rollback()
@@ -1439,18 +1463,78 @@ class WaitingLedger:
             )
 
     def block_deferred(self, cycle: Cycle, signal: _Signal, source: str, reason: str) -> bool:
-        """A slow probe must not block a different attempt, HEAD or terminal cycle."""
+        return self.block_unclaimed(cycle, signal, source, reason, deferred=True)
+
+    def block_unclaimed(self, cycle: Cycle, signal: _Signal, source: str, reason: str,
+                        *, deferred: bool) -> bool:
+        """Fence a denial from either the initial probes or a resumed failure."""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            if self.deferred_failure(cycle) != (signal, source):
+            if cycle.status in _TERM or cycle.active_repair_id is not None:
                 return False
+            if deferred and (cycle.status != "WAITING_REPAIR"
+                             or self.deferred_failure(cycle) != (signal, source)):
+                return False
+            if source == "REVIEW" and not self.current_review_failure(
+                cycle.cycle_id, cycle.head_sha, signal.finding_id, signal.check_run_id, signal.run_attempt
+            ):
+                return False
+            table = "review_checks" if source == "REVIEW" else "ci_checks"
             result = self._conn.execute(
                 "UPDATE cycles SET status='BLOCKED', last_error=?, updated_at=? "
-                "WHERE cycle_id=? AND head_sha=? AND status='WAITING_REPAIR' "
-                "AND active_repair_id IS NULL AND repairs_used=?",
-                (reason[:500], self._clock(), cycle.cycle_id, cycle.head_sha, cycle.repairs_used),
+                "WHERE cycle_id=? AND head_sha=? AND status=? AND active_repair_id IS NULL "
+                "AND repairs_used=? AND EXISTS ("
+                f"SELECT 1 FROM {table} WHERE cycle_id=cycles.cycle_id AND head_sha=cycles.head_sha "
+                "AND state='FAILED' AND finding_id=? AND check_run_id=? AND run_attempt=? "
+                "AND deferred_signal=? AND evidence_sha256=?)",
+                (reason[:500], self._clock(), cycle.cycle_id, cycle.head_sha, cycle.status,
+                 cycle.repairs_used, signal.finding_id, signal.check_run_id, signal.run_attempt,
+                 _json(asdict(signal)) if deferred else "", "".join(signal.evidence_sha256)),
             )
             return result.rowcount == 1
+
+    def commit_closure(self, cycle: Cycle, head_sha: str, *, merged: bool) -> CycleAction:
+        """Check the current evidence and close the same cycle under one write lock."""
+        key = cycle.cycle_id
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self.get_cycle(key)
+            if current is None or current.head_sha != cycle.head_sha:
+                return CycleAction(key, "STALE", "head-moved", cycle=current)
+            if current.status in _TERM:
+                if merged and current.status in {"BLOCKED", "UNKNOWN", "HUMAN_GATE"}:
+                    return CycleAction(key, "BLOCKED", current.last_error or "merged-while-blocked",
+                                       cycle=current)
+                return CycleAction(key, "NOOP", "terminal", cycle=current)
+            # A peer may have made this same attempt ready or deferred it
+            # while the close event was being read. Consume that event against
+            # current evidence, without carrying it across a repair boundary.
+            if (current.repairs_used != cycle.repairs_used
+                    or current.active_repair_id != cycle.active_repair_id):
+                return CycleAction(key, "STALE", "closure-state-changed", cycle=current)
+            if current.head_sha != head_sha:
+                return CycleAction(key, "BLOCKED", "closed-head-mismatch", cycle=current)
+
+            status, reason = "CLOSED", "closed"
+            if merged:
+                decision = self.get_ready_decision(key, head_sha)
+                review = self._latest_review(key, head_sha)
+                checks = [row for row in current.ci_checks if row["head_sha"] == head_sha]
+                if decision is not None and decision["decision"] != "ACCEPTED":
+                    status, reason = "BLOCKED", "acceptance-rejected-persisted"
+                elif (current.status != "READY" or current.active_repair_id is not None
+                      or current.ci_head != head_sha or current.review_head != head_sha
+                      or current.ci_state != "PASSED" or current.review_state != "PASSED"
+                      or decision is None or review is None or review["state"] != "PASSED"
+                      or not checks or any(row["state"] != "PASSED" for row in checks)):
+                    status, reason = "BLOCKED", "merged-without-exact-head-readiness"
+                else:
+                    status, reason = "COMPLETE", "merged-ready"
+            self._conn.execute(
+                "UPDATE cycles SET status=?, last_error=?, updated_at=? WHERE cycle_id=? AND head_sha=?",
+                (status, reason, self._clock(), key, head_sha),
+            )
+            return CycleAction(key, status, reason, cycle=self.get_cycle(key))
 
     def mark_handoff(
         self, cycle_id: str, kind: str, head_sha: str, payload: Mapping[str, object]
@@ -2150,77 +2234,17 @@ class RecoveryCoordinator:
                     return CycleAction(cycle.cycle_id, "STALE", "head-order-unproven",
                                        cycle=self.ledger.get_cycle(cycle.cycle_id))
                 return CycleAction(cycle.cycle_id, "WAIT", "new-head", cycle=self.ledger.get_cycle(cycle.cycle_id))
-            merged = bool(signal.detail == "merged")
-            if merged:
-                if signal.head_sha != cycle.head_sha:
-                    self.ledger.mark_blocked(cycle.cycle_id, "closed-head-mismatch")
-                    return CycleAction(
-                        cycle.cycle_id,
-                        "BLOCKED",
-                        "closed-head-mismatch",
-                        cycle=cycle,
-                    )
-                if cycle.status in ("BLOCKED", "UNKNOWN"):
-                    return CycleAction(
-                        cycle.cycle_id,
-                        "BLOCKED",
-                        cycle.last_error or "merged-while-blocked",
-                        cycle=cycle,
-                    )
-                if cycle.status in ("COMPLETE", "CLOSED"):
-                    return CycleAction(cycle.cycle_id, "NOOP", "terminal", cycle=cycle)
-                if cycle.status != "READY":
-                    action = self._evaluate(cycle)
-                    if action.action != "READY":
-                        self.ledger.mark_blocked(
-                            cycle.cycle_id, "merged-without-exact-head-readiness"
-                        )
-                        return CycleAction(
-                            cycle.cycle_id,
-                            "BLOCKED",
-                            "merged-without-exact-head-readiness",
-                            cycle=self.ledger.get_cycle(cycle.cycle_id) or cycle,
-                        )
-                    cycle = action.cycle or cycle
-                decision = self.ledger.get_ready_decision(cycle.cycle_id, cycle.head_sha)
-                if decision is None:
-                    self.ledger.mark_blocked(cycle.cycle_id, "merged-without-exact-head-readiness")
-                    return CycleAction(
-                        cycle.cycle_id,
-                        "BLOCKED",
-                        "merged-without-exact-head-readiness",
-                        cycle=cycle,
-                    )
-                if str(decision["decision"]) != "ACCEPTED":
-                    self.ledger.mark_blocked(cycle.cycle_id, "acceptance-rejected-persisted")
-                    return CycleAction(
-                        cycle.cycle_id,
-                        "BLOCKED",
-                        "acceptance-rejected-persisted",
-                        cycle=cycle,
-                    )
-                if str(decision["head_sha"]) != cycle.head_sha:
-                    self.ledger.mark_blocked(cycle.cycle_id, "closed-head-mismatch")
-                    return CycleAction(cycle.cycle_id, "BLOCKED", "closed-head-mismatch", cycle=cycle)
-                fresh = self.ledger.set_status(cycle.cycle_id, "COMPLETE", reason="merged-ready")
-                return CycleAction(
-                    cycle.cycle_id,
-                    "COMPLETE",
-                    "merged-ready",
-                    cycle=fresh,
-                )
-            if merged:
-                self.ledger.mark_blocked(
-                    cycle.cycle_id, "merged-without-exact-head-readiness"
-                )
-                return CycleAction(
-                    cycle.cycle_id,
-                    "BLOCKED",
-                    "merged-without-exact-head-readiness",
-                    cycle=cycle,
-                )
-            self.ledger.set_status(cycle.cycle_id, "CLOSED", reason="closed")
-            return CycleAction(cycle.cycle_id, "CLOSED", "closed", cycle=cycle)
+            merged = signal.detail == "merged"
+            if (merged and signal.head_sha == cycle.head_sha
+                    and cycle.status not in _TERM and cycle.status != "READY"):
+                # Probe acceptance outside the write transaction. The final
+                # transition still revalidates the exact snapshot and evidence.
+                action = self._evaluate(cycle)
+                if action.action == "READY" and action.cycle is not None:
+                    if action.cycle.head_sha != cycle.head_sha:
+                        return CycleAction(cycle.cycle_id, "STALE", "head-moved", cycle=action.cycle)
+                    cycle = action.cycle
+            return self.ledger.commit_closure(cycle, signal.head_sha, merged=merged)
 
         if signal.kind == "ci_fail":
             if signal.head_sha != cycle.head_sha:
@@ -2349,12 +2373,10 @@ class RecoveryCoordinator:
             return CycleAction(cycle.cycle_id, "WAIT", reason, cycle=cycle)
 
         def blocked(reason: str) -> CycleAction:
-            if deferred:
-                if not self.ledger.block_deferred(cycle, signal, source, reason):
-                    return CycleAction(cycle.cycle_id, "STALE", "deferred-state-changed",
-                                       cycle=self.ledger.get_cycle(cycle.cycle_id))
-            else:
-                self.ledger.mark_blocked(cycle.cycle_id, reason)
+            if not self.ledger.block_unclaimed(cycle, signal, source, reason, deferred=deferred):
+                return CycleAction(cycle.cycle_id, "STALE",
+                                   "deferred-state-changed" if deferred else "failure-state-changed",
+                                   cycle=self.ledger.get_cycle(cycle.cycle_id))
             return CycleAction(cycle.cycle_id, "BLOCKED", reason, cycle=cycle)
 
         if cycle.status in _TERM and cycle.status != "UNKNOWN":
@@ -2634,18 +2656,20 @@ class RecoveryCoordinator:
         if cycle.active_repair_id is not None:
             return CycleAction(cycle.cycle_id, "REPAIRING", "active-repair", cycle=cycle)
         if cycle.ci_state == "PASSED" and cycle.review_state == "PASSED" and cycle.ci_head == cycle.review_head == cycle.head_sha:
+            def reject(reason: str, evidence: str) -> CycleAction:
+                current = self.ledger.commit_ready(
+                    cycle.cycle_id, cycle.head_sha, "REJECTED", evidence, "", rejection_reason=reason,
+                )
+                if current.head_sha != cycle.head_sha or current.status != "BLOCKED":
+                    return CycleAction(cycle.cycle_id, "STALE", "ready-stale", cycle=current)
+                return CycleAction(cycle.cycle_id, "BLOCKED", current.last_error, cycle=current)
+
             decision = self.ledger.get_ready_decision(cycle.cycle_id, cycle.head_sha)
             if decision is not None:
                 if str(decision["decision"]) != "ACCEPTED":
-                    self.ledger.mark_blocked(cycle.cycle_id, "acceptance-rejected-persisted")
-                    return CycleAction(
-                        cycle.cycle_id,
-                        "BLOCKED",
-                        "acceptance-rejected-persisted",
-                        cycle=self.ledger.get_cycle(cycle.cycle_id) or cycle,
-                    )
+                    return reject("acceptance-rejected-persisted", str(decision["acceptance_json"]))
                 fresh = self._commit_ready(cycle, "ACCEPTED", str(decision["acceptance_json"]))
-                if fresh.status != "READY" or not self._is_ready(fresh):
+                if fresh.head_sha != cycle.head_sha or fresh.status != "READY" or not self._is_ready(fresh):
                     return CycleAction(cycle.cycle_id, "NOOP", "ready-stale", cycle=fresh)
                 return CycleAction(
                     cycle.cycle_id,
@@ -2657,25 +2681,12 @@ class RecoveryCoordinator:
             if not ok:
                 payload = self._ready_payload(cycle)
                 payload.update(reason={"reason": reason})
-                self.ledger.record_ready_decision(
-                    cycle.cycle_id,
-                    cycle.head_sha,
-                    "REJECTED",
-                    json.dumps(payload, sort_keys=True, separators=(",", ":")),
-                    "",
-                )
-                self.ledger.mark_blocked(cycle.cycle_id, reason)
-                return CycleAction(
-                    cycle.cycle_id,
-                    "BLOCKED",
-                    reason,
-                    cycle=self.ledger.get_cycle(cycle.cycle_id) or cycle,
-                )
+                return reject(reason, json.dumps(payload, sort_keys=True, separators=(",", ":")))
             payload = self._ready_payload(cycle)
             payload.update(accepted or {})
             acceptance_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
             fresh = self._commit_ready(cycle, "ACCEPTED", acceptance_json)
-            if fresh.status != "READY":
+            if fresh.head_sha != cycle.head_sha or fresh.status != "READY" or not self._is_ready(fresh):
                 return CycleAction(
                     cycle.cycle_id, "NOOP", "ready-stale", cycle=fresh
                 )

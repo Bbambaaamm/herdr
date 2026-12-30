@@ -917,6 +917,38 @@ def test_slow_deferred_denial_cannot_block_newer_state(tmp_path: Path, monkeypat
     assert not h.dispatcher.submissions
 
 
+@pytest.mark.parametrize("kind", ["ci_fail", "review_fail"])
+@pytest.mark.parametrize("outcome", ["WAITING_CI", "CLOSED", "REPAIRING", "superseded"])
+def test_first_denial_cannot_block_newer_state(tmp_path: Path, monkeypatch, kind, outcome) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    with WaitingLedger(tmp_path / "ledger.sqlite") as peer:
+        def deny_after_transition(*args):
+            if outcome == "WAITING_CI":
+                peer.reset_for_head("cycle-279", NEXT)
+            elif outcome == "CLOSED":
+                peer.set_status("cycle-279", "CLOSED", reason="closed")
+            elif outcome == "REPAIRING":
+                assert peer.claim_repair("cycle-279", fingerprint="peer", head_sha=HEAD,
+                                         attempt=1, evidence_sha256="e")
+            else:
+                update = peer.record_ci_check if kind == "ci_fail" else peer.record_review_check
+                assert update("cycle-279", head_sha=HEAD, finding_id="finding-1",
+                              state="PASSED", check_run_id="124", observed_at=NOW)
+            return False, "late-budget-denial"
+
+        monkeypatch.setattr(h.budget, "check", deny_after_transition)
+        assert h.send("first", kind, check_run_id="123").action == "STALE"
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.head_sha == (NEXT if outcome == "WAITING_CI" else HEAD)
+    if outcome == "superseded":
+        assert cycle.status != "BLOCKED"
+        assert (cycle.ci_state if kind == "ci_fail" else cycle.review_state) == "PASSED"
+    else:
+        assert cycle.status == outcome
+    assert not h.dispatcher.submissions
+
+
 def test_capacity_unavailable_waits_then_recovers(tmp_path: Path) -> None:
     capacity = CapacityProbe((False, "no-capacity"))
     harness = Harness(tmp_path, capacity=capacity)
@@ -1721,6 +1753,96 @@ def test_merged_closure_for_different_head_does_not_complete(tmp_path: Path) -> 
     assert cycle is not None and cycle.status != "COMPLETE"
 
 
+@pytest.mark.parametrize("source", ["ci", "review"])
+def test_merged_closure_rechecks_latest_result_after_ready(tmp_path: Path, source) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    h.send("ci1", "ci_pass", check_run_id="100")
+    assert h.send("rv1", "review_pass", check_run_id="100").action == "READY"
+    with WaitingLedger(tmp_path / "ledger.sqlite") as peer:
+        # Simulate interruption after persisting a failure, before claiming its repair.
+        record = peer.record_ci_check if source == "ci" else peer.record_review_check
+        assert record("cycle-279", head_sha=HEAD, finding_id="finding-1",
+                      state="FAILED", check_run_id="200", observed_at=NOW)
+    action = h.coord.handle(event_record("merge", "closed", HEAD, detail="merged"))
+    assert action.action == "BLOCKED"
+    current = h.ledger.get_cycle("cycle-279")
+    assert current and current.status == "BLOCKED"
+
+
+@pytest.mark.parametrize("outcome", ["WAITING_CI", "CLOSED", "REPAIRING"])
+def test_merge_delivery_cannot_complete_another_state(tmp_path: Path, monkeypatch, outcome) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    h.send("ci1", "ci_pass")
+    assert h.send("rv1", "review_pass").action == "READY"
+    original = h.ledger.get_cycle_for_pr
+    with WaitingLedger(tmp_path / "ledger.sqlite") as peer:
+        def read_before_transition(*args):
+            snapshot = original(*args)
+            if outcome == "WAITING_CI":
+                peer.reset_for_head("cycle-279", NEXT)
+            elif outcome == "CLOSED":
+                peer.set_status("cycle-279", "CLOSED", reason="closed")
+            else:
+                assert peer.claim_repair("cycle-279", fingerprint="peer", head_sha=HEAD,
+                                         attempt=1, evidence_sha256="e")
+            return snapshot
+
+        monkeypatch.setattr(h.ledger, "get_cycle_for_pr", read_before_transition)
+        action = h.coord.handle(event_record("merge", "closed", HEAD, detail="merged"))
+        assert action.action in {"STALE", "NOOP"}
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.status == outcome
+    assert cycle.head_sha == (NEXT if outcome == "WAITING_CI" else HEAD)
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_acceptance_during_merge_cannot_modify_new_head(tmp_path: Path, accepted) -> None:
+    class MoveHead:
+        def on_ready(self, cycle):
+            with WaitingLedger(tmp_path / "ledger.sqlite") as peer:
+                peer.reset_for_head(cycle.cycle_id, NEXT)
+            return {"ready": accepted}
+
+    h = Harness(tmp_path, acceptance=MoveHead())
+    h.open()
+    h.send("ci1", "ci_pass")
+    # The prior process stopped after recording review, before the decision.
+    assert h.ledger.record_review_check("cycle-279", head_sha=HEAD, finding_id="review",
+                                        state="PASSED", check_run_id="100")
+    action = h.coord.handle(event_record("merge", "closed", HEAD, detail="merged"))
+    assert action.action == "STALE"
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.status == "WAITING_CI" and cycle.head_sha == NEXT
+    assert h.ledger.get_ready_decision("cycle-279", HEAD) is None
+    assert h.ledger.get_ready_decision("cycle-279", NEXT) is None
+    assert not h.ledger.handoffs("cycle-279")
+
+
+def test_merge_evidence_read_and_completion_share_a_write_lock(tmp_path: Path, monkeypatch) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    h.send("ci1", "ci_pass")
+    assert h.send("rv1", "review_pass").action == "READY"
+    original = h.ledger.get_ready_decision
+    with WaitingLedger(tmp_path / "ledger.sqlite") as peer:
+        peer._conn.execute("PRAGMA busy_timeout=0")
+        observed = []
+
+        def inspect(*args):
+            decision = original(*args)
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                peer.reset_for_head("cycle-279", NEXT)
+            observed.append(True)
+            return decision
+
+        monkeypatch.setattr(h.ledger, "get_ready_decision", inspect)
+        action = h.coord.handle(event_record("merge", "closed", HEAD, detail="merged"))
+        assert observed and action.action == "COMPLETE"
+        assert action.cycle and action.cycle.status == "COMPLETE" and action.cycle.head_sha == HEAD
+
+
 def test_trusted_review_comment_with_receipt_repairs(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     harness.open()
@@ -2490,3 +2612,38 @@ def test_duplicate_insert_race_preserves_winning_received_event(
     cycle = h.ledger.get_cycle("cycle-279")
     assert cycle is not None and cycle.ci_state == "FAILED"
     assert [e["delivery_id"] for e in h.ledger.iter_events(("PROCESSED",))] == ["race"]
+
+
+@pytest.mark.parametrize("merged,ready,expected", [
+    (False, True, "CLOSED"), (True, True, "COMPLETE"),
+    (False, False, "CLOSED"), (True, False, "BLOCKED"),
+])
+def test_close_delivery_survives_same_attempt_transition(
+    tmp_path: Path, monkeypatch, merged: bool, ready: bool, expected: str
+) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    h.send("ci1", "ci_pass", check_run_id="100")
+    original = h.ledger.get_cycle_for_pr
+    other = Harness(tmp_path, capacity=CapacityProbe((False, "busy")))
+
+    def interleave(*args):
+        snapshot = original(*args)
+        monkeypatch.setattr(h.ledger, "get_cycle_for_pr", original)
+        peer_action = other.send("review", "review_pass" if ready else "review_fail",
+                                 check_run_id="200")
+        assert peer_action.action == ("READY" if ready else "WAIT")
+        return snapshot
+
+    monkeypatch.setattr(h.ledger, "get_cycle_for_pr", interleave)
+    event = event_record("close", "closed", HEAD, detail="merged" if merged else "closed")
+    try:
+        assert h.coord.handle(event).action == expected
+        assert h.coord.handle(event).action == "DUPLICATE"
+        h.coord.authoritative_head = lambda repo, pr: HEAD
+        assert not h.coord.drain()
+        cycle = h.ledger.get_cycle("cycle-279")
+        assert cycle and cycle.status == expected and cycle.repairs_used == 0
+        assert not h.dispatcher.submissions
+    finally:
+        other.ledger.close()
