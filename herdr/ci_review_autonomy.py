@@ -718,7 +718,10 @@ class WaitingLedger:
             raise ValueError("invalid head sha")
         if not binding.workspace:
             raise ValueError("empty workspace")
+        if type(binding.created_at) is not int or not 0 <= binding.created_at <= 253402300799:
+            raise ValueError("invalid binding timestamp")
         now = self._clock()
+        bound_at = binding.created_at or now
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
@@ -734,7 +737,9 @@ class WaitingLedger:
                 # terminal COMPLETE/CLOSED/BLOCKED cycle keeps its evidence.
                 if cycle.status in _TERM:
                     return cycle
-                self._reset_locked(cycle, binding.head_sha, now)
+                if bound_at <= (row["head_event_at"] or row["created_at"]):
+                    return cycle
+                self._reset_locked(cycle, binding.head_sha, now, bound_at=bound_at)
                 row = self._conn.execute(
                     "SELECT * FROM cycles WHERE cycle_id=?", (cycle.cycle_id,)
                 ).fetchone()
@@ -747,8 +752,8 @@ class WaitingLedger:
                     ci_head, review_head, ci_state, review_state, active_repair_id,
                     repairs_used, repeat_count, max_repairs, budget_remaining, fence,
                     parent_role, parent_tools, parent_permissions, last_event_id,
-                    last_error, created_at, updated_at, closed_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    last_error, created_at, updated_at, closed_at, head_event_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     cycle_id,
@@ -776,6 +781,7 @@ class WaitingLedger:
                     now,
                     now,
                     None,
+                    bound_at,
                 ),
             )
             self._conn.executemany(
@@ -870,7 +876,8 @@ class WaitingLedger:
             ready_handoff_id=ready_handoff_id,
         )
 
-    def _reset_locked(self, cycle: Cycle, new_head: str, now: int) -> None:
+    def _reset_locked(self, cycle: Cycle, new_head: str, now: int, *,
+                      bound_at: int | None = None) -> None:
         if cycle.active_repair is not None and cycle.active_repair.status in {"SUBMITTED", "RUNNING"}:
             self._conn.execute(
                 "UPDATE repairs SET status='SUPERSEDED', updated_at=? WHERE repair_id=?",
@@ -879,9 +886,10 @@ class WaitingLedger:
         self._conn.execute(
             "UPDATE cycles SET head_sha=?, status='WAITING_CI', ci_head=NULL, "
             "review_head=NULL, ci_state='PENDING', review_state='PENDING', "
-            "active_repair_id=NULL, last_error='', repeat_count=0, updated_at=? "
+            "active_repair_id=NULL, last_error='', repeat_count=0, updated_at=?, "
+            "head_event_at=MAX(head_event_at,?) "
             "WHERE cycle_id=?",
-            (new_head, now, cycle.cycle_id),
+            (new_head, now, now if bound_at is None else bound_at, cycle.cycle_id),
         )
         self._conn.execute(
             "UPDATE waits SET state='STALE', updated_at=? WHERE cycle_id=? AND head_sha<>?",
@@ -933,15 +941,16 @@ class WaitingLedger:
             ).fetchone()
             if (row is None or row["status"] in _TERM or row["head_sha"] != cycle.head_sha
                     or not _HEX40.fullmatch(new_head)
-                    or (not authoritative and event_at <= row["head_event_at"])):
+                    or (not authoritative and event_at <= (row["head_event_at"] or row["created_at"]))):
                 return False
             if new_head != cycle.head_sha:
                 # Supersede an active repair only in this same transaction.
-                self._reset_locked(self._cycle_from_row(row), new_head, self._clock())
-            self._conn.execute(
-                "UPDATE cycles SET head_event_at=MAX(head_event_at,?) WHERE cycle_id=?",
-                (event_at, cycle.cycle_id),
-            )
+                self._reset_locked(self._cycle_from_row(row), new_head, self._clock(), bound_at=event_at)
+            else:
+                self._conn.execute(
+                    "UPDATE cycles SET head_event_at=MAX(head_event_at,?) WHERE cycle_id=?",
+                    (event_at, cycle.cycle_id),
+                )
             return True
 
     def _event_seen(self, delivery_id: str) -> bool:

@@ -354,17 +354,18 @@ def _check_run_signal(
     kind: str,
     detail: str,
     source: str,
-    suite_app: str,
+    suite: Mapping[str, Any],
 ) -> NormalizedSignal | None:
     """Build a per-check signal with a stable check definition identity."""
     run_id = str(run.get("id") or "")
     name = run.get("name")
     if not run_id or type(name) is not str or not name:
         return None
-    definition = _stable_definition(
-        repo, "check", name,
-        suite_app or _app_identity(run.get("app")) or None,
-    )
+    app = _app_identity(suite.get("app")) or _app_identity(run.get("app")) or None
+    workflow, suite_name = _suite_scope(suite)
+    # Keep the old key when no workflow or suite label is available.
+    scope = (workflow, suite_name) if workflow or suite_name else ()
+    definition = _stable_definition(repo, "check", name, app, *scope)
     evidence = _evidence("check_run", run_id, head, run.get("conclusion"), definition, name)
     return NormalizedSignal(
         kind=kind, pr=pr, head_sha=head, finding_id=definition,
@@ -374,17 +375,16 @@ def _check_run_signal(
     )
 
 
-def _suite_definition(repo: str, suite: Mapping[str, Any]) -> str:
-    """Stable suite identity independent of the execution (suite) ID."""
+def _suite_scope(suite: Mapping[str, Any]) -> tuple[str, str]:
     workflow = suite.get("workflow")
     if isinstance(workflow, Mapping):
-        workflow_name = str(workflow.get("name") or workflow.get("path") or "")
-    else:
-        workflow_name = str(workflow or "")
-    app_identity = _app_identity(suite.get("app"))
-    return _stable_definition(
-        repo, "check-suite", app_identity, workflow_name, suite.get("name") or ""
-    )
+        workflow = workflow.get("id") or workflow.get("path") or workflow.get("name")
+    return str(suite.get("workflow_id") or workflow or ""), str(suite.get("name") or "")
+
+
+def _suite_definition(repo: str, suite: Mapping[str, Any]) -> str:
+    """Stable suite identity independent of the execution (suite) ID."""
+    return _stable_definition(repo, "check-suite", _app_identity(suite.get("app")), *_suite_scope(suite))
 
 
 def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: int,
@@ -424,7 +424,6 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
         runs = []
     if head != suite.get("head_sha"):
         return ()
-    suite_app = _app_identity(suite.get("app"))
     for run in runs:
         if not isinstance(run, Mapping) or run.get("head_sha", head) != head:
             return ()
@@ -443,15 +442,16 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
             return ()
         signals: list[NormalizedSignal] = []
         for run in runs[:MAX_SIGNALS]:
-            if not isinstance(run, Mapping):
+            if run.get("conclusion") not in _CI_PASSES:
                 continue
             signal = _check_run_signal(
                 repo, pr, head, now, run, kind="ci_pass", detail="success",
-                source="check_run", suite_app=suite_app,
+                source="check_run", suite=suite,
             )
             if signal is not None:
                 signals.append(signal)
-        if signals:
+        if runs:
+            # An ignored or invalid run cannot clear a prior failure.
             return tuple(signals)
         definition = _suite_definition(repo, suite)
         evidence = _evidence("check_suite", suite_id, head, "success", now)
@@ -481,7 +481,7 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
     for run in failed[:MAX_SIGNALS]:
         signal = _check_run_signal(
             repo, pr, head, now, run, kind="ci_fail",
-            detail=str(run.get("conclusion")), source="check_run", suite_app=suite_app,
+            detail=str(run.get("conclusion")), source="check_run", suite=suite,
         )
         if signal is not None:
             signals.append(signal)

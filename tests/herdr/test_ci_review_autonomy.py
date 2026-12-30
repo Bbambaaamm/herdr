@@ -171,7 +171,7 @@ class Harness:
         allowed: frozenset[str] = frozenset({PROJECT}),
     ) -> None:
         self.tmp = tmp_path
-        self.ledger = WaitingLedger(tmp_path / "ledger.sqlite")
+        self.ledger = WaitingLedger(tmp_path / "ledger.sqlite", clock=lambda: NOW)
         self.dispatcher = dispatcher or FakeDispatcher()
         self.budget = budget or BudgetProbe()
         self.capacity = capacity or CapacityProbe()
@@ -226,6 +226,7 @@ class Harness:
                 pr=pr,
                 head_sha=head,
                 workspace=workspace or str(self.tmp / "work"),
+                created_at=NOW - 60,
                 max_repairs=max_repairs,
             )
         )
@@ -2884,3 +2885,89 @@ def test_mixed_suite_cannot_publish_success(mismatch) -> None:
     payload = _check_suite(conclusion="success", runs=[run], app={"id": 123})
     event = _parse(payload, event_type="check_suite")
     assert not event.accepted and not event.signals
+
+
+@pytest.mark.parametrize("security,unit", [
+    ({"workflow": {"id": 17, "name": "CI"}}, {"workflow": {"id": 22, "name": "CI"}}),
+    ({"workflow": {"path": "security.yml"}}, {"workflow": {"path": "unit.yml"}}),
+    ({"workflow": "security"}, {"workflow": "unit"}),
+    ({"name": "security"}, {"name": "unit"}),
+])
+def test_same_named_checks_across_workflows_keep_distinct_failures(tmp_path: Path, security, unit):
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "capacity")))
+    h.open()
+
+    def dispatch(number, scope, conclusion):
+        run = {"id": number, "name": "test", "head_sha": HEAD, "conclusion": conclusion}
+        payload = _check_suite(suite_id=number, app={"slug": "github-actions"},
+                               conclusion=conclusion, runs=[run])
+        cast(dict[str, object], payload["check_suite"]).update(scope)
+        event = _parse(payload, event_type="check_suite", delivery=f"run-{number}")
+        assert event.accepted
+        h.coord.handle(event.to_record())
+
+    dispatch(100, security, "failure")
+    dispatch(200, unit, "success")
+    h.coord.handle(_parse(_review(state="APPROVED"), event_type="pull_request_review").to_record())
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle.ci_state == "FAILED" and cycle.status != "READY"
+    dispatch(300, security, "success")
+    assert h.ledger.get_cycle("cycle-279").status == "READY"
+
+
+@pytest.mark.parametrize("ignored", ["skipped", "neutral"])
+def test_ignored_checks_do_not_clear_a_previous_failure(tmp_path: Path, ignored: str):
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "capacity")))
+    h.open()
+
+    def suite(number, conclusion, runs):
+        payload = _check_suite(suite_id=number, app={"id": 17}, conclusion=conclusion, runs=runs)
+        return _parse(payload, event_type="check_suite", delivery=f"suite-{number}")
+
+    failed = {"id": 100, "name": "test", "head_sha": HEAD, "conclusion": "failure"}
+    h.coord.handle(suite(1, "failure", [failed]).to_record())
+    skipped = dict(failed, id=200, conclusion=ignored)
+    assert not suite(2, "success", [skipped]).accepted
+    unrelated = dict(failed, id=201, name="lint", conclusion="success")
+    mixed = suite(3, "success", [skipped, unrelated])
+    assert mixed.accepted and [s.check_run_id for s in mixed.signals] == ["201"]
+    h.coord.handle(mixed.to_record())
+    h.coord.handle(_parse(_review(state="APPROVED"), event_type="pull_request_review").to_record())
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle.ci_state == "FAILED" and cycle.status != "READY"
+
+
+@pytest.mark.parametrize("initial", [0, NOW - 60])
+def test_first_synchronize_cannot_supersede_a_later_binding(tmp_path: Path, initial: int):
+    h = Harness(tmp_path)
+    h.ledger.open_cycle(CycleBinding(task_id="task-279", repo=PROJECT, pr=279, head_sha=HEAD,
+                                     workspace=str(tmp_path / "work"), cycle_id="cycle-279",
+                                     created_at=initial))
+    repair = h.send("current-failure", "ci_fail", HEAD)
+    assert repair.action == "REPAIR"
+    h.ledger.close()
+    h = Harness(tmp_path)
+    delayed = event_record("old-sync", "synchronize", NEXT)
+    delayed["event_at"] = (initial or NOW) - 1
+    assert h.coord.handle(delayed).action == "STALE"
+    assert h.ledger.get_cycle("cycle-279").active_repair_id == repair.repair_id
+    assert h.ledger.get_cycle("cycle-279").head_sha == HEAD
+    latest = event_record("new-sync", "synchronize", NEXT)
+    latest["event_at"] = (initial or NOW) + 1
+    assert h.coord.handle(latest).action == "WAIT"
+    assert h.ledger.get_cycle("cycle-279").head_sha == NEXT
+
+
+def test_verified_repair_advance_fences_prior_synchronize(tmp_path: Path):
+    h = Harness(tmp_path)
+    h.open()
+    assert _run_cycle(h).action == "REPAIR"
+    handle = h.dispatcher.handles[-1]
+    h.ledger.complete_repair(handle.repair_id, handle=handle, status="DONE", new_head=NEXT)
+    delayed = event_record("old-sync", "synchronize", HEAD)
+    delayed["event_at"] = NOW - 1
+    assert h.coord.handle(delayed).action == "STALE"
+    assert h.ledger.get_cycle("cycle-279").head_sha == NEXT
+    h.coord.authoritative_head = lambda repo, pr: HEAD
+    assert h.send("confirmed-sync", "synchronize", HEAD).action == "WAIT"
+    assert h.ledger.get_cycle("cycle-279").head_sha == HEAD
