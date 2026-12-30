@@ -705,10 +705,10 @@ class AdmissionRegistry:
                 require_case_admission_release(row)
                 if verify(dict(row), receipt) is not True:
                     raise FleetBlocked("fleet_nonstart_unproven")
-                scheduler.audit_log.append_if_absent(
-                    {"event": "fleet_nonstart_verified", "reservation_id": reservation_id,
-                     "task_id": rec.id, "run_token": row["run_token"]},
-                    identity_fields=("event", "reservation_id"))
+                marker = {"event": "fleet_nonstart_verified", "reservation_id": reservation_id,
+                          "task_id": rec.id, "run_token": row["run_token"]}
+                scheduler.audit_log.append_or_get_strict(
+                    marker, identity_fields=("event", "reservation_id"))
                 if claimed:
                     if rec.delegation_key is None:
                         scheduler.fail(rec.id)
@@ -719,10 +719,11 @@ class AdmissionRegistry:
                 if ((claimed or finished) and rec.delegation_key is not None
                         and not scheduler.mark_pre_delivery_cleanup_complete(rec.id)):
                     raise FleetBlocked("fleet_nonstart_conflict")
-                if (claimed or finished) and rec.delegation_key is None:
-                    self._require_durable_terminal(scheduler, row, rec,
-                        markers=[{"event": "fleet_nonstart_verified", "reservation_id": reservation_id,
-                                  "task_id": rec.id, "run_token": row["run_token"]}])
+                if pending:
+                    # Even a pre-claim retry may see a marker whose sync failed.
+                    scheduler.audit_log.flush(sync_existing=True)
+                else:
+                    self._require_durable_terminal(scheduler, row, rec, markers=[marker])
                 self._write([e for e in entries if e is not row])
             finally:
                 os.close(fd)
@@ -737,18 +738,72 @@ class AdmissionRegistry:
         journal = AuditLog(scheduler.audit_log._path).replay()
         task = [e for e in journal if e.get("task_id") == rec.id]
         claims = [e for e in task if e.get("event") == "claim"]
-        ends = [e for e in task if e.get("event") in ("complete", "fail", "cancel")]
+        ends = [e for e in task if e.get("event") in
+                ("complete", "fail", "cancel", "child_result", "child_pre_delivery_failed")]
         linked = [e for e in journal if e.get("reservation_id") == row["reservation_id"]]
-        expected = {LifecycleState.DONE: "complete", LifecycleState.FAILED: "fail",
-                    LifecycleState.CANCELLED: "cancel"}.get(rec.state)
-        if (len(claims) != 1 or len(ends) != 1 or expected is None
+        if (len(claims) != 1 or len(ends) != 1
                 or any(claims[0].get(k) != row[k] for k in
                        ("agent_id", "run_token", "fencing_token", "lease_until"))
-                or ends[0].get("event") != expected or ends[0].get("state") != rec.state.value
                 or journal.index(claims[0]) >= journal.index(ends[0])
                 or markers is not None and linked != markers
                 or any(not journal.index(claims[0]) < journal.index(e) < journal.index(ends[0])
                        for e in linked)):
+            raise FleetBlocked("fleet_terminal_unproven")
+        if rec.delegation_key is not None:
+            # A cold scheduler can replay visible cleanup bytes even when the
+            # previous writer never finished fsync. Check the newly synced
+            # journal for exactly this attempt before retiring its reservation.
+            end = ends[0]
+            cleanup = [e for e in task if e.get("event") in
+                       ("child_cleanup_complete", "child_pre_delivery_cleanup_complete")]
+            if (len(cleanup) != 1 or task.index(end) >= task.index(cleanup[0])
+                    or not rec.idempotency_key or not rec.cleanup_complete
+                    or claims[0].get("idempotency_key") != rec.idempotency_key
+                    or end.get("agent_id") != row["agent_id"]
+                    or any((e.get("run_token"), e.get("fencing_token"), e.get("idempotency_key"))
+                           != (row["run_token"], row["fencing_token"], rec.idempotency_key)
+                           for e in (end, cleanup[0]))):
+                raise FleetBlocked("fleet_terminal_unproven")
+            if rec.pre_delivery_failure:
+                if (end.get("event") != "child_pre_delivery_failed"
+                        or end.get("reason") != rec.pre_delivery_failure
+                        or rec.state is not LifecycleState.BLOCKED):
+                    raise FleetBlocked("fleet_terminal_unproven")
+            else:
+                # The saved digest alone is insufficient if the journal lost
+                # part of the evidence after a successful in-memory completion.
+                try:
+                    evidence = json.dumps(end["evidence"], sort_keys=True,
+                                          ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    # JSON distinguishes a boolean from a version number even
+                    # where Python equality would treat True and 1 as equal.
+                    saved = (end.get("handoff"), end.get("completion_contract_version", 1),
+                             end.get("completion_receipt"), end.get("completion_failure"))
+                    current = (rec.result_handoff, rec.completion_contract_version,
+                               rec.completion_receipt, rec.completion_failure)
+                    same_completion = (json.dumps(saved, sort_keys=True, allow_nan=False)
+                                       == json.dumps(current, sort_keys=True, allow_nan=False))
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise FleetBlocked("fleet_terminal_unproven") from exc
+                if (end.get("event") != "child_result" or end.get("status") != rec.result_status
+                        or end.get("state") != rec.state.value
+                        or end.get("artifact_sha256") != rec.result_artifact_sha256
+                        or evidence != rec.result_evidence_canonical
+                        or hashlib.sha256(evidence).hexdigest() != rec.result_artifact_sha256
+                        or not same_completion):
+                    raise FleetBlocked("fleet_terminal_unproven")
+            if rec.execution_pane:
+                if (cleanup[0].get("event") != "child_cleanup_complete"
+                        or any(cleanup[0].get(k) != v for k, v in (
+                            ("agent_name", rec.execution_agent), ("pane_id", rec.execution_pane),
+                            ("marker", rec.execution_marker)))):
+                    raise FleetBlocked("fleet_terminal_unproven")
+            elif not rec.pre_delivery_failure or cleanup[0].get("event") != "child_pre_delivery_cleanup_complete":
+                raise FleetBlocked("fleet_terminal_unproven")
+            return
+        expected = {LifecycleState.DONE: "complete", LifecycleState.FAILED: "fail",
+                    LifecycleState.CANCELLED: "cancel"}.get(rec.state)
+        if expected is None or ends[0].get("event") != expected or ends[0].get("state") != rec.state.value:
             raise FleetBlocked("fleet_terminal_unproven")
         if expected == "complete" and (ends[0].get("agent_id") != row["agent_id"]
                 or ends[0].get("fencing_token") != row["fencing_token"]
@@ -841,10 +896,11 @@ class AdmissionRegistry:
                     or (rec.delegation_key is not None and
                         (rec.attempt_state != "terminal" or not rec.cleanup_complete))):
                 raise FleetBlocked("central_exit_unproven")
-            if rec.delegation_key is None:
-                self._require_durable_terminal(scheduler, entry, rec,
-                    markers=events if accept_worker_reply else None,
-                    receipt=receipt if accept_worker_reply else None)
+            if rec.delegation_key is not None and not accept_worker_reply:
+                self._fleet_attempt(scheduler, entries, rec.id)
+            self._require_durable_terminal(scheduler, entry, rec,
+                markers=events if accept_worker_reply else None,
+                receipt=receipt if accept_worker_reply else None)
             self._write([e for e in entries if e is not entry])
             if accept_worker_reply:
                 return rec.state is LifecycleState.DONE

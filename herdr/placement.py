@@ -325,11 +325,13 @@ def _disk_choice(
             return None, None, None, "insufficient_inodes"
         return disk.mount, headroom, inode_headroom, None
 
-    # A filesystem is eligible only when an approved path on it was probed
-    # writable.  A large unprobed mount is not usable capacity.
+    # An inventory may cover more paths than this host's approved policy.
+    # Only count filesystems reached through an approved positive probe.
+    config = policy.host(host.host_id)
     writable_mounts = {
         _mount_for_path(host, path.path)
-        for path in host.writable if path.writable
+        for path in host.writable
+        if path.writable and config is not None and path.path in config.writable_probe_paths
     }
     eligible_disks = tuple(disk for disk in host.disks if disk.mount in writable_mounts)
     if not eligible_disks:
@@ -426,12 +428,14 @@ def _host_blockers(
             and policy.control_plane_role in host_config.roles
         ):
             reasons.append("control_plane_not_for_execution")
-    for path in task_kind.required_writable_paths:
+    required_paths = task_kind.required_writable_paths
+    if request.data_mount is not None and task_kind.required_mount is None:
+        required_paths += (request.data_mount,)
+    for path in dict.fromkeys(required_paths):
         if not host.is_writable(path):
             reasons.append(f"writable_storage_unavailable:{path}")
-    if (request.data_mount is not None and task_kind.required_mount is None
-            and not host.is_writable(request.data_mount)):
-        reasons.append(f"writable_storage_unavailable:{request.data_mount}")
+        elif host_config is not None and path not in host_config.writable_probe_paths:
+            reasons.append(f"writable_storage_not_configured:{path}")
     if host.cpu_available() - policy.cpu_reserve < request.required_cpu:
         reasons.append("insufficient_cpu")
     if host.memory_available_bytes() - policy.memory_reserve_bytes < request.required_memory_bytes:

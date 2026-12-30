@@ -36,13 +36,14 @@ def _host_config(
     allowed_task_kinds: tuple[str, ...],
     planning_reserve_bytes: int = 0,
     data_cost_microusd_per_gib: int = 0,
+    writable_probe_paths: tuple[str, ...] = ("/data",),
 ) -> dict:
     return {
         "hostname": f"{host_id}-01",
         "roles": list(roles),
         "allowed_task_kinds": list(allowed_task_kinds),
         "planning_reserve_bytes": planning_reserve_bytes,
-        "writable_probe_paths": ["/data"],
+        "writable_probe_paths": list(writable_probe_paths),
         "data_cost_microusd_per_gib": data_cost_microusd_per_gib,
     }
 
@@ -291,11 +292,13 @@ def test_worker01_prefers_dev_tasks_and_worker02_prefers_storage_tasks(tmp_path)
                 "worker01",
                 roles=("dev", "execution"),
                 allowed_task_kinds=("dev", "storage"),
+                writable_probe_paths=("/data", "/srv/herdr-data"),
             ),
             "worker02": _host_config(
                 "worker02",
                 roles=("storage", "execution"),
                 allowed_task_kinds=("dev", "storage"),
+                writable_probe_paths=("/data", "/srv/herdr-data"),
             ),
         },
         task_kinds={
@@ -530,19 +533,93 @@ def test_disk_choice_prefers_largest_headroom_and_respects_data_mount(tmp_path):
         },
     )
     host = _inventory(disks=disks, writable_paths=("/data", "/scratch"))
-    decision = _select(tmp_path, [host])
+    approved = {"worker": _host_config(
+        "worker", roles=("execution",), allowed_task_kinds=("test",),
+        writable_probe_paths=("/data", "/scratch"),
+    )}
+    decision = _select(tmp_path, [host], policy_hosts=approved)
     assert decision.selected_disk == "/scratch"
 
     unprobed = _inventory(disks=disks)
-    decision = _select(tmp_path, [unprobed])
+    decision = _select(tmp_path, [unprobed], policy_hosts=approved)
     assert decision.selected_disk == "/data"
 
-    decision = _select(tmp_path, [host], _request(data_mount="/data"))
+    decision = _select(tmp_path, [host], _request(data_mount="/data"), policy_hosts=approved)
     assert decision.selected_disk == "/data"
 
     decision = _select(tmp_path, [host], _request(data_mount="/missing"))
     assert decision.status is PlacementStatus.BLOCKED
     assert "data_mount_unavailable" in decision.blocked_hosts[0].reasons
+
+
+def test_extra_inventory_path_cannot_authorize_a_disk(tmp_path):
+    policy = load_distributed_policy(_write_policy(tmp_path, _policy()))
+    host = _inventory(writable_paths=("/data", "/scratch"), available_disk=12 * GIB)
+    primary = host.disks[0]
+    scratch = replace(primary, mount="/scratch", device=42, fsid=43, available_bytes=60 * GIB)
+    host = replace(host, disks=(primary, scratch), policy_sha256=policy.sha256)
+    ledger = DryRunReservationLedger()
+    assert select_host([host], _request(), policy, NOW, 60).selected_disk == "/data"
+    for request in (_request(data_mount="/scratch"), _request(required_disk_bytes=13 * GIB)):
+        decision = ledger.try_place([host], request, policy, NOW, 60)
+        assert decision.status is PlacementStatus.BLOCKED
+    assert ledger.reservations() == ()
+
+
+def test_required_path_must_be_in_host_probe_policy(tmp_path):
+    data = _policy()
+    data["task_kinds"]["test"]["required_writable_paths"] = ["/data/work"]
+    host = _inventory(writable_paths=("/data", "/data/work"))
+    policy = load_distributed_policy(_write_policy(tmp_path, data))
+    decision = select_host([host], _request(), policy, NOW, 60)
+    assert decision.status is PlacementStatus.BLOCKED
+    assert "writable_storage_not_configured:/data/work" in decision.blocked_hosts[0].reasons
+
+
+@pytest.mark.parametrize("limit", ["quota_bytes", "quota_inodes", "memory_headroom"])
+def test_fleet_quota_fallback_before_assignment_only(tmp_path, limit):
+    from herdr.admission import ResourceUsage
+    from herdr.fleet_admission import AdmissionInputs, FleetAdmission, FleetBlocked
+
+    hosts = {
+        name: _host_config(name, roles=("execution",), allowed_task_kinds=("test",))
+        for name in ("first", "second")
+    }
+    policy = load_distributed_policy(_write_policy(tmp_path, _policy(hosts=hosts)))
+
+    def sample(name, free):
+        inv = _inventory(name, available_disk=free * GIB)
+        return AdmissionInputs(replace(inv, policy_sha256=policy.sha256), ResourceUsage(),
+                               free * GIB, 900_000, 8 * GIB)
+
+    class Authority:
+        def observe(self, holds):
+            return self.inputs
+
+        def authorize(self, assignment, sample):
+            return True
+
+    authority = Authority()
+    fleet = FleetAdmission(policy, authority, 60)
+    first, second = sample("first", 40), sample("second", 30)
+    limited = replace(first, **{limit: 1})
+    request = _request()
+    attempt = dict(task_id=request.task_id, agent_id="agent", run_token="run", repo="a/b",
+                   issue="53", fencing_token=1, lease_until=NOW + 90)
+    for inputs in ((limited, second), (second, limited)):
+        authority.inputs = inputs
+        row, _ = fleet.bind(request, attempt, [], lambda: NOW)
+        assert row["host_id"] == "second"
+    # Even when the first host recovers, rechecking cannot move an existing hold.
+    authority.inputs = (first, replace(second, **{limit: 1}))
+    with pytest.raises(FleetBlocked, match="effective_quota_or_cgroup_exhausted"):
+        fleet.recheck(request, row, [row], lambda: NOW)
+    for other in (replace(second, **{limit: 1}),
+                  replace(second, inventory=replace(second.inventory, trust="untrusted")),
+                  replace(second, inventory=replace(second.inventory, roles=("storage",)))):
+        authority.inputs = (limited, other)
+        with pytest.raises(FleetBlocked, match="effective_quota_or_cgroup_exhausted"):
+            fleet.bind(request, attempt, [], lambda: NOW)
 
 
 def test_data_mount_must_be_a_writable_path(tmp_path):
@@ -936,6 +1013,7 @@ def test_mount_alias_reservations_share_one_filesystem(tmp_path: Path) -> None:
                         "alias",
                         roles=("execution",),
                         allowed_task_kinds=("test",),
+                        writable_probe_paths=("/data", "/scratch"),
                     )
                 }
             ),

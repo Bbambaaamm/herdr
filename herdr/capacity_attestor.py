@@ -261,15 +261,24 @@ def measure_filesystem(path: str = MEASURE_PATH) -> FilesystemMeasurement:
 
 def _require_filesystem_identity(policy, measurement):
     _closed(type(measurement) is FilesystemMeasurement, "invalid capacity measurement")
+    require_filesystem_binding(policy, path=measurement.path, device=measurement.device,
+                               inode=measurement.inode, mount=measurement.mount)
+
+
+def require_filesystem_binding(policy, *, path, device, inode, mount):
+    """Apply the same host pins to a live measurement or a protected observation."""
+    _closed(path == policy.measure_path, "capacity filesystem path mismatch")
+    _closed(_counter(device) and _counter(inode), "invalid capacity filesystem identity")
+    _absolute_path(mount, "invalid capacity filesystem mount")
     if policy.expected_device is None:
-        _closed(policy.measure_path == MEASURE_PATH and measurement.mount == MEASURE_PATH,
+        _closed(policy.measure_path == MEASURE_PATH and mount == MEASURE_PATH,
                 "unpinned capacity measurement must be the host root filesystem")
     else:
-        _closed(measurement.device == policy.expected_device, "capacity filesystem device mismatch")
+        _closed(device == policy.expected_device, "capacity filesystem device mismatch")
     if policy.expected_inode is not None:
-        _closed(measurement.inode == policy.expected_inode, "capacity filesystem inode mismatch")
+        _closed(inode == policy.expected_inode, "capacity filesystem inode mismatch")
     if policy.expected_mount is not None:
-        _closed(measurement.mount == policy.expected_mount, "capacity filesystem mount mismatch")
+        _closed(mount == policy.expected_mount, "capacity filesystem mount mismatch")
 
 
 def _read_receipt():

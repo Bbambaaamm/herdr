@@ -18,7 +18,8 @@ from .operational_incidents import (
 RECEIPT_PATH = capacity_attestor.RECEIPT_PATH
 RECEIPT_SCHEMA = capacity_attestor.RECEIPT_SCHEMA
 EVENT_SCHEMA = "herdr-capacity-event-1"
-RECORD_SCHEMA = "herdr-capacity-record-1"
+LEGACY_RECORD_SCHEMA = "herdr-capacity-record-1"
+RECORD_SCHEMA = "herdr-capacity-record-2"
 RECORD_KIND = "capacity-observation"
 BLOCKED = "BLOCKED_PENDING_TRUST_ACCEPTANCE"
 TASK_CLASS = "DIAGNOSE_STAGING_CAPACITY"
@@ -111,7 +112,8 @@ class _Sample:
 
 
 def _slot(policy, at):
-    return digest([RECORD_SCHEMA, policy.server, asdict(policy.scope), at])
+    # A schema change must never create a second address for the same second.
+    return digest([LEGACY_RECORD_SCHEMA, policy.server, asdict(policy.scope), at])
 
 
 def _sample(policy, raw, receipt, *, now, build=None, attestation=None):
@@ -259,8 +261,11 @@ def record_host_observation(store, policy, *, now, build=None):
     require(sample.attestation is not None and sample.attestation.trust == "HOST_OWNED",
             "host-owned capacity attestation required for durable publication")
     key = _slot(policy, sample.row.event_at)
+    measured = sample.attestation
     payload = {
         "schema_version": RECORD_SCHEMA, "server": policy.server, "scope": asdict(policy.scope),
+        "filesystem": {"path": _attestor_policy(policy).measure_path, "device": measured.device,
+                       "inode": measured.inode, "mount": measured.mount},
         "raw": sample.raw.hex(),
         "receipt": sample.receipt.hex(),
         "build": [build[0].hex(), build[1]] if build is not None else None,
@@ -283,10 +288,19 @@ def replay_recorded(store, policy, *, now):
     samples = []
     for key in sorted(keys):
         data = store.read(RECORD_KIND, key)
-        require(set(data) == {"schema_version", "server", "scope", "raw", "receipt", "build"}
-                and data["schema_version"] == RECORD_SCHEMA, "invalid capacity record")
+        fields = {"schema_version", "server", "scope", "raw", "receipt", "build"}
+        legacy = data.get("schema_version") == LEGACY_RECORD_SCHEMA
+        require((legacy and set(data) == fields) or
+                (data.get("schema_version") == RECORD_SCHEMA and set(data) == fields | {"filesystem"}),
+                "invalid capacity record")
         if data["server"] != policy.server or data["scope"] != asdict(policy.scope):
             continue
+        # The protected store binds the independent measurement. Receipt v2
+        # alone lacks device/inode pins, so never infer them for a v1 record.
+        binding = data.get("filesystem")
+        require(type(binding) is dict and set(binding) == {"path", "device", "inode", "mount"},
+                "capacity filesystem binding required")
+        capacity_attestor.require_filesystem_binding(_attestor_policy(policy), **binding)
         require(type(data["raw"]) is str and 0 < len(data["raw"]) <= 2 * MAX_INPUT_BYTES
                 and type(data["receipt"]) is str
                 and 0 < len(data["receipt"]) <= 2 * capacity_attestor.MAX_RECEIPT_BYTES,

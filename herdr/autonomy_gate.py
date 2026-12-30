@@ -20,13 +20,17 @@ def memory_headroom_blocker() -> str | None:
     the gate can never silently treat an uninspectable memory state as safe.
     """
     try:
-        meminfo: dict[str, int] = {}
+        available: int | None = None
         with open("/proc/meminfo", encoding="ascii") as handle:
             for line in handle:
                 key, separator, rest = line.partition(":")
                 if not separator or key != "MemAvailable":
                     continue
-                meminfo[key] = int(rest.split()[0]) * 1024
+                fields = rest.split()
+                if (available is not None or len(fields) != 2
+                        or not fields[0].isdecimal() or fields[1] != "kB"):
+                    return "autonomy_memory_capacity_unavailable"
+                available = int(fields[0]) * 1024
         full_avg10: float | None = None
         with open("/proc/pressure/memory", encoding="ascii") as handle:
             for line in handle:
@@ -35,10 +39,11 @@ def memory_headroom_blocker() -> str | None:
                     for item in parts[1:]:
                         key, _, value = item.partition("=")
                         if key == "avg10":
+                            if full_avg10 is not None:
+                                return "autonomy_memory_pressure_unavailable"
                             full_avg10 = float(value)
     except (OSError, ValueError, IndexError):
         return "autonomy_memory_capacity_unavailable"
-    available = meminfo.get("MemAvailable")
     if available is None:
         return "autonomy_memory_capacity_unavailable"
     if available < MEM_AVAILABLE_MIN_BYTES:

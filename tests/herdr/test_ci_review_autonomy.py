@@ -2647,3 +2647,240 @@ def test_close_delivery_survives_same_attempt_transition(
         assert not h.dispatcher.submissions
     finally:
         other.ledger.close()
+
+
+@pytest.mark.parametrize("decision", [
+    {}, {"ready": None}, {"ready": 0}, {"ready": "false"},
+    {"ready": True, "head_sha": NEXT}, {"ready": True, "cycle_id": "other"},
+    {"ready": True, "repo": "another/repo"}, {"ready": True, "pr": 303},
+    {"ready": True, "task_id": "other"}, {"ready": True, "ci_head": NEXT},
+    {"ready": True, "review_head": NEXT}, {"ready": True, "workspace": "/different"},
+    {"ready": True, "repairs_used": False}, {"ready": True, "repeat_count": 99},
+    {"ready": True, "merge_authorized": "false"},
+])
+def test_acceptance_requires_explicit_bound_readiness(tmp_path: Path, decision) -> None:
+    h = Harness(tmp_path, acceptance=SimpleNamespace(on_ready=lambda _: decision))
+    h.open()
+    h.send("ci", "ci_pass")
+    assert h.send("review", "review_pass").action == "BLOCKED"
+    assert h.coord.handle(event_record("merge", "closed", HEAD, detail="merged")).action == "BLOCKED"
+    assert h.ledger.handoffs("cycle-279") == []
+    assert h.ledger.get_ready_decision("cycle-279", HEAD)["decision"] == "REJECTED"
+
+
+@pytest.mark.parametrize("late_success", [False, True])
+def test_review_submission_order_precedes_draft_id(tmp_path: Path, late_success: bool) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "busy")))
+    h.open()
+    h.send("ci", "ci_pass", check_run_id="50")
+    # Review 200 was drafted first, then submitted after approval 300.
+    approval = event_record("old", "review_pass", HEAD, finding="review-300", check_run_id="300")
+    approval["signals"][0]["observed_at"] = NOW - 1
+    refusal = event_record("new", "review_fail", HEAD, finding="review-200", check_run_id="200")
+    if late_success:
+        assert h.coord.handle(refusal).action == "WAIT"
+        assert h.coord.handle(approval).action == "NOOP"
+    else:
+        assert h.coord.handle(approval).action == "READY"
+        assert h.coord.handle(refusal).action == "WAIT"
+    with WaitingLedger(tmp_path / "ledger.sqlite") as peer:
+        cycle = peer.get_cycle("cycle-279")
+        assert cycle and cycle.review_state == "FAILED" and cycle.status == "WAITING_REPAIR"
+        assert peer.current_review_failure("cycle-279", HEAD, "review-200", "200", 1)
+    assert h.coord.handle(event_record("merge", "closed", HEAD, detail="merged")).action == "BLOCKED"
+
+
+@pytest.mark.parametrize("outcome", ["verified", "exception"])
+def test_late_takeover_cannot_mark_newly_completed_head_unknown(tmp_path: Path, outcome) -> None:
+    peer = Harness(tmp_path)
+
+    class DelayedDispatcher(FakeDispatcher):
+        def verify(self, cycle, handle):
+            peer.send("sync", "synchronize", NEXT)
+            peer.send("ci", "ci_pass", NEXT)
+            peer.send("review", "review_pass", NEXT)
+            peer.coord.handle(event_record("close", "closed", NEXT, detail="merged"))
+            if outcome == "exception":
+                raise TimeoutError
+            return True
+
+    h = Harness(tmp_path, dispatcher=DelayedDispatcher())
+    h.open()
+    action = h.send("old", "ci_fail", check_run_id="100")
+    assert action.action == "STALE"
+    cycle = peer.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.status == "COMPLETE" and cycle.head_sha == NEXT
+    assert cycle.active_repair_id is None and len(h.dispatcher.submissions) == 1
+    assert h.ledger.get_repair(h.dispatcher.handles[0].repair_id).status == "SUPERSEDED"
+
+
+def test_takeover_exception_fences_current_attempt_as_unknown(tmp_path: Path) -> None:
+    class TimeoutDispatcher(FakeDispatcher):
+        def verify(self, cycle, handle):
+            raise TimeoutError
+
+    h = Harness(tmp_path, dispatcher=TimeoutDispatcher())
+    h.open()
+    assert h.send("old", "ci_fail", check_run_id="100").action == "UNKNOWN"
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.status == "UNKNOWN"
+    assert cycle.active_repair and cycle.active_repair.status == "UNKNOWN"
+    h.coord.drain()
+    h.send("again", "ci_fail", check_run_id="101")
+    assert len(h.dispatcher.submissions) == 1
+
+
+@pytest.mark.parametrize("replay", [True, False])
+def test_late_event_error_cannot_overwrite_a_closed_cycle(tmp_path: Path, replay: bool) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    event = event_record("sync", "synchronize", NEXT)
+    with WaitingLedger(tmp_path / "ledger.sqlite") as peer:
+        def lookup(repo, pr):
+            peer.set_status("cycle-279", "CLOSED", reason="closed")
+            raise TimeoutError
+
+        h.coord.authoritative_head = lookup
+        if replay:
+            h.ledger.record_event(event, cycle_id="cycle-279", state="RECEIVED")
+            h.coord.drain()
+        else:
+            h.coord.handle(event)
+        cycle = peer.get_cycle("cycle-279")
+        assert cycle and cycle.status == "CLOSED" and cycle.last_error == "closed"
+        assert h.ledger.iter_events(("UNKNOWN",))[0]["delivery_id"] == "sync"
+
+
+def test_late_results_preserve_terminal_evidence(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    h.send("ci", "ci_pass", check_run_id="1")
+    assert h.send("rv", "review_pass", check_run_id="1").action == "READY"
+    assert h.coord.handle(event_record("merge", "closed", HEAD, detail="merged")).action == "COMPLETE"
+    before = h.ledger.get_cycle("cycle-279")
+    h.send("later-ci", "ci_fail", check_run_id="2")
+    h.send("later-rv", "review_fail", check_run_id="2")
+    h.ledger.mark_wait("cycle-279", "CI", HEAD, "FAILED", event_id="late-wait")
+    assert h.ledger.get_cycle("cycle-279") == before
+    assert not h.ledger.current_review_failure("cycle-279", HEAD, "finding-1", "2", 1)
+
+
+def test_unrelated_ci_success_keeps_failed_aggregate_wait(tmp_path: Path) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "busy")))
+    h.open()
+    h.send("fail", "ci_fail", finding="a", check_run_id="11")
+    h.send("pass", "ci_pass", finding="b", check_run_id="12")
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle and cycle.ci_state == "FAILED"
+    assert next(wait for wait in cycle.waits if wait.kind == "CI").state == "FAILED"
+
+
+def test_claim_rejects_a_slow_initial_probe_after_another_attempt(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.open()
+    first = h.send("fail", "ci_fail", finding="first", check_run_id="11")
+    assert first.action == "REPAIR"
+    h.ledger.mark_repair_failed(first.repair_id, "failed")
+    assert h.ledger.claim_repair(
+        "cycle-279", fingerprint="late", head_sha=HEAD, attempt=1, evidence_sha256="e",
+    ) is None
+    assert h.ledger.get_cycle("cycle-279").repairs_used == 1
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "success"])
+def test_native_suite_uses_nested_update_without_embedded_checks(conclusion: str) -> None:
+    payload = _check_suite(conclusion=conclusion, app={"id": 123})
+    suite = cast(dict[str, object], payload["check_suite"])
+    for key in ("started_at", "completed_at", "check_runs"):
+        del suite[key]
+    suite.update(created_at="2026-12-03T12:00:00Z", updated_at="2026-12-07T11:59:00Z")
+    event = _parse(payload, event_type="check_suite")
+    assert event.accepted and event.event_at == NOW - 60
+    assert event.signals[0].observed_at == event.event_at
+    assert event.signals[0].kind == ("ci_pass" if conclusion == "success" else "ci_fail")
+    payload["timestamp"] = NOW
+    suite["updated_at"] = "2026-12-04T12:00:00Z"
+    assert _parse(payload, event_type="check_suite").reason == "stale_event"
+    del suite["updated_at"]
+    assert _parse(payload, event_type="check_suite").reason == "stale_event"
+
+
+@pytest.mark.parametrize("reverse_delivery", [False, True])
+def test_signed_reviews_follow_submission_time_not_review_id(
+    tmp_path: Path, reverse_delivery: bool
+) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "capacity")))
+    h.open()
+    h.send("ci-1", "ci_pass", check_run_id="10")
+    approval = _review(state="APPROVED", review_id=300)
+    cast(dict[str, object], approval["review"])["submitted_at"] = "2026-12-07T11:59:00Z"
+    # A pending review can be submitted after a higher ID has already approved.
+    rejection = _review(state="CHANGES_REQUESTED", review_id=200)
+    sequence = [approval, rejection]
+    if reverse_delivery:
+        sequence.reverse()
+    for index, payload in enumerate(sequence):
+        delivery = _parse(payload, event_type="pull_request_review",
+                          delivery=f"rv-{index}", now=NOW + index)
+        assert delivery.accepted
+        h.coord.handle(delivery.to_record())
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.review_state == "FAILED"
+    assert cycle.status == "WAITING_REPAIR"
+    assert not h.dispatcher.submissions
+
+
+def test_delayed_comment_receipt_retains_source_time() -> None:
+    body = "<!-- herdr-review-receipt " + json.dumps(_receipt(verdict="APPROVED")) + " -->"
+    event = _parse(_comment(body=body), event_type="pull_request_review_comment", now=NOW + 60)
+    assert event.accepted and event.signals[0].observed_at == NOW
+    assert event.received_at == NOW + 60
+
+
+@pytest.mark.parametrize("first,second,first_time,second_time", [
+    ("success", "failure", NOW - 60, NOW),
+    ("failure", "success", NOW, NOW - 60),
+    ("failure", "success", NOW, NOW),
+    ("success", "failure", NOW, NOW),
+])
+def test_repeated_suite_id_preserves_current_failure(
+    tmp_path: Path, first: str, second: str, first_time: int, second_time: int
+) -> None:
+    h = Harness(tmp_path, capacity=CapacityProbe((False, "capacity")))
+    h.open()
+
+    def send(result: str, stamp: int, delivery: str) -> None:
+        payload = _check_suite(suite_id=321, conclusion=result, app={"id": 123}, runs=[])
+        cast(dict[str, object], payload["check_suite"])["updated_at"] = stamp
+        event = _parse(payload, event_type="check_suite", delivery=delivery)
+        assert event.accepted
+        h.coord.handle(event.to_record())
+
+    send(first, first_time, "first")
+    send(second, second_time, "second")
+    h.coord.handle(_parse(_review(state="APPROVED"), event_type="pull_request_review").to_record())
+    cycle = h.ledger.get_cycle("cycle-279")
+    assert cycle is not None and cycle.ci_state == "FAILED" and cycle.status != "READY"
+    send("success", NOW + 1, "fresh")
+    assert h.ledger.get_cycle("cycle-279").status == "READY"
+    assert not h.dispatcher.submissions
+
+
+@pytest.mark.parametrize("embedded", [False, True])
+def test_check_app_is_bound_even_without_slug(embedded: bool) -> None:
+    def check(app_id: int, conclusion: str):
+        run = {"id": app_id, "name": "test", "head_sha": HEAD, "conclusion": conclusion}
+        if embedded:
+            run["app"] = {"id": app_id}
+        return _parse(_check_suite(conclusion=conclusion, runs=[run], app={"id": app_id}),
+                      event_type="check_suite").signals[0]
+    assert check(123, "failure").finding_id != check(124, "success").finding_id
+    assert check(123, "failure").finding_id == check(123, "success").finding_id
+
+
+@pytest.mark.parametrize("mismatch", [{"head_sha": NEXT}, {"app": {"id": 124}}])
+def test_mixed_suite_cannot_publish_success(mismatch) -> None:
+    run = {"id": 42, "name": "lint", "head_sha": HEAD, "conclusion": "success", **mismatch}
+    payload = _check_suite(conclusion="success", runs=[run], app={"id": 123})
+    event = _parse(payload, event_type="check_suite")
+    assert not event.accepted and not event.signals

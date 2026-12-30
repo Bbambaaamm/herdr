@@ -234,8 +234,11 @@ def _event_at(payload: Mapping[str, Any], event_type: str) -> int | None:
     elif event_type == "check_suite.completed":
         suite = payload.get("check_suite")
         if isinstance(suite, Mapping):
-            candidates.append(suite.get("completed_at"))
-            candidates.append(suite.get("started_at"))
+            # Native suites report updated_at / created_at. Keep the earlier
+            # completion fields for archived events from the offline adapter.
+            candidates.extend(suite.get(key) for key in (
+                "updated_at", "completed_at", "created_at", "started_at"
+            ))
     elif event_type == "pull_request_review.submitted":
         review = payload.get("review")
         if isinstance(review, Mapping):
@@ -335,6 +338,12 @@ def _stable_definition(repo: str, *parts: Any) -> str:
     return str(value or 1)
 
 
+def _app_identity(app: Any) -> str:
+    if isinstance(app, Mapping):
+        return str(app.get("slug") or app.get("id") or app.get("name") or "")
+    return str(app or "")
+
+
 def _check_run_signal(
     repo: str,
     pr: int,
@@ -345,6 +354,7 @@ def _check_run_signal(
     kind: str,
     detail: str,
     source: str,
+    suite_app: str,
 ) -> NormalizedSignal | None:
     """Build a per-check signal with a stable check definition identity."""
     run_id = str(run.get("id") or "")
@@ -353,7 +363,7 @@ def _check_run_signal(
         return None
     definition = _stable_definition(
         repo, "check", name,
-        run.get("app", {}).get("slug") if isinstance(run.get("app"), Mapping) else None,
+        suite_app or _app_identity(run.get("app")) or None,
     )
     evidence = _evidence("check_run", run_id, head, run.get("conclusion"), definition, name)
     return NormalizedSignal(
@@ -371,11 +381,7 @@ def _suite_definition(repo: str, suite: Mapping[str, Any]) -> str:
         workflow_name = str(workflow.get("name") or workflow.get("path") or "")
     else:
         workflow_name = str(workflow or "")
-    app = suite.get("app")
-    if isinstance(app, Mapping):
-        app_identity = str(app.get("slug") or app.get("name") or app.get("id") or "")
-    else:
-        app_identity = str(app or "")
+    app_identity = _app_identity(suite.get("app"))
     return _stable_definition(
         repo, "check-suite", app_identity, workflow_name, suite.get("name") or ""
     )
@@ -418,6 +424,17 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
         runs = []
     if head != suite.get("head_sha"):
         return ()
+    suite_app = _app_identity(suite.get("app"))
+    for run in runs:
+        if not isinstance(run, Mapping) or run.get("head_sha", head) != head:
+            return ()
+        app = run.get("app")
+        parent = suite.get("app")
+        if isinstance(app, Mapping) and isinstance(parent, Mapping) and any(
+            app.get(k) is not None and parent.get(k) is not None and app[k] != parent[k]
+            for k in ("id", "slug")
+        ):
+            return ()
     if conclusion in _CI_PASSES and all(
             isinstance(r, Mapping) and r.get("conclusion") in _CI_PASSES | {"skipped", "neutral"}
             for r in runs):
@@ -430,14 +447,14 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
                 continue
             signal = _check_run_signal(
                 repo, pr, head, now, run, kind="ci_pass", detail="success",
-                source="check_run",
+                source="check_run", suite_app=suite_app,
             )
             if signal is not None:
                 signals.append(signal)
         if signals:
             return tuple(signals)
         definition = _suite_definition(repo, suite)
-        evidence = _evidence("check_suite", suite_id, head, "success")
+        evidence = _evidence("check_suite", suite_id, head, "success", now)
         return (NormalizedSignal(
             kind="ci_pass", pr=pr, head_sha=head, finding_id=definition,
             evidence_sha256=evidence, detail="success", source="check_suite",
@@ -452,7 +469,7 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
             suite_id = str(suite.get("id") or "")
             if not suite_id:
                 return ()
-            evidence = _evidence("check_suite", suite_id, head, str(conclusion))
+            evidence = _evidence("check_suite", suite_id, head, str(conclusion), now)
             return (NormalizedSignal(
                 kind="ci_fail", pr=pr, head_sha=head, finding_id=definition,
                 evidence_sha256=evidence, detail=str(conclusion),
@@ -464,7 +481,7 @@ def _ci_signal(payload: Mapping[str, Any], *, event_type: str, repo: str, pr: in
     for run in failed[:MAX_SIGNALS]:
         signal = _check_run_signal(
             repo, pr, head, now, run, kind="ci_fail",
-            detail=str(run.get("conclusion")), source="check_run",
+            detail=str(run.get("conclusion")), source="check_run", suite_app=suite_app,
         )
         if signal is not None:
             signals.append(signal)
@@ -692,7 +709,7 @@ def parse_event(
         ))
     elif event_type in {"workflow_run.completed", "check_suite.completed"}:
         signals.extend(_ci_signal(payload, event_type=event_type, repo=repository,
-                                  pr=pr, head=head, now=now))
+                                  pr=pr, head=head, now=event_at))
     elif event_type == "pull_request_review.submitted":
         review = payload.get("review")
         pr_obj = payload.get("pull_request")
@@ -700,7 +717,7 @@ def parse_event(
             reviewer = (review.get("user") or {}).get("login")
             if type(reviewer) is str:
                 signal = _review_signal(
-                    review, pr_obj, repo=repository, pr=pr, head=head, now=now,
+                    review, pr_obj, repo=repository, pr=pr, head=head, now=event_at,
                     reviewer=reviewer, trusted=config.trusted_reviewers,
                 )
                 if signal is not None:
@@ -722,7 +739,7 @@ def parse_event(
                     or target.get("sha") != head):
                 review_pull_request = {}
         signals.extend(_comment_signals(payload, event_type=event_type, repo=repository,
-                                        pr=pr, head=head, now=now,
+                                        pr=pr, head=head, now=event_at,
                                         trusted=config.trusted_reviewers,
                                         pull_request=review_pull_request))
 

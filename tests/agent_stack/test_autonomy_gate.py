@@ -99,10 +99,19 @@ def test_full_memory_pressure_blocks_even_with_free_memory(monkeypatch):
     assert gate.memory_headroom_blocker() == "autonomy_memory_pressure_full"
 
 
-@pytest.mark.parametrize("meminfo", ["", "MemAvailable: nope kB\n", "MemTotal: 7931944 kB\n"])
+@pytest.mark.parametrize("meminfo", [
+    "", "MemAvailable: nope kB\n", "MemTotal: 7931944 kB\n",
+    "MemAvailable: 4000000\n", "MemAvailable: 4000000 B\n",
+    "MemAvailable: 16 kB\nMemAvailable: 4000000 kB\n",
+])
 def test_unavailable_or_malformed_memory_fails_closed(monkeypatch, meminfo):
     _files(monkeypatch, meminfo)
     assert gate.memory_headroom_blocker() == "autonomy_memory_capacity_unavailable"
+
+
+def test_duplicate_pressure_cannot_clear_a_blocker(monkeypatch):
+    _files(monkeypatch, "MemAvailable: 4000000 kB\n", "full avg10=1.00 avg10=0.00\n")
+    assert gate.memory_headroom_blocker() == "autonomy_memory_pressure_unavailable"
 
 
 def test_missing_pressure_file_fails_closed(monkeypatch):

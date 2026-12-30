@@ -33,13 +33,17 @@ spawn/record boundary).
 | Event | Signal |
 | --- | --- |
 | `workflow_run.completed`, `check_suite.completed` | `ci_pass` / `ci_fail` |
-| `pull_request_review.submitted`, `pull_request_review_comment` | `review_pass` / `review_fail` from a trusted receipt |
-| `issue_comment` | `review_pass` / `review_fail` from a trusted receipt |
+| `pull_request_review.submitted` | Structured approval or change request by a trusted reviewer on the exact commit |
+| `issue_comment`, `pull_request_review_comment` | `review_pass` / `review_fail` from a trusted receipt |
 | `pull_request.synchronize` | head advance; active repair superseded |
-| `pull_request.closed` | merged + current HEAD ready → COMPLETE; otherwise CLOSED |
+| `pull_request.closed` | Verified merge → COMPLETE, unmerged closure → CLOSED, missing merge evidence → BLOCKED |
 
 CI PASS and review PASS must be bound to the same current HEAD. A pass for an
-older HEAD is stale, never a completion.
+different HEAD cannot complete this cycle. Native check suites use the nested
+`updated_at` or `created_at`. Review order follows `submitted_at` (receipt
+comments use `created_at`). A draft can receive a lower ID before a later
+submission. IDs order otherwise simultaneous submissions. Receipt time at
+the coordinator is recorded separately.
 
 ## Durable waiting state
 
@@ -65,17 +69,19 @@ On a relevant CI failure or review finding, in order:
 9. require new exact-head CI and review after the fix.
 
 If submission is UNKNOWN, the repair stays UNKNOWN and the next delivery does
-not create a second attempt. A new, distinct failure after the wait can resume
-the durable wait. The repair ceiling (`max_repairs`) blocks endless repair
+not create a second attempt. A pre-claim resource denial can resume on a later `drain()` with the original
+evidence, explicit probes and a fresh authoritative HEAD check. An unrelated CI
+pass cannot clear a failing check. A superseded attempt cannot update its successor. The repair ceiling (`max_repairs`) blocks endless repair
 loops; the cycle becomes BLOCKED rather than looping.
 
 ## Completion and next issue
 
-When current-HEAD CI and review both pass, the cycle is READY. A merged PR with
-current-HEAD readiness completes as COMPLETE; an unmerged PR closes. Human
-approval is still required where the acceptance policy says so. After verified
-completion and allowed integration, the selector picks the next dependency-ready
-issue; it does not start a second concurrent implementation task.
+READY requires passing CI and review on the current HEAD. If configured, the
+acceptance hook must return boolean `ready: true` and any supplied cycle and
+commit identifiers must match. Recheck durable evidence before completion.
+After verified completion and allowed integration the selector picks the
+lowest-numbered open issue with all dependencies completed. Existing human
+approval requirements still apply.
 
 ## Safety matrix covered by offline tests
 
@@ -100,11 +106,11 @@ explicitly authorized operator session.
 
 ## Verification
 
-- `tests/herdr/test_ci_review_autonomy.py`: 32 passed (offline, no model/network).
-- Focused relevant suite: 156 passed (`test_ci_review_autonomy`, `test_scheduler`,
-  `test_taskgraph`, `test_admission`).
-- `test_work_budget_runtime.py` has one environment-only failure: AF_UNIX path
-  too long in the pytest temp path, unrelated to this change.
-- Full repo collection is blocked by missing optional dependencies and stale
-  duplicate test basenames (`issue-45-*`, `tools/offline_case_source/overlays`),
-  not by this change.
+Run the offline checks from the repository root with the CI dependencies.
+
+```sh
+python -m pytest -q tests/herdr/test_ci_review_autonomy.py tests/herdr/test_state_machine_invariants.py
+```
+
+Record the tested commit, CI link, review outcomes and physical pilot status
+in #53. A test count from an earlier commit cannot establish current readiness.

@@ -194,6 +194,42 @@ def test_recorded_recovery_cannot_resolve_under_raised_threshold(host, tmp_path,
         bridge.replay_recorded(EvidenceStore(tmp_path), policy, now=NOW + 1)
 
 
+@pytest.mark.parametrize("field,value", [
+    ("expected_device", DEVICE + 1), ("expected_inode", INODE + 1),
+    ("expected_mount", "/other"), ("measure_path", "/other"),
+])
+def test_recorded_recovery_requires_matching_filesystem(host, tmp_path, field, value):
+    store = EvidenceStore(tmp_path)
+    bridge.record_host_observation(store, POLICY, now=NOW)
+    recovery = report(at=NOW, available=REQUIRED + 1)
+    host[:] = [recovery, receipt(recovery, at=NOW)]
+    bridge.record_host_observation(store, POLICY, now=NOW + 1)
+    changed = replace(POLICY, attestor=replace(ATTESTOR, **{field: value}))
+    assert bridge.canary(changed, now=NOW + 1)["status"] == bridge.BLOCKED
+    with pytest.raises(capacity_attestor.AttestationError, match="filesystem"):
+        bridge.replay_recorded(EvidenceStore(tmp_path), changed, now=NOW + 1)
+    pinned = replace(POLICY, attestor=replace(ATTESTOR, expected_mount="/"))
+    assert bridge.replay_recorded(store, pinned, now=NOW + 1)["incident"]["state"] == "RESOLVED"
+
+
+def test_legacy_capacity_record_cannot_be_rebound_or_overwritten(host, tmp_path):
+    from herdr.evidence import digest
+
+    store = EvidenceStore(tmp_path)
+    key = digest(["herdr-capacity-record-1", POLICY.server, asdict(SCOPE), NOW - 1])
+    legacy = {
+        "schema_version": "herdr-capacity-record-1", "server": POLICY.server,
+        "scope": asdict(SCOPE), "raw": host[0].hex(), "receipt": host[1].hex(), "build": None,
+    }
+    store.publish(bridge.RECORD_KIND, key, legacy)
+    with pytest.raises(IncidentError, match="filesystem binding required"):
+        bridge.replay_recorded(store, POLICY, now=NOW)
+    with pytest.raises(EvidenceError, match="immutable evidence publication conflict"):
+        bridge.record_host_observation(store, POLICY, now=NOW)
+    assert store.read(bridge.RECORD_KIND, key) == legacy
+    assert len(list(tmp_path.glob("capacity-observation-*.json"))) == 1
+
+
 @pytest.mark.parametrize("field", ["required_bytes", "available_bytes"])
 def test_replay_requires_integer_counters_like_live_attestation(field):
     raw = report(available=REQUIRED - 1)

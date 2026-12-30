@@ -170,19 +170,32 @@ class FleetAdmission:
         if decision.status is not PlacementStatus.SELECTED:
             reasons = [f"{h.host_id}={','.join(h.reasons)}" for h in decision.blocked_hosts]
             raise FleetBlocked("fleet_unavailable " + " ".join(reasons or decision.reasons))
-        plan = decision.reservation_plan
-        sample = next(s for s in samples if s.inventory.host_id == plan.host_id)
-        host = next(h for h in usable if h.host_id == plan.host_id)
-        fs = host.filesystem_key(plan.mount)
-        if fs is None:
-            raise FleetBlocked("filesystem_identity_unknown")
-        if (sample.quota_bytes < plan.disk_bytes + host.disk_occupied(plan.mount)
-                or sample.quota_inodes < plan.inodes + host.inodes_occupied(plan.mount)
-                or min(sample.memory_headroom, host.memory.available_bytes)
-                < plan.memory_bytes + host.memory_occupied() + self.policy.memory_reserve_bytes):
-            raise FleetBlocked("effective_quota_or_cgroup_exhausted")
-        return sample, {**asdict(plan), "machine_id": host.machine_id,
-                        "device": fs[0], "fsid": fs[1], "policy_sha256": self.policy.sha256}
+        # Per-writer limits can rule out the best physical capacity. Only
+        # retry hosts already ranked eligible by policy, before authorization.
+        # On recheck, usable contains only the original target.
+        by_host = {h.host_id: h for h in usable}
+        observations = {s.inventory.host_id: s for s in samples}
+        for candidate in decision.candidates:
+            host = by_host[candidate.host_id]
+            sample = observations[host.host_id]
+            selected = decision
+            if host.host_id != decision.selected_host_id:
+                selected = select_host((host,), request, self.policy, int(now()),
+                                       self.max_age_seconds, skew_seconds=0)
+                if selected.status is not PlacementStatus.SELECTED:
+                    continue
+            plan = selected.reservation_plan
+            fs = host.filesystem_key(plan.mount)
+            if fs is None:
+                raise FleetBlocked("filesystem_identity_unknown")
+            if (sample.quota_bytes < plan.disk_bytes + host.disk_occupied(plan.mount)
+                    or sample.quota_inodes < plan.inodes + host.inodes_occupied(plan.mount)
+                    or min(sample.memory_headroom, host.memory.available_bytes)
+                    < plan.memory_bytes + host.memory_occupied() + self.policy.memory_reserve_bytes):
+                continue
+            return sample, {**asdict(plan), "machine_id": host.machine_id,
+                            "device": fs[0], "fsid": fs[1], "policy_sha256": self.policy.sha256}
+        raise FleetBlocked("effective_quota_or_cgroup_exhausted")
 
     def bind(self, request: PlacementRequest, attempt: dict, entries, now):
         if (not isinstance(request, PlacementRequest) or request.task_id != attempt["task_id"]

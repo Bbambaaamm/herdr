@@ -720,6 +720,7 @@ class WaitingLedger:
             raise ValueError("empty workspace")
         now = self._clock()
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT * FROM cycles WHERE repo=? AND pr=? AND task_id=?",
                 (binding.repo, binding.pr, binding.task_id),
@@ -909,6 +910,7 @@ class WaitingLedger:
         """Bind the cycle to a new exact HEAD (for example synchronize)."""
         now = self._clock()
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT * FROM cycles WHERE cycle_id=?", (cycle_id,)
             ).fetchone()
@@ -1021,6 +1023,13 @@ class WaitingLedger:
         return [dict(row) for row in rows]
 
     # ----------------------------------------------------------------- waits
+    def _can_record(self, cycle_id: str, head_sha: str) -> bool:
+        """Called under the write lock so a late result cannot rewrite a closed cycle."""
+        row = self._conn.execute(
+            "SELECT status FROM cycles WHERE cycle_id=? AND head_sha=?", (cycle_id, head_sha),
+        ).fetchone()
+        return row is not None and row["status"] not in _TERM
+
     def mark_wait(
         self,
         cycle_id: str,
@@ -1033,6 +1042,17 @@ class WaitingLedger:
     ) -> None:
         now = self._clock()
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self._conn.execute(
+                "SELECT head_sha, status FROM cycles WHERE cycle_id=?", (cycle_id,)
+            ).fetchone()
+            if current is None or current["status"] in _TERM:
+                return
+            if state == "STALE" and current["head_sha"] == head_sha:
+                return
+            if state != "STALE" and current["head_sha"] != head_sha:
+                # The head changed between interpreting the event and recording the wait.
+                return
             self._conn.execute(
                 "INSERT INTO waits (wait_id, cycle_id, kind, head_sha, state, event_id, "
                 "evidence_sha256, updated_at) VALUES (?,?,?,?,?,?,?,?) "
@@ -1051,14 +1071,9 @@ class WaitingLedger:
                     now,
                 ),
             )
-            current_head_row = self._conn.execute(
-                "SELECT head_sha FROM cycles WHERE cycle_id=?", (cycle_id,)
-            ).fetchone()
-            current_head = (
-                current_head_row["head_sha"] if current_head_row is not None else None
-            )
-            apply_current = current_head == head_sha
-            if kind == "CI" and apply_current:
+            if state == "STALE":
+                return
+            if kind == "CI":
                 failed = self._conn.execute(
                     "SELECT 1 FROM ci_checks WHERE cycle_id=? AND head_sha=? AND state='FAILED' LIMIT 1",
                     (cycle_id, head_sha),
@@ -1069,11 +1084,15 @@ class WaitingLedger:
                 ).fetchone()
                 aggregate = "FAILED" if failed is not None else ("PASSED" if passed is not None else "PENDING")
                 self._conn.execute(
+                    "UPDATE waits SET state=? WHERE cycle_id=? AND kind='CI' AND head_sha=?",
+                    (aggregate, cycle_id, head_sha),
+                )
+                self._conn.execute(
                     "UPDATE cycles SET ci_state=?, ci_head=?, last_event_id=?, updated_at=? "
                     "WHERE cycle_id=?",
                     (aggregate, head_sha, event_id, now, cycle_id),
                 )
-            elif kind == "REVIEW" and apply_current:
+            elif kind == "REVIEW":
                 # A different coordinator can commit a later review between
                 # record_review_check and this wait update.
                 latest = self._latest_review(cycle_id, head_sha)
@@ -1100,6 +1119,7 @@ class WaitingLedger:
         check_run_id: str = "",
         observed_at: int = 0,
         run_attempt: int = 1,
+        aggregate_suite: bool = False,
     ) -> bool:
         """Durable per-workflow/check result for the current HEAD.
 
@@ -1116,12 +1136,22 @@ class WaitingLedger:
             # The Python lock is per ledger instance. Fence the read and
             # upsert together across coordinators, as for review decisions.
             self._conn.execute("BEGIN IMMEDIATE")
+            if not self._can_record(cycle_id, head_sha):
+                return False
             existing = self._conn.execute(
-                "SELECT check_run_id, observed_at, run_attempt FROM ci_checks "
+                "SELECT check_run_id, observed_at, run_attempt, state FROM ci_checks "
                 "WHERE cycle_id=? AND head_sha=? AND finding_id=?",
                 (cycle_id, head_sha, finding_id),
             ).fetchone()
-            if existing is not None and not _is_newer_ci_execution(
+            if aggregate_suite and existing is not None and existing["check_run_id"] == check_run_id:
+                # A GitHub suite may finish again with the same ID and no
+                # run_attempt. An ambiguous same-second result cannot clear a failure.
+                if observed_at < existing["observed_at"] or (
+                    observed_at == existing["observed_at"]
+                    and (state != "FAILED" or existing["state"] == "FAILED")
+                ):
+                    return False
+            elif existing is not None and not _is_newer_ci_execution(
                 str(existing["check_run_id"] or ""),
                 int(existing["run_attempt"] or 1),
                 int(existing["observed_at"] or 0),
@@ -1170,7 +1200,7 @@ class WaitingLedger:
     def _latest_review(self, cycle_id: str, head_sha: str) -> sqlite3.Row | None:
         return self._conn.execute(
             "SELECT * FROM review_checks WHERE cycle_id=? AND head_sha=? "
-            "ORDER BY CAST(check_run_id AS INTEGER) DESC, run_attempt DESC, updated_at DESC, "
+            "ORDER BY observed_at DESC, CAST(check_run_id AS INTEGER) DESC, run_attempt DESC, updated_at DESC, "
             "rowid DESC LIMIT 1", (cycle_id, head_sha),
         ).fetchone()
 
@@ -1196,28 +1226,29 @@ class WaitingLedger:
     ) -> bool:
         """Durable per-review decision, fenced by review execution identity.
 
-        Review decisions are ordered by the review ID (and attempt for a
-        rerun).  An older decision must not overwrite a newer rejection, or
-        publish readiness after a newer changes-requested review.  The
-        newest row per HEAD becomes the cycle's review state.
+        A pending review can receive its ID before another review is submitted.
+        Use the submission time first and the execution identity to break ties.
         """
         now = self._clock()
         with self._lock, self._conn:
             # Native review findings include the review ID in their key.
             # Compare decisions across the HEAD before any wait or side effect.
             self._conn.execute("BEGIN IMMEDIATE")
+            if not self._can_record(cycle_id, head_sha):
+                return False
             existing = self._latest_review(cycle_id, head_sha)
-            if existing is not None and existing["check_run_id"] and not check_run_id:
-                return False
-            if existing is not None and not _is_newer_ci_execution(
-                str(existing["check_run_id"] or ""),
-                int(existing["run_attempt"] or 1),
-                int(existing["observed_at"] or 0),
-                check_run_id,
-                max(1, run_attempt),
-                observed_at,
-            ):
-                return False
+            if existing is not None:
+                previous_id = existing["check_run_id"]
+                previous_time = existing["observed_at"]
+                if previous_id and not check_run_id:
+                    return False
+                if observed_at < previous_time:
+                    return False
+                if (observed_at == previous_time or check_run_id == previous_id) and not _is_newer_ci_execution(
+                    previous_id, existing["run_attempt"], previous_time,
+                    check_run_id, max(1, run_attempt), observed_at,
+                ):
+                    return False
             self._conn.execute(
                 "INSERT INTO review_checks (cycle_id, head_sha, finding_id, state, "
                 "evidence_sha256, updated_at, check_run_id, observed_at, run_attempt) "
@@ -1446,12 +1477,17 @@ class WaitingLedger:
         )
         return handoff_id
 
-    def mark_unknown(self, cycle_id: str, reason: str) -> None:
+    def mark_unknown(self, cycle: Cycle, reason: str) -> None:
+        """An exception belongs to the snapshot being processed, not its successor."""
+        if cycle.status in _TERM:
+            return
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE cycles SET status='UNKNOWN', last_error=?, updated_at=? "
-                "WHERE cycle_id=?",
-                (reason[:500], self._clock(), cycle_id),
+                "WHERE cycle_id=? AND head_sha=? AND status=? AND repairs_used=? "
+                "AND active_repair_id IS ?",
+                (reason[:500], self._clock(), cycle.cycle_id, cycle.head_sha, cycle.status,
+                 cycle.repairs_used, cycle.active_repair_id),
             )
 
     def mark_blocked(self, cycle_id: str, reason: str) -> None:
@@ -1642,6 +1678,7 @@ class WaitingLedger:
         failing_finding_id: str | None = None,
         failing_check_run_id: str = "",
         failing_run_attempt: int = 1,
+        failing_suite_time: int | None = None,
         failing_source: str = "CI",
         deferred_signal: str = "",
         admit: Callable[[], bool] | None = None,
@@ -1664,9 +1701,9 @@ class WaitingLedger:
                 if cycle.head_sha != head_sha:
                     self._conn.rollback()
                     return None
-                if (cycle.repairs_used >= cycle.max_repairs
+                if (cycle.repairs_used >= cycle.max_repairs or attempt != cycle.repairs_used + 1
                         or (deferred_signal and (cycle.status != "WAITING_REPAIR"
-                            or attempt != cycle.repairs_used + 1 or failing_finding_id is None))):
+                            or failing_finding_id is None))):
                     self._conn.rollback()
                     return None
                 if failing_finding_id is not None:
@@ -1680,7 +1717,7 @@ class WaitingLedger:
                         return None
                     table = "review_checks" if failing_source == "REVIEW" else "ci_checks"
                     failure_row = self._conn.execute(
-                        f"SELECT state, check_run_id, run_attempt, deferred_signal FROM {table} "
+                        f"SELECT state, check_run_id, run_attempt, observed_at, deferred_signal FROM {table} "
                         "WHERE cycle_id=? AND head_sha=? AND finding_id=?",
                         (cycle_id, head_sha, failing_finding_id),
                     ).fetchone()
@@ -1689,6 +1726,7 @@ class WaitingLedger:
                         or failure_row["state"] != "FAILED"
                         or str(failure_row["check_run_id"] or "") != failing_check_run_id
                         or int(failure_row["run_attempt"] or 1) != failing_run_attempt
+                        or (failing_suite_time is not None and failure_row["observed_at"] != failing_suite_time)
                         or failure_row["deferred_signal"] != deferred_signal
                     ):
                         self._conn.rollback()
@@ -2092,7 +2130,7 @@ class RecoveryCoordinator:
                 reason = f"{type(exc).__name__}: {exc}"[:500]
                 try:
                     self.ledger.finalize_event(delivery, "UNKNOWN", reason)
-                    self.ledger.mark_unknown(cycle.cycle_id, reason)
+                    self.ledger.mark_unknown(cycle, reason)
                 except Exception:  # noqa: BLE001,S110 - bookkeeping must not mask UNKNOWN
                     pass
                 return CycleAction(cycle.cycle_id, "UNKNOWN", reason, cycle=cycle)
@@ -2135,7 +2173,7 @@ class RecoveryCoordinator:
                 reason = f"{type(exc).__name__}: {exc}"[:500]
                 try:
                     self.ledger.finalize_event(delivery, "UNKNOWN", reason)
-                    self.ledger.mark_unknown(cycle.cycle_id, reason)
+                    self.ledger.mark_unknown(cycle, reason)
                 except Exception:  # noqa: BLE001,S110 - bookkeeping must not mask UNKNOWN
                     pass
                 actions.append(CycleAction(cycle.cycle_id, "UNKNOWN", reason, cycle=cycle))
@@ -2337,6 +2375,7 @@ class RecoveryCoordinator:
             check_run_id=signal.check_run_id,
             observed_at=signal.observed_at,
             run_attempt=signal.run_attempt,
+            aggregate_suite=signal.source == "check_suite",
         )
 
     def _record_review_check(
@@ -2386,12 +2425,12 @@ class RecoveryCoordinator:
         if cycle.active_repair_id is not None:
             repair = self.ledger.get_repair(cycle.active_repair_id)
             if repair is None:
-                self.ledger.mark_unknown(cycle.cycle_id, "active-repair-missing")
+                self.ledger.mark_unknown(cycle, "active-repair-missing")
                 return CycleAction(cycle.cycle_id, "UNKNOWN", "active-repair-missing", cycle=cycle)
             if repair.status in {"SUBMITTED", "RUNNING", "VERIFIED"}:
                 return CycleAction(cycle.cycle_id, "REPAIRING", "active-repair", cycle=cycle)
             if repair.status == "UNKNOWN":
-                self.ledger.mark_unknown(cycle.cycle_id, "active-repair-unknown")
+                self.ledger.mark_unknown(cycle, "active-repair-unknown")
                 return CycleAction(cycle.cycle_id, "UNKNOWN", "active-repair-unknown", cycle=cycle)
             if repair.status == "FAILED":
                 self.ledger.mark_repair_failed(cycle.active_repair_id, repair.status)
@@ -2479,6 +2518,7 @@ class RecoveryCoordinator:
             failing_finding_id=signal.finding_id,
             failing_check_run_id=signal.check_run_id,
             failing_run_attempt=max(1, signal.run_attempt),
+            failing_suite_time=signal.observed_at if signal.source == "check_suite" else None,
             failing_source=source,
             admit=admit,
             deferred_signal=_json(asdict(signal)) if deferred else "",
@@ -2513,15 +2553,22 @@ class RecoveryCoordinator:
         except Exception as exc:  # noqa: BLE001 - fail closed; no second economic attempt
             self.ledger.mark_repair_unknown(claimed.repair_id, f"submit:{type(exc).__name__}:{exc}")
             return CycleAction(cycle.cycle_id, "UNKNOWN", f"submit:{type(exc).__name__}", cycle=cycle)
-        if not self.dispatcher.verify(cycle, handle):
-            self.ledger.mark_repair_unknown(claimed.repair_id, "takeover-unverified")
-            return CycleAction(cycle.cycle_id, "UNKNOWN", "takeover-unverified", cycle=cycle)
-        self.ledger.complete_repair(
-            claimed.repair_id,
-            handle=handle,
-            status="SUBMITTED",
-            evidence_sha256=handle.evidence_sha256 or "".join(plan.evidence_sha256),
-        )
+        try:
+            if not self.dispatcher.verify(cycle, handle):
+                raise RepairUnverifiedError("takeover-unverified")
+            self.ledger.complete_repair(
+                claimed.repair_id,
+                handle=handle,
+                status="SUBMITTED",
+                evidence_sha256=handle.evidence_sha256 or "".join(plan.evidence_sha256),
+            )
+        except Exception as exc:  # noqa: BLE001 - quarantine only this attempt
+            reason = str(exc) if isinstance(exc, RepairUnverifiedError) else f"takeover:{type(exc).__name__}"
+            self.ledger.mark_repair_unknown(claimed.repair_id, reason)
+            current = self.ledger.get_cycle(cycle.cycle_id)
+            if current is not None and current.active_repair_id != claimed.repair_id:
+                return CycleAction(cycle.cycle_id, "STALE", "repair-superseded", cycle=current)
+            return CycleAction(cycle.cycle_id, "UNKNOWN", reason, cycle=current)
         fresh = self.ledger.get_cycle(cycle.cycle_id)
         return CycleAction(
             cycle.cycle_id,
@@ -2646,9 +2693,17 @@ class RecoveryCoordinator:
             accepted = self.acceptance.on_ready(cycle)
         except Exception as exc:  # noqa: BLE001 - acceptance must fail closed
             return False, None, f"acceptance-failed:{type(exc).__name__}"
-        if not isinstance(accepted, Mapping) or accepted.get("ready") is False:
+        if not isinstance(accepted, Mapping) or accepted.get("ready") is not True:
             return False, None, "acceptance-not-ready"
-        return True, dict(accepted), ""
+        result = dict(accepted)
+        for key, expected in self._ready_payload(cycle).items():
+            if key == "merge_authorized" or key not in result:
+                continue
+            if type(result[key]) is not type(expected) or result[key] != expected:
+                return False, None, "acceptance-binding-mismatch"
+        if type(result.get("merge_authorized", False)) is not bool:
+            return False, None, "acceptance-binding-mismatch"
+        return True, result, ""
 
     def _evaluate(self, cycle: Cycle) -> CycleAction:
         if cycle.status in _TERM:
