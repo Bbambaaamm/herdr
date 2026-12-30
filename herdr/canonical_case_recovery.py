@@ -127,10 +127,10 @@ def require_case_admission_release(entry):
     from .canonical_case_claim import read_held_task, claimed_root_identity
     from .ownership_inventory import LegacyOwnershipInventory, _InventoryAudit
     from .scheduler import DynamicChildScheduler
-    from agent_durable_children import attempt_directory
     import os
     nonce = "03414499dd0d1986968b2393d44275d0"
     if nonce not in entry["task_id"]: return
+    from agent_durable_children import attempt_directory
     selector = _read_configuration(Path("/etc/herdr/offline-case-host.json"))
     root = Path(_read_configuration(HOST_POLICY_CONFIG)["task_store_root"])
     task = read_held_task(root, selector["task_id"], selector["run_token"]).task

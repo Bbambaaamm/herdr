@@ -164,7 +164,7 @@ class DefectObservation:
         # distinct findings sharing a subject — two review comments, two runtime
         # errors — collapse into one durable record.
         _require(type(self.finding_identity) is str
-                 and _TOKEN.fullmatch(self.finding_identity) is not None,
+                 and _REF.fullmatch(self.finding_identity) is not None,
                  "observation requires a stable finding identity")
         _require(type(self.event_revision) is str and 0 < len(self.event_revision) <= MAX_REVISION,
                  "invalid event revision")

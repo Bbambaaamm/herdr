@@ -14,6 +14,7 @@ Invariants enforced by AdmissionControl.check():
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -247,6 +248,20 @@ class AuditLog:
     def __init__(self, path: str | Path) -> None:
         self.path: Path = Path(path)
 
+    def _sync_directory(self) -> None:
+        fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def flush(self, *, sync_existing: bool = False) -> None:
+        """Appends are synchronous. Reconfirm a prior write on recovery."""
+        if sync_existing and self.path.exists():
+            with self.path.open("rb") as fh:
+                os.fsync(fh.fileno())
+            self._sync_directory()
+
     def append(self, event: Mapping[str, object]) -> dict[str, object]:
         record: dict[str, object] = {
             "ts": _now_iso(),
@@ -257,7 +272,10 @@ class AuditLog:
         line = json.dumps(record, sort_keys=True, default=str, allow_nan=False)
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
-        self.path.chmod(0o640)
+            fh.flush()
+            os.fchmod(fh.fileno(), 0o640)
+            os.fsync(fh.fileno())
+        self._sync_directory()
         return record
 
     def replay(self) -> list[dict[str, object]]:

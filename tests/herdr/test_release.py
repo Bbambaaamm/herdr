@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 
 import pytest
@@ -26,7 +27,8 @@ def consumer(name: str) -> bytes:
             "routing:\n  capability_aware: true\n  cost_aware: true\n").encode()
 
 
-def minimal_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
+def minimal_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+                 fleet: bool = False) -> tuple[Path, str]:
     repo = tmp_path / "repo"
     (repo / "configs" / "consumers").mkdir(parents=True)
     (repo / "provenance").mkdir()
@@ -39,6 +41,15 @@ def minimal_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     payload = repo / "payload.txt"
     payload.write_text("bounded payload\n", encoding="utf-8")
     payload.chmod(0o755)
+    if fleet:
+        source = Path(release.__file__).resolve().parents[1]
+        for directory in ("herdr", "deploy/herdr", "agent_platform_dashboard"):
+            (repo / directory).mkdir(parents=True)
+            for item in (source / directory).glob("*.py"):
+                (repo / directory / item.name).write_bytes(item.read_bytes())
+        policy = Path("deploy/herdr/distributed-policy.json")
+        (repo / policy).write_bytes((source / policy).read_bytes())
+        (repo / "deploy/herdr/unapproved.py").write_text("raise AssertionError\n")
     git(repo, "init", "-q")
     git(repo, "add", ".")
     git(repo, "update-index", "--chmod=+x", "payload.txt")
@@ -47,8 +58,13 @@ def minimal_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost",
         "tag", "-a", "v1.2.3-rc.1", "-m", "fixture")
-    monkeypatch.setattr(release, "PAYLOAD_PATHS", (
-        "configs/consumers", "provenance/external-runtime-dependency.txt", "payload.txt"))
+    if fleet:
+        # Keep only real production selectors present in this small fixture.
+        # Adding a file to the fixture never opts it into the archive.
+        paths = tuple(path for path in release.PAYLOAD_PATHS if (repo / path).exists())
+    else:
+        paths = ("configs/consumers", "provenance/external-runtime-dependency.txt", "payload.txt")
+    monkeypatch.setattr(release, "PAYLOAD_PATHS", paths)
     return repo, commit
 
 
@@ -93,6 +109,83 @@ def test_release_build_is_deterministic_and_tamper_evident(tmp_path, monkeypatch
     damaged.write_bytes(data)
     with pytest.raises((release.ReleaseError, tarfile.TarError, OSError, EOFError)):
         release.verify_archive(damaged)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Production inventory CLI requires POSIX")
+def test_release_contains_runnable_fleet_tools_and_policy(tmp_path, monkeypatch):
+    """Exercise only the extracted tools. Replace the probe transport, never contact a host."""
+    from tests.herdr.test_distributed_deploy_slice import NOW, _disk, _raw_probe
+
+    repo, commit = minimal_repo(tmp_path, monkeypatch, fleet=True)
+    archive = tmp_path / "fleet.tar.gz"
+    tag = "v1.2.3-rc.1"
+    release.build_release(repo, tag, commit, archive)
+    stage = tmp_path / "stage"
+    release.extract_archive(archive, stage)
+    root = stage / release.release_id(tag, commit)
+    assert release.verify_tree(root)["commit"] == commit
+    tools = root / "deploy/herdr"
+    assert not (tools / "unapproved.py").exists()
+    for name in ("collect_host_inventory.py", "host_probe.py", "plan_placement.py",
+                 "distributed-policy.json"):
+        assert (tools / name).read_bytes() == (repo / "deploy/herdr" / name).read_bytes()
+
+    policy = tools / "distributed-policy.json"
+    hosts = json.loads(policy.read_bytes())["hosts"]
+    readings = {}
+    for key, host in hosts.items():
+        raw = _raw_probe(hostname=host["hostname"])
+        raw["machine_id"] = "fixture-" + key
+        raw["disks"] = [_disk(mount="/")]
+        if key == "worker02":
+            raw["disks"].append(_disk(mount="/srv/herdr-data", device=43, fsid=43))
+        raw["writable"] = [{"path": p, "writable": True} for p in host["writable_probe_paths"]]
+        readings[key] = raw
+
+    cwd = tmp_path / "isolated"
+    cwd.mkdir()
+    (cwd / "queue").write_text(json.dumps({"observed_at": NOW, "tasks": []}))
+    (cwd / "registry").write_text(json.dumps({"observed_at_epoch": NOW, "entries": []}))
+    (cwd / "tasks").write_text(json.dumps([
+        dict(task_id=kind, task_kind=kind, required_cpu=1, required_memory_bytes=1024**2,
+             required_disk_bytes=1024**3, required_inodes=100)
+        for kind in ("build", "inactive_archive")
+    ]))
+    isolated = [sys.executable, "-I", "-S", "-B"]
+    environment = {"HOME": str(cwd), "PATH": os.defpath, "LANG": "C.UTF-8"}
+    collector = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import collect_host_inventory as cli
+readings = json.load(sys.stdin)
+def offline(probe_path, source, paths, target, known_hosts):
+    assert Path(cli.host_probe.__file__).resolve() == probe_path.resolve()
+    raw = readings[target['host']]
+    raw['measurement_id'] = cli.host_probe.compute_measurement_id(raw)
+    return {'ok': True, 'raw': raw}
+cli._collect_ssh = offline
+raise SystemExit(cli.main(sys.argv[2:]))
+"""
+    args = ["--policy-file", str(policy), "--output", "bundle", "--queue", "queue",
+            "--admission-registry", "registry", "--now-epoch", str(NOW)]
+    for host_id in hosts:
+        args.extend(["--ssh", f"{host_id}=fixture:{host_id}:22:unused"])
+    collected = subprocess.run([*isolated, "-c", collector, str(tools), *args],
+                               input=json.dumps(readings), cwd=cwd, env=environment,
+                               capture_output=True, text=True, timeout=30)
+    assert collected.returncode == 0, (collected.stdout, collected.stderr)
+    assert json.loads(collected.stdout)["trusted_healthy"] == 3
+    planned = subprocess.run([*isolated, str(tools / "plan_placement.py"), "--inventory",
+                              "bundle", "--policy", str(policy), "--tasks-file", "tasks",
+                              "--now-epoch", str(NOW)], cwd=cwd, env=environment,
+                             capture_output=True, text=True, timeout=30)
+    assert planned.returncode == 0, (planned.stdout, planned.stderr)
+    report = json.loads(planned.stdout)
+    assert report["summary"]["dry_run"] and report["summary"]["admission_required"]
+    plans = [decision["reservation_plan"] for decision in report["decisions"]]
+    assert [(p["host_id"], p["mount"]) for p in plans] == [
+        ("worker01", "/"), ("worker02", "/srv/herdr-data")]
 
 
 def test_safe_extract_rejects_traversal_and_links(tmp_path):

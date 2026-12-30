@@ -32,14 +32,19 @@ class WriteScope:
     def __post_init__(self):
         require(self.kind in {"file","directory","resource"},"write_scope_kind")
         name(self.key,512)
+        parts = self.key.split("/")
         require(not self.key.startswith("/") and ":" not in self.key and
-                all(x not in {"",".",".."} for x in self.key.split("/")),"write_scope_key")
+                all(x not in {"", ".."} for x in parts) and
+                (self.key == "." or all(x != "." for x in parts)),
+                "write_scope_key")
     def contains(self,other):
         # Case folding is conservative for a shared contract spanning hosts.
         a,b=self.key.casefold(),other.key.casefold()
         if self.kind=="resource" or other.kind=="resource":
             return self.kind==other.kind and a==b
-        return a==b or self.kind=="directory" and b.startswith(a+"/")
+        # Child paths are canonical and never start with "./". A directory
+        # rooted at "." therefore contains every repository path directly.
+        return a==b or self.kind=="directory" and (a=="." or b.startswith(a+"/"))
     def overlaps(self,other):
         return self.contains(other) or other.contains(self)
 
@@ -294,7 +299,14 @@ class OwnershipRegistry:
                     for key in ("version","contract_sha256")):return False
         return True
 
-    def reserve(self,parent,task_id,ownership,*,read_only=False):
+    def reserve(self,parent,task_id,ownership,*,read_only=False,commit_hold=None):
+        """Validate the scope under lock before committing a fleet hold.
+
+        The optional scheduler callback uses an already locked admission
+        registry. It must not reenter this store. If it refuses a stale sample,
+        the transaction publishes no new ownership. A crash after persisting a
+        hold leaves that hold for reconciliation and never starts a task.
+        """
         require(ownership is None or isinstance(ownership,ChildOwnership),"typed_ownership")
         require(type(read_only) is bool,"ownership_read_only")
         if ownership is not None:
@@ -314,6 +326,10 @@ class OwnershipRegistry:
                         "ownership_idempotency_conflict")
                 require(previous["state"] in {"reserved","claimed"} and self._contract_current(data,ownership,parent.consumer),
                         "ownership_stale_or_released")
+                if commit_hold is not None:
+                    require(previous["state"] == "reserved" and previous["identity"] is None,
+                            "ownership_already_claimed")
+                    commit_hold()
                 return key
             if len(data["reservations"])>=self.MAX_RECORDS:
                 self._compact_released(data)
@@ -328,6 +344,8 @@ class OwnershipRegistry:
                     conflict=ownership.conflict(known)
                     require(conflict is None,conflict or "ownership_conflict")
             data["reservations"][key]=row
+            if commit_hold is not None:
+                commit_hold()
         return key
 
     def retired_reservation(self,key):

@@ -1,11 +1,12 @@
 import importlib.util
+import io
 import json
 import os
 import sys
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -97,6 +98,8 @@ def capacity_dispatch(tmp_path, monkeypatch):
     monkeypatch.setattr(dispatcher, "worker_running", lambda: False)
     capacity = SimpleNamespace(f_frsize=1, f_bavail=10737418240)
     monkeypatch.setattr(autonomy_gate.os, "statvfs", lambda _: capacity, raising=False)
+    # Deterministic memory fixture: capacity tests must not read host /proc.
+    monkeypatch.setattr(autonomy_gate, "memory_headroom_blocker", lambda: None)
     host = Mock(side_effect=AssertionError("withheld task must not select a host launch"))
     spawn = Mock(side_effect=AssertionError("withheld task must not spawn a worker"))
     monkeypatch.setattr(dispatcher, "host_entrypoint_command", host)
@@ -113,6 +116,34 @@ def capacity_dispatch(tmp_path, monkeypatch):
     ledger.write_bytes(b'{"operation":"original","state":"inflight"}\n')
     return SimpleNamespace(root=tmp_path, pending=pending, capacity=capacity, host=host, spawn=spawn,
         retained={p: p.read_bytes() for p in (pending, history, ledger)})
+
+
+def _memory_blocker(meminfo: str, pressure: str) -> str | None:
+    def fake_open(path, *args, **kwargs):
+        if path == "/proc/meminfo":
+            return io.StringIO(meminfo)
+        if path == "/proc/pressure/memory":
+            return io.StringIO(pressure)
+        raise AssertionError(path)
+
+    with patch("builtins.open", fake_open):
+        return autonomy_gate.memory_headroom_blocker()
+
+
+@pytest.mark.parametrize(
+    "pressure,expected",
+    [
+        ("full avg10=0.00\n", None),
+        ("full avg10=0.25\n", "autonomy_memory_pressure_full"),
+        ("full avg10=-0.25\n", "autonomy_memory_pressure_unavailable"),
+        ("full avg10=nan\n", "autonomy_memory_pressure_unavailable"),
+        ("full avg10=inf\n", "autonomy_memory_pressure_unavailable"),
+        ("", "autonomy_memory_pressure_unavailable"),
+        ("full avg10=abc\n", "autonomy_memory_capacity_unavailable"),
+    ],
+)
+def test_memory_headroom_is_fail_closed(pressure: str, expected: str | None) -> None:
+    assert _memory_blocker("MemAvailable: 16777216 kB\n", pressure) == expected
 
 
 @pytest.mark.parametrize("available,selected", [(10737418239, False), (10737418240, True), (10737418241, True), (None, False)])
